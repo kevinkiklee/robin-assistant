@@ -6,9 +6,18 @@
 // hook; they are bounded by runAgent's tool allowlist and sandbox instead.
 
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveUserDataDir } from '../paths.ts';
 import { loadProtectedPaths, tryRealpath, tryRealpathOrParent } from './hooks/guard-paths.ts';
@@ -95,8 +104,13 @@ function hookInvocation(p: SecretHookPaths, script: string): string {
  * `x` sentinel keeps trailing newlines that `$(…)` would strip). Any node
  * failure becomes exit 2, the only exit code Claude Code treats as blocking.
  */
-/** Shell `case` patterns that trigger Node outside an open blind window (pure shell, zero forks). */
-export const GUARD_FASTPATH_PATTERNS = `*'robin secret arm'*|*'[REDACTED-SECRET]'*|*'"Read"'*|*'"read_file"'*|*'"view_file"'*|*'"Grep"'*|*'"grep_search"'*|*'"NotebookRead"'*|*'"Write"'*|*'"write_file"'*|*'"write_to_file"'*|*'.env'*|*'.ENV'*|*'"env"'*|*'"env '*|*' env'*|*';env'*|*'|env'*|*'&env'*|*'/env'*|*'cat '*|*'head '*|*'tail '*|*'node -e'*|*'node -p'*|*'node --eval'*|*'node --print'*|*'python3 -c'*|*'python -c'*|*'vault'*|*'secret'*|*'SECRET'*|*'token'*|*'TOKEN'*|*'pbpaste'*|*'PBPASTE'*|*'clipboard'*|*'pasteboard'*|*'osascript'*|*'OSASCRIPT'*|*'printenv'*|*'PRINTENV'*|*'key'*|*'KEY'*|*'cred'*|*'auth'*|*'password'*|*'netrc'*|*'cloudflare'*|*'ps '*`;
+/**
+ * Shell `case` patterns that trigger Node outside an open blind window (pure
+ * shell, zero forks). The last one is any `ps` word in any case (`ps`, `PS`,
+ * `/bin/ps`, `xargs ps`, `$(echo ps)`): the input is JSON, so the command
+ * text is always bounded by a quote, and the guard's `PS_TOKEN_RE` decides.
+ */
+export const GUARD_FASTPATH_PATTERNS = `*'robin secret arm'*|*'[REDACTED-SECRET]'*|*'"Read"'*|*'"read_file"'*|*'"view_file"'*|*'"Grep"'*|*'"grep_search"'*|*'"NotebookRead"'*|*'"Write"'*|*'"write_file"'*|*'"write_to_file"'*|*'.env'*|*'.ENV'*|*'"env"'*|*'"env '*|*' env'*|*';env'*|*'|env'*|*'&env'*|*'/env'*|*'cat '*|*'head '*|*'tail '*|*'node -e'*|*'node -p'*|*'node --eval'*|*'node --print'*|*'python3 -c'*|*'python -c'*|*'vault'*|*'secret'*|*'SECRET'*|*'token'*|*'TOKEN'*|*'pbpaste'*|*'PBPASTE'*|*'clipboard'*|*'pasteboard'*|*'osascript'*|*'OSASCRIPT'*|*'printenv'*|*'PRINTENV'*|*'key'*|*'KEY'*|*'cred'*|*'auth'*|*'password'*|*'netrc'*|*'cloudflare'*|*[!A-Za-z0-9_.][Pp][Ss][!A-Za-z0-9_.]*`;
 
 export function secretGuardCommand(p: SecretHookPaths): string {
   const windowPath = secretsPaths(p.userData).window;
@@ -117,8 +131,25 @@ export function secretPostToolCommand(p: SecretHookPaths): string {
   return hookInvocation(p, 'post-tool.js');
 }
 
+/**
+ * The user settings file Claude Code reads: `$CLAUDE_CONFIG_DIR/settings.json`
+ * when that variable is set ("Override the configuration directory (default:
+ * `~/.claude`). All settings, session history, and plugins are stored under
+ * this path." — code.claude.com/docs/en/env-vars), else
+ * `~/.claude/settings.json`. A relative value has no documented base, so it
+ * throws: install refuses and the guard's check stays strict.
+ */
+export function claudeUserSettingsPath(home: string, env: NodeJS.ProcessEnv = process.env): string {
+  const dir = env.CLAUDE_CONFIG_DIR;
+  if (dir === undefined || dir === '') return join(home, '.claude', 'settings.json');
+  if (!isAbsolute(dir)) {
+    throw new Error('CLAUDE_CONFIG_DIR is not an absolute path; set it to one');
+  }
+  return join(resolve(dir), 'settings.json');
+}
+
 function settingsPathFor(home: string): string {
-  return join(home, '.claude', 'settings.json');
+  return claudeUserSettingsPath(home);
 }
 
 function readSettings(path: string): SettingsShape {
@@ -512,11 +543,25 @@ function userDataRoots(userData: string): string[] {
 }
 
 /**
+ * Open mode only: a `CLAUDE_CONFIG_DIR` outside `~/.claude` holds the
+ * settings file, so it is write-denied like `~/.claude` is.
+ */
+function configDirDenies(home: string, settingsPath: string, mode: SandboxMode): string[] {
+  const dir = dirname(settingsPath);
+  return mode === 'open' && dir !== join(home, '.claude') ? [dir] : [];
+}
+
+/**
  * What `--sandbox` wants in settings.json for this user-data. Every protected
  * path gets its denyRead and denyWrite entries, never dropped; a path with
  * glob characters gets no `Read()` rule and is reported in `flagged`.
+ * `extraDenyWrite` adds a moved config dir (`configDirDenies`).
  */
-export function sandboxDesired(userData: string, mode: SandboxMode = 'open'): SandboxDesired {
+export function sandboxDesired(
+  userData: string,
+  mode: SandboxMode = 'open',
+  extraDenyWrite: readonly string[] = [],
+): SandboxDesired {
   const { dirs, files, writeOnly } = sandboxProtectedPaths(userData);
   const open = mode === 'open';
   const out: SandboxDesired = {
@@ -539,6 +584,7 @@ export function sandboxDesired(userData: string, mode: SandboxMode = 'open'): Sa
   // Readable but never writable from a sandboxed command (it could empty it).
   out.denyWrite.push(...writeOnly);
   if (open) out.denyWrite.push(...OPEN_DENY_WRITE);
+  for (const p of extraDenyWrite) if (!out.denyWrite.includes(p)) out.denyWrite.push(p);
   return out;
 }
 
@@ -767,7 +813,7 @@ export function installSecretSandbox(opts: SandboxInstallOptions = {}): SandboxI
   assertSandboxShape(settings, path);
   const prev = readSidecar(userData, path);
   const mode: SandboxMode = opts.mode ?? prev?.mode ?? 'open';
-  const desired = sandboxDesired(userData, mode);
+  const desired = sandboxDesired(userData, mode, configDirDenies(home, path, mode));
   const roots = userDataRoots(userData);
 
   const priorSandboxHash = prev?.priorSandboxHash ?? sandboxHash(settings.sandbox);
@@ -954,7 +1000,8 @@ export function uninstallSecretSandbox(
   // falls back to the user-data shape test alone.
   let desired: SandboxDesired;
   try {
-    desired = sandboxDesired(userData, sidecar.mode ?? 'open');
+    const mode = sidecar.mode ?? 'open';
+    desired = sandboxDesired(userData, mode, configDirDenies(home, path, mode));
   } catch {
     desired = {
       denyRead: [],
@@ -1000,11 +1047,16 @@ export function uninstallSecretSandbox(
   return { path, removed: true };
 }
 
-/** Managed settings outrank the user's; a policy there can turn the sandbox off. */
-export const MANAGED_SETTINGS_FILES: readonly string[] =
-  process.platform === 'darwin'
-    ? ['/Library/Application Support/ClaudeCode/managed-settings.json']
-    : ['/etc/claude-code/managed-settings.json'];
+/**
+ * The system dir holding file-based managed settings: `managed-settings.json`
+ * plus an optional `managed-settings.d/` ("Claude Code merges
+ * `managed-settings.json` first, then every `*.json` file in the directory in
+ * alphabetical order … ignores hidden files and files that don't end in
+ * `.json`." — code.claude.com/docs/en/managed-settings). Managed settings
+ * outrank the user's, so a policy there can weaken the sandbox.
+ */
+export const MANAGED_SETTINGS_DIR =
+  process.platform === 'darwin' ? '/Library/Application Support/ClaudeCode' : '/etc/claude-code';
 
 /** `dir` and each ancestor up to `/`. */
 function ancestors(dir: string): string[] {
@@ -1016,59 +1068,185 @@ function ancestors(dir: string): string[] {
 }
 
 /**
- * Settings files other than the user's that Claude Code may merge in: managed
- * settings, and `.claude/settings{,.local}.json` in the project dirs and
- * their ancestors. Returns their extra `excludedCommands`, or null when any
- * turns the sandbox off, re-allows unsandboxed retries, or can't be parsed.
+ * The main checkout of the git repo holding `dir`, when `dir` is in a linked
+ * worktree (Claude Code keeps `settings.local.json` "at the main checkout's
+ * root" — code.claude.com/docs/en/settings). The repo root itself is one of
+ * `dir`'s ancestors, so only a worktree adds a dir. Null when a `.git` file
+ * can't be followed (doubt); [] outside git or in a main checkout.
  */
-function otherSettingsExclusions(
-  userSettings: string,
-  projectDirs: string[],
-  managed: readonly string[],
-): string[] | null {
-  const files = new Set<string>(managed);
-  for (const d of projectDirs) {
-    for (const a of ancestors(d)) {
-      files.add(join(a, '.claude', 'settings.json'));
-      files.add(join(a, '.claude', 'settings.local.json'));
-    }
-  }
-  files.delete(userSettings);
-  const extra: string[] = [];
-  for (const f of files) {
-    let raw: string;
+function mainCheckout(dir: string): string[] | null {
+  for (const a of ancestors(dir)) {
+    const dotGit = join(a, '.git');
+    let st: ReturnType<typeof lstatSync>;
     try {
-      raw = readFileSync(f, 'utf8');
+      st = lstatSync(dotGit);
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code === 'ENOENT') continue;
       return null;
     }
-    let s: unknown;
+    if (st.isDirectory()) return [];
+    if (!st.isFile()) return null;
+    const m = /^gitdir:\s*(.+?)\s*$/m.exec(readFileSync(dotGit, 'utf8'));
+    if (!m) return null;
+    const gitdir = resolve(a, m[1]);
+    let common: string;
     try {
-      s = JSON.parse(raw);
-    } catch {
+      common = resolve(gitdir, readFileSync(join(gitdir, 'commondir'), 'utf8').trim());
+    } catch (e) {
+      // No commondir: a submodule's own git dir, not a linked worktree.
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return [];
       return null;
     }
-    if (!isPlainObject(s)) return null;
-    if (getKey(s, 'sandbox.enabled') === false) return null;
-    if (getKey(s, 'sandbox.allowUnsandboxedCommands') === true) return null;
-    const ex = getKey(s, 'sandbox.excludedCommands');
-    if (ex === undefined) continue;
-    if (!Array.isArray(ex) || !ex.every((e) => typeof e === 'string')) return null;
-    extra.push(...ex);
+    return [dirname(common)];
   }
-  return extra;
+  return [];
+}
+
+interface OtherSource {
+  file: string;
+  /** Where a relative sandbox path resolves; undefined when no base is documented. */
+  base?: string;
+}
+
+/**
+ * Settings files other than the user's that Claude Code may read: managed
+ * settings (file and drop-ins), and `.claude/settings{,.local}.json` in each
+ * project dir, its ancestors (the git root among them) and a worktree's main
+ * checkout. Null when a drop-in dir or a `.git` file can't be read.
+ */
+function otherSettingsSources(
+  userSettings: string,
+  projectDirs: string[],
+  managedDir: string,
+): OtherSource[] | null {
+  const out = new Map<string, OtherSource>();
+  const add = (s: OtherSource): void => {
+    if (s.file !== userSettings && !out.has(s.file)) out.set(s.file, s);
+  };
+  add({ file: join(managedDir, 'managed-settings.json') });
+  const dropIns = join(managedDir, 'managed-settings.d');
+  let names: string[] = [];
+  try {
+    names = readdirSync(dropIns);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') return null;
+  }
+  for (const n of names.filter((n) => !n.startsWith('.') && n.endsWith('.json')).sort()) {
+    add({ file: join(dropIns, n) });
+  }
+  const roots = new Set<string>();
+  for (const d of projectDirs) {
+    const main = mainCheckout(d);
+    if (main === null) return null;
+    for (const r of [d, ...main]) for (const a of ancestors(r)) roots.add(a);
+  }
+  for (const a of roots) {
+    // A relative sandbox path "resolves to the project root when the
+    // configuration lives in project settings" (docs: sandboxing).
+    add({ file: join(a, '.claude', 'settings.json'), base: a });
+    add({ file: join(a, '.claude', 'settings.local.json'), base: a });
+  }
+  return [...out.values()];
+}
+
+/** Paths a sandbox allow list must not reach: read-protected, and write-protected. */
+interface Protected {
+  read: string[];
+  write: string[];
+}
+
+const fold = (p: string): string => (process.platform === 'darwin' ? p.toLowerCase() : p);
+
+/**
+ * Whether a sandbox `allowRead`/`allowWrite` entry reaches a protected path:
+ * equals it, sits under it, or (with `contains`) holds it. `~/` resolves in
+ * HOME, a relative path at `base` (no base: doubt), and a glob is taken as
+ * its literal parent dir, holding whatever it might match. Compared in both
+ * logical and realpath forms, case-folded on darwin. A non-string is doubt.
+ */
+function allowReaches(
+  entry: unknown,
+  base: string | undefined,
+  home: string,
+  targets: string[],
+  contains: boolean,
+): boolean {
+  if (typeof entry !== 'string' || entry === '') return true;
+  let p = entry;
+  if (p === '~' || p.startsWith('~/')) p = join(home, p.slice(1));
+  else if (!p.startsWith('/')) {
+    if (base === undefined) return true;
+    p = join(base, p);
+  }
+  let holds = contains;
+  const g = p.search(/[*?[\]{}]/);
+  if (g >= 0) {
+    p = p.slice(0, p.lastIndexOf('/', g) + 1) || '/';
+    holds = true;
+  }
+  const forms = new Set([resolve(p)]);
+  const real = tryRealpathOrParent(resolve(p));
+  if (real) forms.add(real);
+  const under = (x: string, d: string): boolean => d === '/' || isUnder(x, d);
+  for (const raw of forms) {
+    const c = fold(raw);
+    for (const t of targets) {
+      const f = fold(t);
+      if (under(c, f) || (holds && under(f, c))) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Whether a parsed settings file (not the user's) could weaken the sandbox:
+ * it turns it off, re-allows the unsandboxed retry, drops fail-if-unavailable,
+ * turns filesystem isolation off, opens a protected path through
+ * `allowRead`/`allowWrite`, or excludes a command other than `robin *`. A
+ * shape Claude Code would reject counts as weakening too.
+ */
+function weakens(s: unknown, base: string | undefined, home: string, prot: Protected): boolean {
+  if (!isPlainObject(s)) return true;
+  const sandbox = s.sandbox;
+  if (sandbox === undefined) return false;
+  if (!isPlainObject(sandbox)) return true;
+  if (sandbox.enabled === false) return true;
+  if (sandbox.allowUnsandboxedCommands === true) return true;
+  if (sandbox.failIfUnavailable === false) return true;
+  const fs = sandbox.filesystem;
+  if (fs !== undefined) {
+    if (!isPlainObject(fs) || fs.disabled === true) return true;
+    for (const [key, targets] of [
+      ['allowRead', prot.read],
+      ['allowWrite', prot.write],
+    ] as const) {
+      const list = fs[key];
+      if (list === undefined) continue;
+      if (!Array.isArray(list)) return true;
+      if (list.some((e) => allowReaches(e, base, home, targets, true))) return true;
+    }
+  }
+  const ex = sandbox.excludedCommands;
+  if (ex === undefined) return false;
+  return !Array.isArray(ex) || ex.some((e) => !SANDBOX_EXCLUDED_COMMANDS.includes(e));
 }
 
 /**
  * The guard's relax check: the OS sandbox is installed and healthy for this
- * HOME, so sandboxed Bash can't read any protected path. All must hold: the
- * sidecar exists and is a record for this settings file; settings.json has
- * `sandbox.enabled: true` and `allowUnsandboxedCommands: false`; its
- * `denyRead` holds every path of the current protected set; and no managed or
- * project settings file switches either flag back or fails to parse. Returns
- * the commands that still run unsandboxed (they stay strict), or null on any
- * doubt. Reads a few small files; never throws.
+ * user settings file (`CLAUDE_CONFIG_DIR` honoured), so sandboxed Bash can't
+ * read any protected path. All must hold:
+ * - the sidecar exists and is a record for this settings file;
+ * - settings.json has `sandbox.enabled: true`, `allowUnsandboxedCommands:
+ *   false`, `failIfUnavailable: true` and filesystem isolation on;
+ * - its `denyRead` holds every path of the current protected set, and its
+ *   `denyWrite` every entry the install writes (protected paths, the host
+ *   cache, and in open mode the startup paths and a moved config dir);
+ * - its own `allowRead`/`allowWrite` don't re-open a protected path (equal
+ *   or under it: `allowWrite ["~/"]` is the open mode's own entry);
+ * - no managed, drop-in, project or local settings file weakens it
+ *   (`weakens`), fails to read, or fails to parse.
+ * Returns the commands that still run unsandboxed (they stay strict), or null
+ * on any doubt. Reads each file once; never throws.
  */
 export function verifiedSecretSandbox(opts: {
   home?: string;
@@ -1077,28 +1255,76 @@ export function verifiedSecretSandbox(opts: {
   protectedPaths?: ProtectedPaths;
   /** Project dirs (`CLAUDE_PROJECT_DIR`, the call's cwd) whose settings could override. */
   projectDirs?: string[];
-  /** Override the managed settings files (tests). */
-  managedSettings?: readonly string[];
+  /** Override the managed settings dir (tests). */
+  managedDir?: string;
 }): OsSandbox | null {
   try {
-    const path = settingsPathFor(opts.home ?? homedir());
-    if (!readSidecar(opts.userData, path)) return null;
+    const home = opts.home ?? homedir();
+    const path = settingsPathFor(home);
+    const sidecar = readSidecar(opts.userData, path);
+    if (!sidecar) return null;
     const settings = readSettings(path);
+    if (!isPlainObject(settings)) return null;
     if (getKey(settings, 'sandbox.enabled') !== true) return null;
     if (getKey(settings, 'sandbox.allowUnsandboxedCommands') !== false) return null;
+    if (getKey(settings, 'sandbox.failIfUnavailable') !== true) return null;
+    if (getKey(settings, 'sandbox.filesystem.disabled') === true) return null;
     const denyRead = getKey(settings, 'sandbox.filesystem.denyRead');
-    if (!Array.isArray(denyRead)) return null;
-    const live = new Set(denyRead);
-    const { dirs, files } = sandboxProtectedPaths(opts.userData, opts.protectedPaths);
-    if (![...dirs, ...files].every((p) => live.has(p))) return null;
+    const denyWrite = getKey(settings, 'sandbox.filesystem.denyWrite');
+    if (!Array.isArray(denyRead) || !Array.isArray(denyWrite)) return null;
+    const { dirs, files, writeOnly } = sandboxProtectedPaths(opts.userData, opts.protectedPaths);
+    const prot: Protected = {
+      read: [...dirs, ...files],
+      write: [...dirs, ...files, ...writeOnly],
+    };
+    const liveRead = new Set(denyRead);
+    if (!prot.read.every((p) => liveRead.has(p))) return null;
+    const mode = sidecar.mode ?? 'open';
+    const wantWrite = [
+      ...prot.write,
+      ...(mode === 'open' ? OPEN_DENY_WRITE : []),
+      ...configDirDenies(home, path, mode),
+    ];
+    const liveWrite = new Set(denyWrite);
+    if (!wantWrite.every((p) => liveWrite.has(p))) return null;
+    // The user's own allow lists: a narrower allow re-opens a denied path.
+    const userBase = dirname(path);
+    for (const [key, targets] of [
+      ['allowRead', prot.read],
+      ['allowWrite', prot.write],
+    ] as const) {
+      const list = getKey(settings, `sandbox.filesystem.${key}`);
+      if (list === undefined) continue;
+      if (!Array.isArray(list)) return null;
+      if (list.some((e) => allowReaches(e, userBase, home, targets, false))) return null;
+    }
     const ex = getKey(settings, 'sandbox.excludedCommands') ?? [];
     if (!Array.isArray(ex) || !ex.every((e) => typeof e === 'string')) return null;
-    const extra = otherSettingsExclusions(
+    const sources = otherSettingsSources(
       path,
       opts.projectDirs ?? [],
-      opts.managedSettings ?? MANAGED_SETTINGS_FILES,
+      opts.managedDir ?? MANAGED_SETTINGS_DIR,
     );
-    if (extra === null) return null;
+    if (sources === null) return null;
+    const extra: string[] = [];
+    for (const src of sources) {
+      let raw: string;
+      try {
+        raw = readFileSync(src.file, 'utf8');
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code === 'ENOENT') continue;
+        return null;
+      }
+      let s: unknown;
+      try {
+        s = JSON.parse(raw);
+      } catch {
+        return null;
+      }
+      if (weakens(s, src.base, home, prot)) return null;
+      const more = getKey(s as Record<string, unknown>, 'sandbox.excludedCommands');
+      if (Array.isArray(more)) extra.push(...(more as string[]));
+    }
     return { excludedCommands: [...new Set([...ex, ...extra])] };
   } catch {
     return null;
@@ -1113,7 +1339,13 @@ export function verifiedSecretSandbox(opts: {
  * Messages carry counts and keys, never values.
  */
 export function secretSandboxProblems(opts: { home?: string; userData: string }): string[] | null {
-  const path = settingsPathFor(opts.home ?? homedir());
+  const home = opts.home ?? homedir();
+  let path: string;
+  try {
+    path = settingsPathFor(home);
+  } catch (e) {
+    return [(e as Error).message];
+  }
   let sidecar: SandboxSidecar | null;
   try {
     sidecar = readSidecar(opts.userData, path);
@@ -1130,7 +1362,7 @@ export function secretSandboxProblems(opts: { home?: string; userData: string })
   const mode = sidecar.mode ?? 'open';
   let desired: SandboxDesired;
   try {
-    desired = sandboxDesired(opts.userData, mode);
+    desired = sandboxDesired(opts.userData, mode, configDirDenies(home, path, mode));
   } catch (e) {
     return [(e as Error).message];
   }

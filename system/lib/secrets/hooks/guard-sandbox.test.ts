@@ -3,11 +3,28 @@
 
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { installSecretSandbox, verifiedSecretSandbox } from '../install.ts';
+import {
+  claudeUserSettingsPath,
+  installSecretHooks,
+  installSecretSandbox,
+  OPEN_DENY_WRITE,
+  uninstallSecretHooks,
+  uninstallSecretSandbox,
+  verifiedSecretSandbox,
+} from '../install.ts';
 import { secretsPaths } from '../store.ts';
 import { loadProtectedPaths } from './guard-paths.ts';
 import { isProtectedAccess, type OsSandbox, PS_ENV_REASON } from './guard-policy.ts';
@@ -16,10 +33,13 @@ import type { HookInput } from './io.ts';
 const GUARD = join(import.meta.dirname, 'guard.ts');
 
 interface Fx {
+  root: string;
   home: string;
   userData: string;
   repo: string;
   settingsPath: string;
+  /** A managed-settings dir for the test (absent until written). */
+  managed: string;
 }
 
 /** HOME with Robin's sandbox installed; user-data with a secrets dir; a plain repo. */
@@ -34,7 +54,14 @@ function fixture(): Fx {
   writeFileSync(join(userData, 'config', 'secrets', '.env'), 'FAKE_KEY=fake-value-0501\n');
   writeFileSync(join(repo, '.env.example'), 'FAKE_KEY=\n');
   installSecretSandbox({ home, userData });
-  return { home, userData, repo, settingsPath: join(home, '.claude', 'settings.json') };
+  return {
+    root,
+    home,
+    userData,
+    repo,
+    settingsPath: join(home, '.claude', 'settings.json'),
+    managed: join(root, 'managed'),
+  };
 }
 
 // biome-ignore lint/suspicious/noExplicitAny: settings JSON
@@ -42,12 +69,12 @@ const readSettings = (f: Fx): any => JSON.parse(readFileSync(f.settingsPath, 'ut
 // biome-ignore lint/suspicious/noExplicitAny: settings JSON
 const writeSettings = (f: Fx, s: any): void => writeFileSync(f.settingsPath, JSON.stringify(s));
 
-const verify = (f: Fx, projectDirs: string[] = [], managed: string[] = []): OsSandbox | null =>
+const verify = (f: Fx, projectDirs: string[] = []): OsSandbox | null =>
   verifiedSecretSandbox({
     home: f.home,
     userData: f.userData,
     projectDirs,
-    managedSettings: managed,
+    managedDir: f.managed,
   });
 
 const bash = (command: string, cwd: string, client?: 'claude' | 'agy'): HookInput => ({
@@ -109,6 +136,70 @@ test('verifiedSecretSandbox: any doubt means strict', () => {
       },
     ],
     [
+      'fail-if-unavailable unset',
+      (f) => {
+        const s = readSettings(f);
+        delete s.sandbox.failIfUnavailable;
+        writeSettings(f, s);
+      },
+    ],
+    [
+      'fail-if-unavailable off',
+      (f) => {
+        const s = readSettings(f);
+        s.sandbox.failIfUnavailable = false;
+        writeSettings(f, s);
+      },
+    ],
+    [
+      'one denyWrite protected path missing',
+      (f) => {
+        const s = readSettings(f);
+        const dir = join(f.userData, 'config', 'secrets');
+        s.sandbox.filesystem.denyWrite = s.sandbox.filesystem.denyWrite.filter(
+          (p: string) => p !== dir,
+        );
+        writeSettings(f, s);
+      },
+    ],
+    [
+      'an open-mode startup-file denyWrite missing',
+      (f) => {
+        const s = readSettings(f);
+        s.sandbox.filesystem.denyWrite = s.sandbox.filesystem.denyWrite.filter(
+          (p: string) => p !== '~/.ssh',
+        );
+        writeSettings(f, s);
+      },
+    ],
+    [
+      'the host-cache dir denyWrite missing',
+      (f) => {
+        const s = readSettings(f);
+        const dir = secretsPaths(f.userData).scanTermsDir;
+        s.sandbox.filesystem.denyWrite = s.sandbox.filesystem.denyWrite.filter(
+          (p: string) => p !== dir,
+        );
+        writeSettings(f, s);
+      },
+    ],
+    [
+      'no denyWrite list',
+      (f) => {
+        const s = readSettings(f);
+        delete s.sandbox.filesystem.denyWrite;
+        writeSettings(f, s);
+      },
+    ],
+    [
+      'user allowRead re-opens a protected file',
+      (f) => {
+        const s = readSettings(f);
+        s.sandbox.filesystem.allowRead = [join(f.userData, 'config', 'secrets', '.env')];
+        writeSettings(f, s);
+      },
+    ],
+    [
       'one denyRead path missing',
       (f) => {
         const s = readSettings(f);
@@ -157,16 +248,240 @@ test('verifiedSecretSandbox: project settings that turn the sandbox off mean str
     assert.equal(verify(f, [join(f.repo, 'sub', 'dir')]), null, 'ancestors count too');
     writeFileSync(join(proj, file), '{}');
   }
-  // Extra excluded commands from a project are merged: they run unsandboxed too.
+  // Managed settings that switch the sandbox off win too.
+  mkdirSync(f.managed, { recursive: true });
+  writeFileSync(
+    join(f.managed, 'managed-settings.json'),
+    JSON.stringify({ sandbox: { enabled: false } }),
+  );
+  assert.equal(verify(f), null);
+});
+
+/** Settings bodies that weaken the sandbox for the protected paths of `f`. */
+function weakening(f: Fx): Array<[string, unknown]> {
+  const secrets = join(f.userData, 'config', 'secrets');
+  const cacheDir = secretsPaths(f.userData).scanTermsDir;
+  return [
+    ['sandbox off', { sandbox: { enabled: false } }],
+    ['unsandboxed retry on', { sandbox: { allowUnsandboxedCommands: true } }],
+    ['fail-if-unavailable off', { sandbox: { failIfUnavailable: false } }],
+    ['filesystem isolation off', { sandbox: { filesystem: { disabled: true } } }],
+    ['allowRead equals a protected dir', { sandbox: { filesystem: { allowRead: [secrets] } } }],
+    ['allowRead, trailing slash', { sandbox: { filesystem: { allowRead: [`${secrets}/`] } } }],
+    ['allowRead contains a protected dir', { sandbox: { filesystem: { allowRead: [f.root] } } }],
+    [
+      'allowRead under a protected dir',
+      { sandbox: { filesystem: { allowRead: [join(secrets, '.env')] } } },
+    ],
+    [
+      'allowRead glob over a protected dir',
+      { sandbox: { filesystem: { allowRead: [`${f.userData}/**`] } } },
+    ],
+    ['allowWrite equals a protected dir', { sandbox: { filesystem: { allowWrite: [secrets] } } }],
+    ['allowWrite over the host cache', { sandbox: { filesystem: { allowWrite: [cacheDir] } } }],
+    ['allowWrite contains a protected dir', { sandbox: { filesystem: { allowWrite: ['/'] } } }],
+    ['allowRead not a list', { sandbox: { filesystem: { allowRead: secrets } } }],
+    ['excludes another command', { sandbox: { excludedCommands: ['docker *'] } }],
+    ['excludedCommands not a list', { sandbox: { excludedCommands: 'robin *' } }],
+    ['top level not an object', []],
+  ];
+}
+
+test('verifiedSecretSandbox: a project, local or managed source that weakens means strict', () => {
+  const f = fixture();
+  const proj = join(f.repo, '.claude');
+  mkdirSync(proj, { recursive: true });
+  const dropIns = join(f.managed, 'managed-settings.d');
+  mkdirSync(dropIns, { recursive: true });
+  const files = [
+    join(proj, 'settings.json'),
+    join(proj, 'settings.local.json'),
+    join(f.managed, 'managed-settings.json'),
+    join(dropIns, '20-policy.json'),
+  ];
+  for (const file of files) {
+    for (const [label, body] of weakening(f)) {
+      writeFileSync(file, JSON.stringify(body));
+      assert.equal(verify(f, [f.repo]), null, `${file}: ${label}`);
+      rmSync(file);
+      assert.notEqual(verify(f, [f.repo]), null, `${file}: ${label} removed`);
+    }
+    writeFileSync(file, '{not json');
+    assert.equal(verify(f, [f.repo]), null, `${file}: not JSON`);
+    rmSync(file);
+  }
+});
+
+test('verifiedSecretSandbox: harmless other sources keep it verified', () => {
+  const f = fixture();
+  const proj = join(f.repo, '.claude');
+  mkdirSync(proj, { recursive: true });
   writeFileSync(
     join(proj, 'settings.json'),
-    JSON.stringify({ sandbox: { excludedCommands: ['docker *'] } }),
+    JSON.stringify({
+      permissions: { allow: ['Bash(ls)'] },
+      sandbox: {
+        enabled: true,
+        failIfUnavailable: true,
+        allowUnsandboxedCommands: false,
+        excludedCommands: ['robin *'],
+        filesystem: { allowRead: [join(f.repo, 'docs')], allowWrite: ['./build', '~/scratch'] },
+      },
+    }),
   );
-  assert.deepEqual(verify(f, [f.repo]), { excludedCommands: ['robin *', 'docker *'] });
-  // Managed settings that switch the sandbox off win too.
-  const managed = join(f.repo, 'managed-settings.json');
-  writeFileSync(managed, JSON.stringify({ sandbox: { enabled: false } }));
-  assert.equal(verify(f, [], [managed]), null);
+  const dropIns = join(f.managed, 'managed-settings.d');
+  mkdirSync(dropIns, { recursive: true });
+  // Claude Code skips hidden files and files not ending in .json.
+  writeFileSync(join(dropIns, '.hidden.json'), '{not json');
+  writeFileSync(join(dropIns, 'notes.txt'), '{not json');
+  writeFileSync(join(dropIns, '10-ok.json'), JSON.stringify({ model: 'x' }));
+  assert.deepEqual(verify(f, [f.repo]), { excludedCommands: ['robin *'] });
+});
+
+test('verifiedSecretSandbox: a relative allowRead resolves at the project root', () => {
+  const f = fixture();
+  const proj = join(f.repo, '.claude');
+  mkdirSync(proj, { recursive: true });
+  // repo and ud are siblings: `../ud/config` from the repo holds the secrets dir.
+  writeFileSync(
+    join(proj, 'settings.json'),
+    JSON.stringify({ sandbox: { filesystem: { allowRead: ['../ud/config'] } } }),
+  );
+  assert.equal(verify(f, [join(f.repo, 'sub')]), null);
+});
+
+test('verifiedSecretSandbox: an allowRead with ~/ resolves in HOME', () => {
+  const f = fixture();
+  const proj = join(f.repo, '.claude');
+  mkdirSync(proj, { recursive: true });
+  // Protect a file under HOME, then re-open it with a ~/ entry.
+  const key = join(f.home, 'keys', 'id.pem');
+  mkdirSync(join(f.home, 'keys'), { recursive: true });
+  writeFileSync(key, 'fake-pem-0503');
+  writeFileSync(secretsPaths(f.userData).redactFiles, `${key}\n`);
+  installSecretSandbox({ home: f.home, userData: f.userData });
+  assert.notEqual(verify(f, [f.repo]), null);
+  writeFileSync(
+    join(proj, 'settings.local.json'),
+    JSON.stringify({ sandbox: { filesystem: { allowRead: ['~/keys'] } } }),
+  );
+  assert.equal(verify(f, [f.repo]), null);
+});
+
+test('verifiedSecretSandbox: an unreadable source means strict', () => {
+  const f = fixture();
+  const proj = join(f.repo, '.claude');
+  mkdirSync(proj, { recursive: true });
+  const file = join(proj, 'settings.local.json');
+  writeFileSync(file, '{}');
+  chmodSync(file, 0o000);
+  assert.equal(verify(f, [f.repo]), null, 'unreadable project file');
+  chmodSync(file, 0o600);
+  assert.notEqual(verify(f, [f.repo]), null);
+  const dropIns = join(f.managed, 'managed-settings.d');
+  mkdirSync(dropIns, { recursive: true });
+  chmodSync(dropIns, 0o000);
+  assert.equal(verify(f, [f.repo]), null, 'unreadable drop-in dir');
+  chmodSync(dropIns, 0o700);
+  assert.notEqual(verify(f, [f.repo]), null);
+});
+
+test('verifiedSecretSandbox: a linked worktree reads the main checkout settings too', () => {
+  const f = fixture();
+  // Main checkout at <root>/main, a linked worktree outside it at <root>/wt.
+  const main = join(f.root, 'main');
+  const wt = join(f.root, 'wt');
+  const gitdir = join(main, '.git', 'worktrees', 'wt');
+  mkdirSync(gitdir, { recursive: true });
+  mkdirSync(join(wt, 'src'), { recursive: true });
+  writeFileSync(join(gitdir, 'commondir'), '../..\n');
+  writeFileSync(join(wt, '.git'), `gitdir: ${gitdir}\n`);
+  assert.notEqual(verify(f, [join(wt, 'src')]), null);
+  mkdirSync(join(main, '.claude'), { recursive: true });
+  writeFileSync(
+    join(main, '.claude', 'settings.local.json'),
+    JSON.stringify({ sandbox: { allowUnsandboxedCommands: true } }),
+  );
+  assert.equal(verify(f, [join(wt, 'src')]), null);
+});
+
+/** Runs `fn` with CLAUDE_CONFIG_DIR set (or unset), restoring it after. */
+function withConfigDir<T>(dir: string | undefined, fn: () => T): T {
+  const prev = process.env.CLAUDE_CONFIG_DIR;
+  if (dir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+  else process.env.CLAUDE_CONFIG_DIR = dir;
+  try {
+    return fn();
+  } finally {
+    if (prev === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = prev;
+  }
+}
+
+test('claudeUserSettingsPath honours CLAUDE_CONFIG_DIR', () => {
+  assert.equal(claudeUserSettingsPath('/h', {}), '/h/.claude/settings.json');
+  assert.equal(claudeUserSettingsPath('/h', { CLAUDE_CONFIG_DIR: '' }), '/h/.claude/settings.json');
+  assert.equal(
+    claudeUserSettingsPath('/h', { CLAUDE_CONFIG_DIR: '/cfg/work/' }),
+    '/cfg/work/settings.json',
+  );
+  assert.throws(() => claudeUserSettingsPath('/h', { CLAUDE_CONFIG_DIR: 'rel/dir' }));
+});
+
+test('CLAUDE_CONFIG_DIR: install, verify and uninstall use the same settings file', () => {
+  const f = fixture();
+  const cfg = join(f.root, 'cfg');
+  const cfgSettings = join(cfg, 'settings.json');
+  // Installed for ~/.claude: another config dir means strict.
+  assert.equal(
+    withConfigDir(cfg, () => verify(f)),
+    null,
+  );
+  // The same dir named through the variable is still verified.
+  assert.notEqual(
+    withConfigDir(join(f.home, '.claude'), () => verify(f)),
+    null,
+  );
+  withConfigDir(cfg, () => installSecretSandbox({ home: f.home, userData: f.userData }));
+  assert.ok(existsSync(cfgSettings), 'sandbox written to the config dir');
+  // biome-ignore lint/suspicious/noExplicitAny: settings JSON
+  const s: any = JSON.parse(readFileSync(cfgSettings, 'utf8'));
+  assert.ok(s.sandbox.filesystem.denyWrite.includes(cfg), 'the config dir is write-denied');
+  assert.notEqual(
+    withConfigDir(cfg, () => verify(f)),
+    null,
+  );
+  assert.equal(
+    withConfigDir(undefined, () => verify(f)),
+    null,
+    'the record is for the config dir now',
+  );
+  assert.equal(
+    withConfigDir('relative/cfg', () => verify(f)),
+    null,
+  );
+  // The hooks use the same resolver.
+  const distRoot = join(f.root, 'dist');
+  mkdirSync(join(distRoot, 'lib', 'secrets', 'hooks'), { recursive: true });
+  writeFileSync(join(distRoot, 'lib', 'secrets', 'hooks', 'guard.js'), '');
+  writeFileSync(join(distRoot, 'lib', 'secrets', 'hooks', 'post-tool.js'), '');
+  const hooks = withConfigDir(cfg, () =>
+    installSecretHooks({ home: f.home, userData: f.userData, distRoot, nodeBin: '/usr/bin/false' }),
+  );
+  assert.equal(hooks.path, cfgSettings);
+  assert.equal(withConfigDir(cfg, () => uninstallSecretHooks({ home: f.home })).replaced, true);
+  const un = withConfigDir(cfg, () =>
+    uninstallSecretSandbox({ home: f.home, userData: f.userData }),
+  );
+  assert.equal(un.path, cfgSettings);
+  assert.equal(un.removed, true);
+  assert.equal(JSON.parse(readFileSync(cfgSettings, 'utf8')).sandbox, undefined);
+});
+
+test('open mode denyWrite covers every startup path', () => {
+  const f = fixture();
+  const dw = readSettings(f).sandbox.filesystem.denyWrite;
+  for (const p of OPEN_DENY_WRITE) assert.ok(dw.includes(p), p);
 });
 
 test('healthy: commands that merely name .env are allowed; strict denies them', () => {
@@ -248,6 +563,28 @@ test('ps that prints environments is denied in every mode; plain ps is not', () 
     'sudo ps eww 1',
     'ps -o pid,etime e',
     'true && ps eww | head',
+    // Basenames, case (APFS is case-insensitive) and wrappers.
+    '/usr/bin/../../bin/ps eww',
+    'PS eww',
+    '/bin/Ps -E',
+    'env ps eww',
+    '/usr/bin/env ps eww',
+    'command ps eww',
+    'exec ps eww',
+    'nice -n 5 ps eww',
+    // Arguments the guard can't see: from stdin, or computed.
+    'echo eww | xargs ps',
+    'xargs ps < flags.txt',
+    'ps $(echo eww)',
+    'ps "$FLAGS"',
+    // A computed command name with a ps token in the text.
+    '$(echo ps) eww',
+    '`echo ps` eww',
+    '"$P" eww; P=ps',
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: shell text
+    '${CMD:-ps} eww',
+    "env -S 'ps eww'",
+    'bash -c "$(echo ps) eww"',
   ]) {
     assert.equal(check(f, bash(cmd, f.repo), os), PS_ENV_REASON, `healthy: ${cmd}`);
     assert.equal(check(f, bash(cmd, f.repo), null), PS_ENV_REASON, `strict: ${cmd}`);
@@ -258,8 +595,14 @@ test('ps that prints environments is denied in every mode; plain ps is not', () 
     'ps -o pid,etime -p 1',
     'ps -axo pid,etime',
     'ps -p $PID',
+    'ps -o pid= -p "$PID"',
+    // A computed name without a ps token, and ps that is not a word.
+    '$(which node) --version',
+    '"$EDITOR" notes.ps',
+    'ls apps steps',
   ]) {
     assert.equal(check(f, bash(cmd, f.repo), os), null, cmd);
+    assert.equal(check(f, bash(cmd, f.repo), null), null, `strict: ${cmd}`);
   }
 });
 

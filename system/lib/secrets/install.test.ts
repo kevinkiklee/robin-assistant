@@ -274,6 +274,35 @@ test('guard command: a ps call reaches node (its environment flags are checked t
   assert.equal(existsSync(marker), true);
 });
 
+test('guard command: any ps token reaches node; ps inside a word does not', () => {
+  const f = fixture();
+  mkdirSync(join(f.userData, 'state', 'runtime'), { recursive: true });
+  for (const command of [
+    'echo eww | xargs ps',
+    'PS eww',
+    '/bin/ps\teww',
+    '$(echo ps) eww',
+    '`echo ps` eww',
+    "env -S 'ps eww'",
+    'x=ps;$x eww',
+    '(ps)',
+    'ps\neww',
+  ]) {
+    const marker = stubDist(f, ECHO_STUB);
+    rmSync(marker, { force: true });
+    const r = runCommand(f, JSON.stringify({ tool_name: 'Bash', tool_input: { command } }));
+    assert.equal(r.status, 0, command);
+    assert.equal(existsSync(marker), true, `reaches node: ${command}`);
+  }
+  for (const command of ['ls apps steps', 'echo maps.psd', 'ls notes.ps']) {
+    const marker = stubDist(f, ECHO_STUB);
+    rmSync(marker, { force: true });
+    const r = runCommand(f, JSON.stringify({ tool_name: 'Bash', tool_input: { command } }));
+    assert.equal(r.status, 0, command);
+    assert.equal(existsSync(marker), false, `shell fast path: ${command}`);
+  }
+});
+
 test('guard command: a node failure becomes a blocking exit 2', () => {
   const f = fixture();
   stubDist(f, 'process.exit(1);');

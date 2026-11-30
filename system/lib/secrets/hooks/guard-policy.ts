@@ -217,9 +217,12 @@ export function psShowsEnv(args: ShellWord[]): boolean {
       if (!t.includes('=') && PS_LONG_VALUED.has(t)) i++;
       continue;
     }
+    // A computed or globbed word could expand to `eww`: fail closed. (Option
+    // values such as `-p $PID` were skipped above.)
+    if (t.includes(UNRESOLVED) || args[i].glob) return true;
     const dashed = t.startsWith('-');
     const cluster = dashed ? t.slice(1) : t;
-    if (!/^[A-Za-z]+$/.test(cluster)) continue; // a pid, a value, an unresolved word
+    if (!/^[A-Za-z]+$/.test(cluster)) continue; // a pid or a value
     const valued = dashed ? PS_DASH_VALUED : PS_BSD_VALUED;
     for (let k = 0; k < cluster.length; k++) {
       const c = cluster[k];
@@ -233,9 +236,38 @@ export function psShowsEnv(args: ShellWord[]): boolean {
   return false;
 }
 
-/** True when some command in `sh` is `ps` printing environments. */
-function psEnvIn(sh: ShellAnalysis): boolean {
-  return sh.commands.some((c) => c.name === 'ps' && psShowsEnv(c.args));
+/**
+ * A `ps` word in raw shell text (any case, as APFS is case-insensitive): not
+ * inside a longer name such as `apps` or `notes.ps`. Mirrors the shell fast
+ * path's `[!A-Za-z0-9_.][Pp][Ss][!A-Za-z0-9_.]` pattern in `../install.ts`.
+ */
+const PS_TOKEN_RE = /(?<![A-Za-z0-9_.])ps(?![A-Za-z0-9_.])/i;
+const SHELL_NAMES = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'eval']);
+const ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*(\[[^\]]*\])?\+?=/;
+
+/**
+ * True when the guard can't tell what a command runs: its name is computed
+ * (`$(echo ps)`, `"$P"`), a wrapper swallowed it (`env -S '…'`), or a shell
+ * or `eval` runs a computed script.
+ */
+function computedCommand(c: ShellCommand): boolean {
+  if (c.name.includes(UNRESOLVED)) return true;
+  if (c.name === '') return c.words.some((w) => !ASSIGNMENT_RE.test(w.text));
+  return SHELL_NAMES.has(c.name) && c.args.some((a) => a.text.includes(UNRESOLVED));
+}
+
+/**
+ * True when some command in `sh` is `ps` printing environments, or may be:
+ * `ps` (any path, any case, behind any wrapper) with `e`/`E` flags or with
+ * arguments the guard can't see (`xargs`, a computed word); or a command the
+ * guard can't resolve while the raw text holds a `ps` word. Fails closed.
+ */
+function psEnvIn(sh: ShellAnalysis, raw: string): boolean {
+  const psWord = PS_TOKEN_RE.test(raw);
+  return sh.commands.some((c) => {
+    if (c.name.toLowerCase() === 'ps') return c.viaXargs || psShowsEnv(c.args);
+    return psWord && computedCommand(c);
+  });
 }
 
 /**
@@ -1364,9 +1396,9 @@ export function isProtectedAccess(
     const cwd = input.cwd ?? process.cwd();
     const execMatch = ROBIN_SECRET_EXEC_RE.exec(trimmed);
     if (execMatch && EXEC_ENV_DUMP_RE.test(execMatch[1])) return PROTECTED_READ_REASON;
-    if (execMatch && psEnvIn(analyzeShell(execMatch[1], cwd))) return PS_ENV_REASON;
+    if (execMatch && psEnvIn(analyzeShell(execMatch[1], cwd), execMatch[1])) return PS_ENV_REASON;
     const sh = analyzeShell(cmd, cwd);
-    if (psEnvIn(sh)) return PS_ENV_REASON;
+    if (psEnvIn(sh, cmd)) return PS_ENV_REASON;
     // With a verified OS sandbox (Claude only), a sandboxed command can't read
     // the protected paths, so the text checks that stood in for that go. A
     // command that may run unsandboxed (`robin *`) keeps them.
