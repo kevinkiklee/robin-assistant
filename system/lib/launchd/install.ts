@@ -95,7 +95,8 @@ export function installDaemonLaunchd(
   // Record the instance pointer so bare CLI invocations (without ROBIN_USER_DATA_DIR
   // in their environment, e.g. a plain shell) resolve to this installed instance
   // rather than the empty XDG stub. The plist already sets the same value via env.
-  writeUserDataPointer(spec.userDataDir, { home: opts?.home });
+  // An explicit home owns the pointer too, never the process's XDG_CONFIG_HOME.
+  writeUserDataPointer(spec.userDataDir, opts?.home ? { home: opts.home, env: {} } : undefined);
   if (opts?.skipLoad) return { plistPath: path, loaded: false, alreadyLoaded: false };
   let alreadyLoaded = false;
   try {

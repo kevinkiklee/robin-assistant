@@ -166,7 +166,9 @@ export async function installDaemonSystemd(
   mkdirSync(join(spec.userDataDir, 'observability', 'logs'), { recursive: true });
   writeFileSync(path, renderDaemonUnit(spec, { home: opts?.home }));
   const timers = writeUserTimers(spec, { home: opts?.home });
-  writeUserDataPointer(spec.userDataDir, { home: opts?.home });
+  // An explicit home owns the pointer too: the process's XDG_CONFIG_HOME belongs to the
+  // real home, and honouring it would write outside the given one (CI sets it).
+  writeUserDataPointer(spec.userDataDir, opts?.home ? { home: opts.home, env: {} } : undefined);
   const lingerEnabled = await isLingerEnabled(exec);
   if (opts?.skipLoad) return { unitPath: path, loaded: false, lingerEnabled };
   await exec('systemctl', ['--user', 'daemon-reload']);

@@ -92,6 +92,28 @@ test('installDaemonLaunchd (skipLoad=true): writes plist without invoking launch
   assert.match(xml, /<string>\/repo\/dist\/surfaces\/cli\/index\.js<\/string>/);
 });
 
+test('installDaemonLaunchd: an explicit home ignores the process XDG_CONFIG_HOME', {
+  skip: darwinOnly,
+}, () => {
+  const home = mkdtempSync(join(tmpdir(), 'robin-launchd-'));
+  const userDataDir = mkdtempSync(join(tmpdir(), 'robin-ud-'));
+  const xdg = mkdtempSync(join(tmpdir(), 'robin-xdg-'));
+  const saved = process.env.XDG_CONFIG_HOME;
+  process.env.XDG_CONFIG_HOME = xdg;
+  try {
+    installDaemonLaunchd(
+      { nodePath: '/opt/node/bin/node', cliPath: '/repo/dist/surfaces/cli/index.js', userDataDir },
+      { home, skipLoad: true },
+    );
+  } finally {
+    if (saved === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = saved;
+  }
+  const pointer = join(home, '.config', 'robin', 'user-data-dir');
+  assert.equal(readFileSync(pointer, 'utf8').trim(), userDataDir);
+  assert.throws(() => readFileSync(join(xdg, 'robin', 'user-data-dir')), /ENOENT/);
+});
+
 test('uninstallDaemonLaunchd: returns removed=false when plist absent', {
   skip: darwinOnly,
 }, () => {

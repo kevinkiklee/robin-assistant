@@ -115,6 +115,24 @@ describe('installDaemonSystemd', () => {
     const pointer = join(home, '.config', 'robin', 'user-data-dir');
     assert.equal(readFileSync(pointer, 'utf8').trim(), ud);
   });
+  it('an explicit home ignores the process XDG_CONFIG_HOME (set on CI runners)', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'sd-'));
+    const ud = mkdtempSync(join(tmpdir(), 'sd-ud-'));
+    const xdg = mkdtempSync(join(tmpdir(), 'sd-xdg-'));
+    const saved = process.env.XDG_CONFIG_HOME;
+    process.env.XDG_CONFIG_HOME = xdg;
+    try {
+      await installDaemonSystemd(
+        { ...spec, userDataDir: ud },
+        { home, exec: fakeExec('yes').exec, skipLoad: true },
+      );
+    } finally {
+      if (saved === undefined) delete process.env.XDG_CONFIG_HOME;
+      else process.env.XDG_CONFIG_HOME = saved;
+    }
+    assert.equal(readFileSync(join(home, '.config', 'robin', 'user-data-dir'), 'utf8').trim(), ud);
+    assert.equal(existsSync(join(xdg, 'robin', 'user-data-dir')), false);
+  });
   it('reports linger state', async () => {
     for (const [v, want] of [
       ['no', false],
