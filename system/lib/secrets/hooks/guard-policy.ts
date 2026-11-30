@@ -1207,6 +1207,59 @@ function shellSearchReason(sh: ShellAnalysis, raw: string, paths: ProtectedPaths
   return null;
 }
 
+/** sed's file-writing forms (`w`, `W`, `s///w`): any such letter keeps a script a normal word. */
+const SED_WRITES_RE = /w/i;
+/** Also sed's file-reading and command forms (`r`, `R`, `e`). */
+const SED_FILE_RE = /[wre]/i;
+
+/**
+ * The sed script words that name no file: the `-e`/`--expression`
+ * values, or the first operand when no script option is given. sed touches
+ * files only through `w`/`W` (and `s///w`), `r`/`R` and `e`, so a script with
+ * none of the `active` letters is text (`s#$HOME#~#`, whose `#` and `~` the zsh glob
+ * matcher would read as wildcards over the locked names). Any script that
+ * does hold a `w`, and a `-f` script file, stays a normal word.
+ */
+function inertSedScripts(c: ShellCommand, active: RegExp): Set<ShellWord> {
+  const out = new Set<ShellWord>();
+  if (c.name !== 'sed' && c.name !== 'gsed') return out;
+  const scripts: ShellWord[] = [];
+  let given = false;
+  let endOpts = false;
+  const ops: ShellWord[] = [];
+  for (let i = 0; i < c.args.length; i++) {
+    const t = c.args[i].text;
+    if (endOpts || !t.startsWith('-') || t === '-') {
+      ops.push(c.args[i]);
+    } else if (t === '--') {
+      endOpts = true;
+    } else if (t === '--expression') {
+      given = true;
+      if (c.args[i + 1]) scripts.push(c.args[++i]);
+    } else if (t.startsWith('--expression=')) {
+      given = true;
+      scripts.push({ ...c.args[i], text: t.slice('--expression='.length) });
+    } else if (t.startsWith('--')) {
+      if (t === '--file' || t.startsWith('--file=')) given = true;
+    } else if (/^-[a-zA-Z]*[ef]/.test(t)) {
+      // `-e script`, `-ne script`, `-escript`; `-f file` names a script file (a normal word).
+      given = true;
+      const k = t.search(/[ef]/);
+      const rest = t.slice(k + 1);
+      if (t[k] === 'e') {
+        if (rest !== '') scripts.push({ ...c.args[i], text: rest });
+        else if (c.args[i + 1]) scripts.push(c.args[++i]);
+      } else if (rest === '') i++;
+    }
+  }
+  if (!given && ops[0]) scripts.push(ops[0]);
+  for (const s of scripts) {
+    if (active.test(s.text)) continue;
+    for (const w of c.words) if (w.text === s.text) out.add(w);
+  }
+  return out;
+}
+
 /**
  * A write into a locked dir (`secret-scripts/`): any edit tool, or a shell
  * command naming a path inside it. The shell half is a best-effort tripwire
@@ -1249,7 +1302,9 @@ function lockedWrite(
     }
   }
   for (const c of sh.commands) {
+    const inert = inertSedScripts(c, SED_WRITES_RE);
     for (const w of c.words) {
+      if (inert.has(w)) continue;
       if (shellWordHits(w, c, cwds, sets.lockedNames, inLocked, { exact: [], dirs: locked })) {
         return SCRIPTS_WRITE_REASON;
       }
@@ -1446,7 +1501,9 @@ function secretFileAccess(
       const isProt = (p: string): boolean => isProtectedPath(p, paths);
       const targets = { exact: sets.exact, dirs: sets.dirs };
       for (const c of sh.commands) {
+        const inert = inertSedScripts(c, SED_FILE_RE);
         for (const w of c.words) {
+          if (inert.has(w)) continue;
           if (shellWordHits(w, c, cwds, sets.names, isProt, targets)) return PROTECTED_READ_REASON;
         }
       }

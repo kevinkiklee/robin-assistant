@@ -14,6 +14,7 @@ import { secretsPaths } from '../store.ts';
 import { loadProtectedPaths } from './guard-paths.ts';
 import {
   canonicalPath,
+  decideGuard,
   isProtectedAccess,
   PROTECTED_OVERWRITE_REASON,
   PROTECTED_READ_REASON,
@@ -360,4 +361,57 @@ test('hard link: the walk does not follow a symlinked dir out of the protected t
   symlinkSync(elsewhere, join(dir, 'outside-link'));
   linkSync(join(elsewhere, 'note'), join(root, 'note-2'));
   assert.equal(isProtectedAccess(read(join(root, 'note-2')), paths), null);
+});
+
+// ── sed scripts and find listings (false "Writing into secret-scripts/") ────
+
+test('sed script text is not a path: `s#$HOME#~#` after an env-file find is allowed, w-commands stay denied', () => {
+  const { u, dir, paths } = scriptsTree();
+  const proj = join(u, 'ws', 'proj');
+  mkdirSync(proj, { recursive: true });
+  const envFile = join(proj, '.env.local');
+  writeFileSync(envFile, 'FAKE=fake-value-0004\n');
+  const withEnv: ProtectedPaths = { ...paths, exact: new Set([...paths.exact, envFile]) };
+  const prevHome = process.env.HOME;
+  if (prevHome === undefined) throw new Error('HOME unset');
+  process.env.HOME = u;
+  const sandbox = { excludedCommands: [] as string[] };
+  const decide = (command: string, strict = false) =>
+    decideGuard(
+      { session_id: 's1', tool_name: 'Bash', tool_input: { command }, cwd: u },
+      null,
+      new Date(),
+      { protectedPaths: withEnv, ...(strict ? {} : { osSandbox: sandbox }) },
+    );
+  try {
+    const listing = `find ${proj} -maxdepth 3 -name .env.local -not -path "*/node_modules/*" 2>/dev/null | head -1`;
+    for (const cmd of [
+      `${listing} | sed "s#$HOME#~#"`,
+      `${listing} | sed -e "s#$HOME#~#"`,
+      `${listing} | sed 's#a#b#;s~x~y~'`,
+      `echo a | sed "s#$HOME#~#"`,
+      listing,
+    ]) {
+      assert.equal(decide(cmd).decision, 'allow', cmd);
+    }
+    // sed's `w`/`W` commands and the `s///w` flag write a file: still refused when it is locked.
+    for (const cmd of [
+      `sed -n 'w ${dir}/a.js' f`,
+      `sed -n 'W ${dir}/a.js' f`,
+      `sed 's/a/b/w ${dir}/a.js' f`,
+      `sed -e 's#a#b#w ${dir}/a.js' f`,
+    ]) {
+      assert.deepEqual(decide(cmd), { decision: 'deny', reason: SCRIPTS_WRITE_REASON }, cmd);
+    }
+    // Listing env files is fine; reading them through find or xargs is not.
+    for (const cmd of [
+      `find ${proj} -name .env.local -exec cat {} \\;`,
+      `find ${proj} -name .env.local | xargs cat`,
+      `find ${proj} -name '.env*' | head -1 | xargs cat`,
+    ]) {
+      assert.equal(decide(cmd, true).decision, 'deny', cmd);
+    }
+  } finally {
+    process.env.HOME = prevHome;
+  }
 });
