@@ -653,6 +653,17 @@ test('guard hook: relaxes for Claude with a verified sandbox, not otherwise', ()
     }),
   );
   assert.equal(agy.decision, 'deny', 'agy stays strict');
+  // Project env files: kept out of context even with a healthy sandbox.
+  writeFileSync(join(f.repo, '.env.local'), 'FAKE_KEY=fake-value-0502\n');
+  for (const envCall of [
+    bash('cat .env.local', f.repo),
+    { session_id: 's1', tool_name: 'Read', tool_input: { file_path: '.env.local' }, cwd: f.repo },
+  ]) {
+    const out = JSON.parse(runGuard(f, envCall));
+    assert.equal(out.hookSpecificOutput.permissionDecision, 'deny');
+    assert.match(out.hookSpecificOutput.permissionDecisionReason, /robin secret check/);
+  }
+  assert.equal(runGuard(f, bash('ls -la .env.local', f.repo)), '', 'naming it is fine');
   // One missing denyRead entry: strict again.
   const s = readSettings(f);
   s.sandbox.filesystem.denyRead.pop();

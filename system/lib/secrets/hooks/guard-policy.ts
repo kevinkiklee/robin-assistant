@@ -10,6 +10,7 @@ import { lstatSync, readdirSync, readlinkSync, realpathSync, statSync } from 'no
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { hashText } from '../clipboard.ts';
+import { ENV_NAME_SAMPLES, isProjectEnvFile } from '../project-env.ts';
 import { ARM_TTL_MS, isExpired, type SecretWindow } from '../window.ts';
 import {
   analyzeShell,
@@ -1329,10 +1330,24 @@ function backstopHit(cmd: string, sets: CanonicalSets): string | undefined {
 
 /**
  * Outside-window protection: blocks reading or destructively overwriting
- * protected secret files and reading the clipboard via shell. Returns a deny
- * reason or null when allowed.
+ * protected secret files, reading the clipboard via shell, and reading project
+ * env files into context (`projectEnvAccess`). Returns a deny reason or null
+ * when allowed.
  */
 export function isProtectedAccess(
+  input: HookInput,
+  paths: ProtectedPaths,
+  resolvedTargetPath?: string,
+  osSandbox?: OsSandbox,
+): string | null {
+  return (
+    secretFileAccess(input, paths, resolvedTargetPath, osSandbox) ??
+    projectEnvAccess(input, resolvedTargetPath)
+  );
+}
+
+/** Robin's own secret files, the clipboard and `ps` environments. */
+function secretFileAccess(
   input: HookInput,
   paths: ProtectedPaths,
   resolvedTargetPath?: string,
@@ -1449,6 +1464,454 @@ export function isProtectedAccess(
         if (mentionsPath(cmd, d)) return PROTECTED_READ_REASON;
       }
     }
+  }
+  return null;
+}
+
+// ── Project env files (`.env`, `.env.local`, …) ───────────────────────────
+//
+// Accidental-leak protection, not a boundary (see `../project-env.ts`). In
+// every mode (strict, a verified sandbox, agy): file tools and Grep/Glob aimed
+// at one, and shell commands that read one by a resolved path argument, are
+// refused. Dev tools that load one themselves (`next dev`, prisma, dotenv)
+// are not, and naming one (`ls`, `test -f`, `.gitignore` edits) is fine.
+
+/** Deny reason for reading (or editing) a project env file. */
+export function envReadReason(path: string): string {
+  return `Project env files stay out of context: run \`robin secret check ${path}\` for key names and fingerprints, or \`robin secret set <NAME> --to ${path}\` to add a key.`;
+}
+
+/** Deny reason for overwriting an existing project env file. */
+export function envOverwriteReason(path: string): string {
+  return `Overwriting an existing project env file would wipe its keys: run \`robin secret set <NAME> --to ${path}\` to add one.`;
+}
+
+/** File tools that read or rewrite part of a file (all refused on an env file). */
+const ENV_READ_EDIT_TOOLS = new Set([
+  'Read',
+  'read_file',
+  'view_file',
+  'NotebookRead',
+  'Edit',
+  'MultiEdit',
+  'NotebookEdit',
+  'edit_file',
+  'replace_file_content',
+  'multi_replace_file_content',
+]);
+
+/** True when a file tool's target is an env file by name, or a link to one. */
+function envToolTarget(raw: string | undefined, cwd?: string, resolved?: string): boolean {
+  if (raw === undefined) return false;
+  if (isProjectEnvFile(raw)) return true;
+  const real = realpathNative(resolveMaybeRelative(raw, cwd));
+  return [real, resolved].some((p) => p !== undefined && isProjectEnvFile(p));
+}
+
+function pathExists(p: string): boolean {
+  try {
+    statSync(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * True when one glob segment (a file name) could name an env file. A shell
+ * glob only reaches a dotfile when the pattern itself starts with a dot, so
+ * callers skip the rest. `literalEnv` (the Grep/Glob tools) also requires the
+ * letters `env` in the pattern, so `*` or `*.ts` is a folder search, not a
+ * request for env files.
+ */
+function envGlobSegment(seg: string, literalEnv: boolean): boolean {
+  if (!GLOB_CHAR_RE.test(seg)) return isProjectEnvFile(seg);
+  if (literalEnv && !fold(seg).includes('env')) return false;
+  const re = globRegExp(seg);
+  const prefix = seg.slice(0, seg.search(GLOB_CHAR_RE));
+  return [...ENV_NAME_SAMPLES, `${prefix}x`].some((n) => isProjectEnvFile(n) && re.test(n));
+}
+
+/** True when a Grep `glob` or a Glob `pattern` explicitly names an env file. */
+function globNamesEnv(pattern: string): boolean {
+  for (const alt of expandBraces(pattern) ?? [pattern]) {
+    const seg = alt.slice(alt.lastIndexOf('/') + 1);
+    if (seg !== '' && envGlobSegment(seg, true)) return true;
+  }
+  return false;
+}
+
+/**
+ * Lists `bases` for a name matching `re` that is an env file: true on a
+ * match, false when every folder was listed (or is missing) without one,
+ * undefined when some folder couldn't be listed.
+ */
+function listedEnvMatch(bases: string[], re: RegExp): boolean | undefined {
+  let complete = true;
+  for (const b of bases) {
+    let names: string[];
+    try {
+      names = readdirSync(b);
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') complete = false;
+      continue;
+    }
+    if (names.some((n) => re.test(n) && isProjectEnvFile(n))) return true;
+  }
+  return complete ? false : undefined;
+}
+
+/** Cap on folders a glob's directory part may expand to before the guard gives up listing. */
+const ENV_GLOB_MAX_DIRS = 2000;
+
+/**
+ * The folders `segs` (a glob's directory part) expand to from `starts`, as
+ * the shell would (a wildcard skips dotfiles unless the segment starts with a
+ * dot). Undefined when the guard can't tell: `**`, an unreadable folder, or
+ * past ENV_GLOB_MAX_DIRS.
+ */
+function expandGlobDirs(starts: string[], segs: string[]): string[] | undefined {
+  let cur = starts;
+  for (const s of segs) {
+    if (s === '' || s === '.') continue;
+    if (!GLOB_CHAR_RE.test(s)) {
+      cur = cur.map((d) => (d === '/' ? `/${s}` : `${d}/${s}`));
+      continue;
+    }
+    if (s.includes('**')) return undefined;
+    const re = globRegExp(s);
+    const next: string[] = [];
+    for (const d of cur) {
+      let names: string[];
+      try {
+        names = readdirSync(d);
+      } catch (e) {
+        const code = (e as NodeJS.ErrnoException).code;
+        if (code === 'ENOENT' || code === 'ENOTDIR') continue;
+        return undefined;
+      }
+      for (const n of names) {
+        if (n.startsWith('.') && !s.startsWith('.')) continue;
+        if (!re.test(n)) continue;
+        next.push(d === '/' ? `/${n}` : `${d}/${n}`);
+        if (next.length > ENV_GLOB_MAX_DIRS) return undefined;
+      }
+    }
+    cur = next;
+  }
+  return cur;
+}
+
+/** The env file a glob word could expand to (as written), else undefined. */
+function envGlobHit(t: string, c: ShellCommand): string | undefined {
+  for (const alt of expandBraces(t) ?? [t]) {
+    const segs = alt.split('/');
+    const seg = segs[segs.length - 1];
+    if (!GLOB_CHAR_RE.test(seg)) {
+      if (isProjectEnvFile(seg)) return alt;
+      continue;
+    }
+    // A wildcard reaches a dotfile only when the pattern itself starts with a dot.
+    if (!seg.startsWith('.')) continue;
+    let bases: string[] | undefined;
+    if (isAbsolute(alt)) bases = expandGlobDirs(['/'], segs.slice(1, -1));
+    else if (!c.unknownCwd) bases = expandGlobDirs(c.cwds, segs.slice(0, -1));
+    if (bases !== undefined) {
+      const listed = listedEnvMatch(bases, globRegExp(seg));
+      if (listed === true) return alt;
+      if (listed === false) continue;
+    }
+    // The folder can't be listed: judge the pattern by the names it could match.
+    if (envGlobSegment(seg, false)) return alt;
+  }
+  return undefined;
+}
+
+/** The env file a shell word reads (as written), else undefined. */
+function envWordHit(w: ShellWord, c: ShellCommand): string | undefined {
+  const t = w.text;
+  if (t === '') return undefined;
+  if (!w.resolved) {
+    const shown = t.replaceAll(UNRESOLVED, '…');
+    const seg = t.slice(t.lastIndexOf('/') + 1);
+    if (!seg.includes(UNRESOLVED)) return isProjectEnvFile(seg) ? shown : undefined;
+    // `${X}.env`: the unknown parts match anything; a bare `$F` names nothing.
+    const lits = seg.split(UNRESOLVED);
+    if (lits.every((l) => l === '')) return undefined;
+    const re = new RegExp(`^${lits.map(escapeRe).join('.*')}$`, CASE_FOLD ? 'is' : 's');
+    return ENV_NAME_SAMPLES.some((n) => re.test(n)) ? shown : undefined;
+  }
+  if (w.glob) return envGlobHit(t, c);
+  if (isProjectEnvFile(t)) return t;
+  // A link to an env file reads it too.
+  for (const p of isAbsolute(t) ? [t] : c.cwds.map((d) => `${d}/${t}`)) {
+    const real = realpathNative(p);
+    if (real !== undefined && isProjectEnvFile(real)) return t;
+  }
+  return undefined;
+}
+
+/** `table[key]` for an own key only (a command named `constructor` finds nothing). */
+function own(table: Record<string, string>, key: string): string | undefined {
+  return Object.hasOwn(table, key) ? table[key] : undefined;
+}
+
+/** Commands that print or transform every file operand they get. */
+const ENV_FILE_READERS = new Set([
+  'cat',
+  'less',
+  'more',
+  'head',
+  'tail',
+  'bat',
+  'batcat',
+  'cut',
+  'sort',
+  'uniq',
+  'strings',
+  'xxd',
+  'od',
+  'hexdump',
+  'base64',
+  'diff',
+  'cmp',
+  'nl',
+  'tac',
+  'rev',
+  'paste',
+  'column',
+  'fold',
+  'view',
+]);
+
+/**
+ * Commands whose first operand is a pattern or script unless an option gave
+ * one; the letters are those options (`grep -e`, `sed -f`).
+ */
+const ENV_SCRIPT_OPTS: Record<string, string> = {
+  grep: 'ef',
+  egrep: 'ef',
+  fgrep: 'ef',
+  ggrep: 'ef',
+  rg: 'ef',
+  ag: '',
+  sed: 'ef',
+  gsed: 'ef',
+  awk: 'f',
+  gawk: 'ef',
+  mawk: 'f',
+  nawk: 'f',
+  jq: 'f',
+};
+
+/** Short options that take a value (the next word, or the rest of the cluster). */
+const ENV_VALUED_OPTS: Record<string, string> = {
+  grep: 'ABCDdm',
+  egrep: 'ABCDdm',
+  fgrep: 'ABCDdm',
+  ggrep: 'ABCDdm',
+  rg: 'ABCEMTgjmrt',
+  ag: 'ABCGgm',
+  head: 'nc',
+  tail: 'nc',
+  cut: 'bcdf',
+  sort: 'koStT',
+  awk: 'vF',
+  gawk: 'vF',
+  mawk: 'vF',
+  nawk: 'vF',
+  base64: 'bo',
+  od: 'AjNt',
+  hexdump: 'enosf',
+  xxd: 'cglos',
+  diff: 'CDFILSUWx',
+};
+
+/** Short options whose value is itself a file the command reads. */
+const ENV_FILE_OPTS: Record<string, string> = {
+  grep: 'f',
+  egrep: 'f',
+  fgrep: 'f',
+  ggrep: 'f',
+  rg: 'f',
+  sed: 'f',
+  gsed: 'f',
+  awk: 'f',
+  gawk: 'f',
+  mawk: 'f',
+  nawk: 'f',
+  jq: 'f',
+  base64: 'i',
+};
+
+/** The operands of a reader that are files it reads (option values included). */
+function readerFiles(name: string, args: ShellWord[]): ShellWord[] {
+  const files: ShellWord[] = [];
+  const ops: ShellWord[] = [];
+  const valued = own(ENV_VALUED_OPTS, name) ?? '';
+  const fileOpts = own(ENV_FILE_OPTS, name) ?? '';
+  const scriptOpts = own(ENV_SCRIPT_OPTS, name);
+  let scriptGiven = false;
+  let endOpts = false;
+  for (let i = 0; i < args.length; i++) {
+    const w = args[i];
+    const t = w.text;
+    if (endOpts || !t.startsWith('-') || t === '-') {
+      ops.push(w);
+      continue;
+    }
+    if (t === '--') {
+      endOpts = true;
+      continue;
+    }
+    if (t.startsWith('--')) {
+      const eq = t.indexOf('=');
+      const opt = eq < 0 ? t : t.slice(0, eq);
+      const isFile = opt === '--file' || opt === '--input';
+      const isScript = opt === '--regexp' || opt === '--expression' || opt === '--file';
+      if (isScript) scriptGiven = true;
+      let value: ShellWord | undefined;
+      if (eq >= 0) value = { ...w, text: t.slice(eq + 1) };
+      else if (isFile || isScript) value = args[++i];
+      if (value && (isFile || (eq >= 0 && !isScript))) files.push(value);
+      continue;
+    }
+    for (let k = 1; k < t.length; k++) {
+      const ch = t[k];
+      const script = scriptOpts?.includes(ch) ?? false;
+      if (!valued.includes(ch) && !fileOpts.includes(ch) && !script) continue;
+      if (script) scriptGiven = true;
+      const value = k + 1 < t.length ? { ...w, text: t.slice(k + 1) } : args[++i];
+      if (value && fileOpts.includes(ch)) files.push(value);
+      break;
+    }
+  }
+  if (scriptOpts !== undefined && !scriptGiven) ops.shift();
+  return [...files, ...ops];
+}
+
+/** Interpreters and the short flags that run inline code (`node -e`, `python -c`). */
+const ENV_EVAL_FLAGS: Record<string, string> = {
+  node: 'ep',
+  nodejs: 'ep',
+  tsx: 'ep',
+  bun: 'e',
+  python: 'c',
+  python3: 'c',
+  ruby: 'e',
+  perl: 'eE',
+  php: 'r',
+};
+/** Interpreter options whose value is the next word (`node -r dotenv/config`). */
+const INTERPRETER_VALUED = new Set(['-r', '--require', '--import', '--loader', '-C', '-W', '-X']);
+
+/** The inline code word of an interpreter call, else undefined. */
+function evalScript(name: string, args: ShellWord[]): ShellWord | undefined {
+  const letters = own(ENV_EVAL_FLAGS, name);
+  if (letters === undefined) return undefined;
+  for (let i = 0; i < args.length; i++) {
+    const t = args[i].text;
+    if (t === '--' || !t.startsWith('-')) return undefined; // a script file: the rest are its args
+    if (/^--(?:eval|print)=/.test(t)) return { ...args[i], text: t.slice(t.indexOf('=') + 1) };
+    if (t === '--eval' || t === '--print') return args[i + 1];
+    if (/^-[A-Za-z]+$/.test(t) && letters.includes(t[t.length - 1])) return args[i + 1];
+    if (INTERPRETER_VALUED.has(t)) i++;
+  }
+  return undefined;
+}
+
+/** An env file named inside inline code (`readFileSync('.env.local')`), else undefined. */
+function envInScript(text: string): string | undefined {
+  return text.split(/[\s'"`()[\]{},;:+<>|&=]+/).find((tok) => tok !== '' && isProjectEnvFile(tok));
+}
+
+/** Commands that print the environment they were given. */
+const ENV_DUMPERS = new Set(['printenv', 'env', 'set', 'export', 'declare', 'typeset']);
+
+/** The env file one command reads, else undefined. `depth` bounds `dotenv -- cmd` nesting. */
+function commandEnvHit(
+  name: string,
+  args: ShellWord[],
+  c: ShellCommand,
+  depth = 0,
+): string | undefined {
+  let cands: ShellWord[] = [];
+  if (ENV_FILE_READERS.has(name) || own(ENV_SCRIPT_OPTS, name) !== undefined) {
+    cands = readerFiles(name, args);
+  } else if (name === 'cp' || name === 'gcp' || name === 'rsync' || name === 'scp') {
+    // The last operand is the destination; the rest are read.
+    const ops = readerFiles(name, args);
+    cands = ops.slice(0, Math.max(1, ops.length - 1));
+  } else if (name === 'source' || name === '.') {
+    const first = args.find((a) => a.text !== '--');
+    if (first) cands = [first];
+  } else if (own(ENV_EVAL_FLAGS, name) !== undefined) {
+    const script = evalScript(name, args);
+    const hit = script?.resolved ? envInScript(script.text) : undefined;
+    if (hit) return hit;
+  } else if ((name === 'dotenv' || name === 'dotenvx') && depth < 2) {
+    // `dotenv -e .env -- printenv` loads the file and prints it back.
+    const dd = args.findIndex((a) => a.text === '--');
+    if (dd >= 0) {
+      const inner = args.slice(dd + 1);
+      const innerName = fold(basename(inner[0]?.text ?? ''));
+      const opt = args.slice(0, dd).findIndex((a) => a.text === '-e' || a.text === '-f');
+      const file = (opt >= 0 ? args[opt + 1]?.text : undefined) ?? '.env';
+      if (ENV_DUMPERS.has(innerName) || evalScript(innerName, inner.slice(1))) return file;
+      return commandEnvHit(innerName, inner.slice(1), c, depth + 1);
+    }
+  }
+  for (const w of cands) {
+    const hit = envWordHit(w, c);
+    if (hit) return hit;
+  }
+  return undefined;
+}
+
+/** A shell command that reads a project env file into its output, by path argument. */
+function shellEnvReason(cmd: string, cwd: string): string | null {
+  const sh = analyzeShell(cmd, cwd);
+  for (const c of sh.commands) {
+    for (const w of c.words) {
+      if (!w.input) continue;
+      const hit = envWordHit(w, c);
+      if (hit) return envReadReason(hit);
+    }
+    const hit = commandEnvHit(fold(c.name), c.args, c);
+    if (hit) return envReadReason(hit);
+  }
+  return null;
+}
+
+/** Project env files: file tools, Grep/Glob and shell readers, in every mode. */
+function projectEnvAccess(input: HookInput, resolvedTargetPath?: string): string | null {
+  const ti = input.tool_input;
+  const raw = targetPathOf(input);
+  if (ENV_READ_EDIT_TOOLS.has(input.tool_name)) {
+    return envToolTarget(raw, input.cwd, resolvedTargetPath) ? envReadReason(raw ?? '') : null;
+  }
+  if (OVERWRITE_TOOLS.has(input.tool_name)) {
+    if (input.tool_name === 'write_file' && ti.Append === true) return null;
+    if (!raw || !envToolTarget(raw, input.cwd, resolvedTargetPath)) return null;
+    return pathExists(resolveMaybeRelative(raw, input.cwd)) ? envOverwriteReason(raw) : null;
+  }
+  if (input.tool_name === 'Grep' || input.tool_name === 'grep_search') {
+    if (envToolTarget(raw, input.cwd, resolvedTargetPath)) return envReadReason(raw ?? '');
+    const globs = [ti.glob, ...(Array.isArray(ti.Includes) ? ti.Includes : [ti.Includes])];
+    const named = globs.find((g): g is string => typeof g === 'string' && globNamesEnv(g));
+    return named ? envReadReason(named) : null;
+  }
+  if (input.tool_name === 'Glob') {
+    const path = typeof ti.path === 'string' && ti.path !== '' ? ti.path : undefined;
+    if (envToolTarget(path, input.cwd)) return envReadReason(path ?? '');
+    const pattern = typeof ti.pattern === 'string' ? ti.pattern : '';
+    return globNamesEnv(pattern) ? envReadReason(pattern) : null;
+  }
+  if (isShellTool(input)) {
+    const cmd = commandOf(input);
+    if (!cmd || isRobinSecretCommand(cmd.trim(), ROBIN_SECRET_SAFE_CMD_RE)) return null;
+    return shellEnvReason(cmd, input.cwd ?? process.cwd());
   }
   return null;
 }

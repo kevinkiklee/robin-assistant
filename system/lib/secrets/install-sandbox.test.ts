@@ -21,6 +21,7 @@ import {
   secretSandboxProblems,
   uninstallSecretSandbox,
 } from './install.ts';
+import { PROJECT_ENV_READ_DENY } from './project-env.ts';
 import { installRuleFile } from './rule-file.ts';
 import { secretsPaths } from './store.ts';
 
@@ -232,6 +233,42 @@ test('uninstall --sandbox: a user entry Robin also wanted stays, and prior boole
   assert.equal(s.sandbox.filesystem.denyRead.filter((p: string) => p === f.envLocal).length, 1);
   uninstallSecretSandbox({ home: f.home, userData: f.userData });
   assert.equal(readFileSync(f.settingsPath, 'utf8'), original);
+});
+
+test('install --sandbox: project env Read() rules are Robin-owned, kept on re-install, removed on uninstall', () => {
+  const settings = { permissions: { deny: ['Read(~/.ssh/**)', 'Read(~/**/.env)'] } };
+  const f = fixture(settings);
+  installSecretSandbox(opts(f));
+  installSecretSandbox(opts(f));
+  const deny: string[] = read(f).permissions.deny;
+  for (const r of PROJECT_ENV_READ_DENY) {
+    assert.equal(deny.filter((e) => e === r).length, 1, `one ${r}`);
+  }
+  assert.equal(deny[1], 'Read(~/**/.env)', 'the user rule stays where it was');
+  const sidecar = JSON.parse(readFileSync(sandboxSidecarPath(f.userData), 'utf8'));
+  for (const r of PROJECT_ENV_READ_DENY) {
+    assert.equal(sidecar.added.deny.includes(r), r !== 'Read(~/**/.env)', `sidecar ${r}`);
+  }
+  // No sandbox denyRead: dev tools must still load them.
+  const denyRead: string[] = read(f).sandbox.filesystem.denyRead;
+  assert.ok(!denyRead.some((p) => /\*\*\/\.env/.test(p)));
+  assert.deepEqual(secretSandboxProblems(opts(f)), []);
+  uninstallSecretSandbox({ home: f.home, userData: f.userData });
+  // Robin's go; the user's own identical rule stays.
+  assert.deepEqual(read(f).permissions.deny, ['Read(~/.ssh/**)', 'Read(~/**/.env)']);
+});
+
+test('doctor flags a missing project env Read() rule', () => {
+  const f = fixture();
+  installSecretSandbox(opts(f));
+  const s = read(f);
+  s.permissions.deny = s.permissions.deny.filter((e: string) => e !== 'Read(~/**/.env.local)');
+  writeFileSync(f.settingsPath, JSON.stringify(s));
+  const problems = secretSandboxProblems(opts(f)) ?? [];
+  assert.ok(
+    problems.some((p) => /1 missing/.test(p)),
+    problems.join('\n'),
+  );
 });
 
 test('uninstall --sandbox: sandbox config the user added after install keeps enabled on', () => {

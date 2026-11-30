@@ -22,6 +22,7 @@ import { fileURLToPath } from 'node:url';
 import { resolveUserDataDir } from '../paths.ts';
 import { loadProtectedPaths, tryRealpath, tryRealpathOrParent } from './hooks/guard-paths.ts';
 import type { OsSandbox, ProtectedPaths } from './hooks/guard-policy.ts';
+import { PROJECT_ENV_READ_DENY } from './project-env.ts';
 import { secretsPaths } from './store.ts';
 
 /** Every secret hook command contains this; nothing else should. */
@@ -110,7 +111,7 @@ function hookInvocation(p: SecretHookPaths, script: string): string {
  * `/bin/ps`, `xargs ps`, `$(echo ps)`): the input is JSON, so the command
  * text is always bounded by a quote, and the guard's `PS_TOKEN_RE` decides.
  */
-export const GUARD_FASTPATH_PATTERNS = `*'robin secret arm'*|*'[REDACTED-SECRET]'*|*'"Read"'*|*'"read_file"'*|*'"view_file"'*|*'"Grep"'*|*'"grep_search"'*|*'"NotebookRead"'*|*'"Write"'*|*'"write_file"'*|*'"write_to_file"'*|*'.env'*|*'.ENV'*|*'"env"'*|*'"env '*|*' env'*|*';env'*|*'|env'*|*'&env'*|*'/env'*|*'cat '*|*'head '*|*'tail '*|*'node -e'*|*'node -p'*|*'node --eval'*|*'node --print'*|*'python3 -c'*|*'python -c'*|*'vault'*|*'secret'*|*'SECRET'*|*'token'*|*'TOKEN'*|*'pbpaste'*|*'PBPASTE'*|*'clipboard'*|*'pasteboard'*|*'osascript'*|*'OSASCRIPT'*|*'printenv'*|*'PRINTENV'*|*'key'*|*'KEY'*|*'cred'*|*'auth'*|*'password'*|*'netrc'*|*'cloudflare'*|*[!A-Za-z0-9_.][Pp][Ss][!A-Za-z0-9_.]*`;
+export const GUARD_FASTPATH_PATTERNS = `*'robin secret arm'*|*'[REDACTED-SECRET]'*|*'"Read"'*|*'"read_file"'*|*'"view_file"'*|*'"Grep"'*|*'"grep_search"'*|*'"NotebookRead"'*|*'"Write"'*|*'"write_file"'*|*'"write_to_file"'*|*.[Ee][Nn][Vv]*|*'"env"'*|*'"env '*|*' env'*|*';env'*|*'|env'*|*'&env'*|*'/env'*|*'cat '*|*'head '*|*'tail '*|*'node -e'*|*'node -p'*|*'node --eval'*|*'node --print'*|*'python3 -c'*|*'python -c'*|*'vault'*|*'secret'*|*'SECRET'*|*'token'*|*'TOKEN'*|*'pbpaste'*|*'PBPASTE'*|*'clipboard'*|*'pasteboard'*|*'osascript'*|*'OSASCRIPT'*|*'printenv'*|*'PRINTENV'*|*'key'*|*'KEY'*|*'cred'*|*'auth'*|*'password'*|*'netrc'*|*'cloudflare'*|*[!A-Za-z0-9_.][Pp][Ss][!A-Za-z0-9_.]*`;
 
 export function secretGuardCommand(p: SecretHookPaths): string {
   const windowPath = secretsPaths(p.userData).window;
@@ -581,6 +582,9 @@ export function sandboxDesired(
     if (GLOB_CHARS.test(p)) out.flagged.push(p);
     else out.deny.push(isDir ? `Read(/${p}/**)` : `Read(/${p})`);
   }
+  // Project env files: Read() rules only, so Claude's own Read/Grep/Glob skip
+  // them. Never denyRead: dev tools in sandboxed Bash must still load them.
+  out.deny.push(...PROJECT_ENV_READ_DENY);
   // Readable but never writable from a sandboxed command (it could empty it).
   out.denyWrite.push(...writeOnly);
   if (open) out.denyWrite.push(...OPEN_DENY_WRITE);
@@ -618,6 +622,7 @@ function robinShaped(
   }
   if (which === 'allowWrite') return entry === OPEN_ALLOW_WRITE;
   if (which === 'denyWrite' && OPEN_DENY_WRITE.includes(entry)) return true;
+  if (which === 'deny' && PROJECT_ENV_READ_DENY.includes(entry)) return true;
   if (desired[which].includes(entry)) return true;
   const p = which === 'deny' ? rulePath(entry) : entry;
   if (p === undefined || !p.startsWith('/') || GLOB_CHARS.test(p)) return false;

@@ -171,14 +171,12 @@ test('loadProtectedPaths: a set built from a symlinked spelling protects the rea
 
 test('protected path: a sibling dir sharing the prefix and ordinary files are not protected', () => {
   const { root, paths } = tree();
-  for (const p of [
-    `${root}/secretsX/.env`,
-    `${root}/secretsX/new.txt`,
-    `${root}/proj/README.md`,
-    `${root}/proj/.env.local2`,
-    `${root}/alias-not/x`,
-  ]) {
+  for (const p of [`${root}/secretsX/new.txt`, `${root}/proj/README.md`, `${root}/alias-not/x`]) {
     assert.equal(isProtectedAccess(read(p), paths), null, p);
+  }
+  // Env-shaped names are not Robin's secrets; the project env rule refuses them instead.
+  for (const p of [`${root}/secretsX/.env`, `${root}/proj/.env.local2`]) {
+    assert.match(isProtectedAccess(read(p), paths) ?? '', /project env file/i, p);
   }
   // The path is not protected, but the text names `.env`, so the raw-text backstop refuses it.
   assert.match(
