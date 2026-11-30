@@ -229,11 +229,15 @@ export function uninstallSecretHooks(opts: { home?: string } = {}): SecretInstal
 // define the set, the sidecar, or a vault it can no longer read) and a
 // `Read(...)` deny rule. The default (open) mode also lets sandboxed commands
 // write anywhere in home (`allowWrite: ["~/"]`, still under every denyWrite and
-// the sandbox's own protected paths) and bind local ports; `--strict-sandbox`
-// leaves both out. `excludedCommands` holds only git's network commands (SSH
-// remotes fail inside the sandbox on macOS). No `robin` subcommand is
-// excluded: an excluded command runs with full access, and every `robin`
-// command loads code from a repo the sandbox lets Claude write to.
+// the sandbox's own protected paths), bind local ports, and run `robin *`
+// unsandboxed (it must read the secrets `.env`); to keep that from turning
+// into code execution at login or in an unsandboxed process, it write-denies
+// the shell startup files, LaunchAgents, `~/.claude`, git's global config and
+// `~/.local/bin` (where the `robin` wrapper lives). Accepted gap: `robin` runs
+// the repo's `dist/`, which `pnpm build` must be able to write, so a
+// sandboxed command can change it before the next `robin` call.
+// `--strict-sandbox` leaves out the home writes, local ports, the `robin`
+// exclusion and the startup-file denies (with no home writes they add nothing).
 // Settings arrays hold plain strings and the settings schema may reject
 // unknown keys, so ownership lives in a sidecar (`secretsPaths().sandboxRecord`,
 // itself protected): the entries Robin added, the booleans it set (with what
@@ -268,15 +272,38 @@ const ALL_FLAGS: readonly SandboxFlag[] = [
   'network.allowLocalBinding',
 ];
 
-/** Git's network commands: an SSH remote can't connect from inside the sandbox on macOS. */
-export const SANDBOX_EXCLUDED_COMMANDS: readonly string[] = [
-  'git push *',
-  'git pull *',
-  'git fetch *',
-];
+/**
+ * Open mode only: Robin's CLI, which loads the secrets `.env`. `robin secret
+ * exec|pipe` stay gated by the PreToolUse text guard.
+ */
+export const SANDBOX_EXCLUDED_COMMANDS: readonly string[] = ['robin *'];
+
+/** Exclusions an earlier install wrote; a re-install removes them. */
+const LEGACY_EXCLUSIONS: readonly string[] = ['git push *', 'git pull *', 'git fetch *'];
 
 /** Writes anywhere in home, under every denyWrite (open mode only). */
 const OPEN_ALLOW_WRITE = '~/';
+
+/**
+ * Open mode only: paths that run code at login or in an unsandboxed process,
+ * or that the `robin *` exclusion trusts, so `allowWrite ["~/"]` can't reach
+ * them. Sandbox path syntax: `~/` is the home directory; a directory covers
+ * its subtree.
+ */
+export const OPEN_DENY_WRITE: readonly string[] = [
+  '~/.zshrc',
+  '~/.zshenv',
+  '~/.zprofile',
+  '~/.zlogin',
+  '~/.bashrc',
+  '~/.bash_profile',
+  '~/.profile',
+  '~/Library/LaunchAgents',
+  '~/.claude',
+  '~/.gitconfig',
+  '~/.config/git',
+  '~/.local/bin',
+];
 
 type SandboxList = 'denyRead' | 'denyWrite' | 'allowWrite' | 'deny' | 'excludedCommands';
 
@@ -304,19 +331,14 @@ const CONTAINERS = [
 ] as const;
 
 /**
- * Characters the `Read(...)` rule syntax (gitignore patterns) can't hold
- * literally; the docs give no escape. Also leading/trailing whitespace.
+ * Characters that are glob or escape syntax in the `Read(...)` rule syntax
+ * (gitignore patterns) or the sandbox path lists, plus leading/trailing
+ * whitespace. No escape is documented for either. Such a path still gets its
+ * sandbox denyRead/denyWrite entries as written (a wildcard widens what is
+ * denied, which is fail-safe; whether `\` or edge whitespace still match the
+ * literal path isn't documented) but no `Read()` rule, and is flagged.
  */
-const RULE_UNSAFE = /[()*?[\]{}!\\\n\r]|^\s|\s$/;
-
-/**
- * Characters for which the sandbox docs don't confirm a `denyRead` entry
- * still covers the literal path (`*`, `?` are wildcards; `!`, `\` aren't
- * documented). Brackets, braces and parentheses are fine: the docs say a
- * bracketed name is "the directory's real name, brackets included" (also
- * matched as a pattern), and braces and parentheses "are ordinary characters".
- */
-const SANDBOX_PATH_UNSAFE = /[*?!\\\n\r]|^\s|\s$/;
+const GLOB_CHARS = /[()*?[\]{}!\\\n\r]|^\s|\s$/;
 
 interface FlagRecord {
   /** The value Robin wrote. */
@@ -365,20 +387,14 @@ function sandboxHash(sandbox: unknown): string {
   return createHash('sha256').update(stableJson(rest)).digest('hex');
 }
 
-/** A protected path Robin can't fully express in settings; the fix is renaming it. */
-export interface UnprotectedPath {
-  path: string;
-  /** What it lacks: the Read() rule (Claude's file tools), the sandbox entries (shell), or both. */
-  missing: ('Read rule' | 'sandbox denyRead')[];
-}
-
 export interface SandboxDesired {
   denyRead: string[];
   denyWrite: string[];
   allowWrite: string[];
   deny: string[];
   excludedCommands: string[];
-  unprotected: UnprotectedPath[];
+  /** Protected paths with glob or escape characters (see GLOB_CHARS); the fix is renaming them. */
+  flagged: string[];
 }
 
 export interface SandboxChange {
@@ -403,7 +419,8 @@ export interface SandboxInstallResult {
   mode: SandboxMode;
   lists: SandboxChange[];
   flags: SandboxFlagChange[];
-  unprotected: UnprotectedPath[];
+  /** Protected paths with glob or escape characters: still denied, but flagged. */
+  flagged: string[];
   /** Old Robin-recorded entries left in place: not of Robin's shape, so never removed. */
   kept: string[];
 }
@@ -473,35 +490,31 @@ function userDataRoots(userData: string): string[] {
 }
 
 /**
- * What `--sandbox` wants in settings.json for this user-data. A path whose
- * characters the syntax can't hold literally gets no entry of that kind and
- * is reported in `unprotected` (fail closed: no escaping is documented).
+ * What `--sandbox` wants in settings.json for this user-data. Every protected
+ * path gets its denyRead and denyWrite entries, never dropped; a path with
+ * glob characters gets no `Read()` rule and is reported in `flagged`.
  */
 export function sandboxDesired(userData: string, mode: SandboxMode = 'open'): SandboxDesired {
   const { dirs, files } = sandboxProtectedPaths(userData);
+  const open = mode === 'open';
   const out: SandboxDesired = {
     denyRead: [],
     denyWrite: [],
-    allowWrite: mode === 'open' ? [OPEN_ALLOW_WRITE] : [],
+    allowWrite: open ? [OPEN_ALLOW_WRITE] : [],
     deny: [],
-    excludedCommands: [...SANDBOX_EXCLUDED_COMMANDS],
-    unprotected: [],
+    excludedCommands: open ? [...SANDBOX_EXCLUDED_COMMANDS] : [],
+    flagged: [],
   };
   for (const [p, isDir] of [
     ...dirs.map((d) => [d, true] as const),
     ...files.map((f) => [f, false] as const),
   ]) {
-    const missing: UnprotectedPath['missing'] = [];
-    if (SANDBOX_PATH_UNSAFE.test(p)) {
-      missing.push('sandbox denyRead');
-    } else {
-      out.denyRead.push(p);
-      out.denyWrite.push(p);
-    }
-    if (RULE_UNSAFE.test(p)) missing.push('Read rule');
+    out.denyRead.push(p);
+    out.denyWrite.push(p);
+    if (GLOB_CHARS.test(p)) out.flagged.push(p);
     else out.deny.push(isDir ? `Read(/${p}/**)` : `Read(/${p})`);
-    if (missing.length) out.unprotected.push({ path: p, missing });
   }
+  if (open) out.denyWrite.push(...OPEN_DENY_WRITE);
   return out;
 }
 
@@ -515,9 +528,10 @@ function rulePath(rule: string): string | undefined {
  * Whether a sidecar-recorded entry is of Robin's generated shape, so a
  * re-install or uninstall may remove it: still wanted, or an absolute path
  * (or its `Read(//…)` rule) under user-data. A tampered record naming the
- * user's own entries (`~/…`, a rule elsewhere) removes nothing. For
- * `excludedCommands` and `allowWrite` the shapes are the fixed strings Robin
- * writes, plus the two `robin` exclusions an earlier install wrote.
+ * user's own entries (a rule elsewhere, `/etc/hosts`) removes nothing. For
+ * `excludedCommands`, `allowWrite` and the open-mode `denyWrite` paths the
+ * shapes are the fixed strings Robin writes, plus the exclusions an earlier
+ * install wrote.
  */
 function robinShaped(
   which: SandboxList,
@@ -528,14 +542,15 @@ function robinShaped(
   if (which === 'excludedCommands') {
     return (
       SANDBOX_EXCLUDED_COMMANDS.includes(entry) ||
-      entry === 'robin *' ||
+      LEGACY_EXCLUSIONS.includes(entry) ||
       /^node \/[^\n]*\/surfaces\/cli\/index\.js \*$/.test(entry)
     );
   }
   if (which === 'allowWrite') return entry === OPEN_ALLOW_WRITE;
+  if (which === 'denyWrite' && OPEN_DENY_WRITE.includes(entry)) return true;
   if (desired[which].includes(entry)) return true;
   const p = which === 'deny' ? rulePath(entry) : entry;
-  if (p === undefined || !p.startsWith('/') || SANDBOX_PATH_UNSAFE.test(p)) return false;
+  if (p === undefined || !p.startsWith('/') || GLOB_CHARS.test(p)) return false;
   return roots.some((r) => isUnder(p, r));
 }
 
@@ -806,7 +821,7 @@ export function installSecretSandbox(opts: SandboxInstallOptions = {}): SandboxI
     mode,
     lists,
     flags,
-    unprotected: desired.unprotected,
+    flagged: desired.flagged,
     kept,
   };
   if (opts.dryRun) return result;
@@ -849,7 +864,7 @@ export function formatSandboxChanges(r: SandboxInstallResult): string[] {
     `ownership record: ${r.sidecarPath}`,
   ];
   out.push(
-    `mode: ${r.mode}${r.mode === 'open' ? ' (writes anywhere in home, local ports; --strict-sandbox for neither)' : ''}`,
+    `mode: ${r.mode}${r.mode === 'open' ? ' (writes in home bar startup/trust paths, local ports, robin * unsandboxed; --strict-sandbox for none)' : ''}`,
   );
   const show = (v: unknown): string =>
     v === undefined ? '(unset)' : typeof v === 'boolean' ? String(v) : `(a ${typeof v})`;
@@ -863,7 +878,7 @@ export function formatSandboxChanges(r: SandboxInstallResult): string[] {
   if (!r.flags.length && r.lists.every((c) => !c.added.length && !c.removed.length)) {
     out.push('(no change)');
   }
-  out.push(...unprotectedLines(r.unprotected));
+  out.push(...flaggedLines(r.flagged));
   for (const e of r.kept) {
     out.push(
       `kept: ${JSON.stringify(e)} (recorded as Robin's but not of Robin's shape; remove by hand if unwanted)`,
@@ -872,16 +887,16 @@ export function formatSandboxChanges(r: SandboxInstallResult): string[] {
   return out;
 }
 
-/** One line per path Robin can't fully protect. Wording claims only what the docs confirm. */
-export function unprotectedLines(list: UnprotectedPath[]): string[] {
-  return list.map(({ path, missing }) => {
-    const shellCovered = !missing.includes('sandbox denyRead');
-    return `UNPROTECTED: ${JSON.stringify(path)} has characters the settings syntax can't hold (no ${missing.join(', no ')}${
-      shellCovered
-        ? '; sandboxed shell reads are still denied, since the sandbox docs treat brackets, braces and parentheses as covering the literal name'
-        : ''
-    }) — rename it`;
-  });
+/**
+ * One line per protected path with glob or escape characters. Wording claims
+ * only what holds: the sandbox entries are written as given and may match
+ * more than the path; there is no Read() rule.
+ */
+export function flaggedLines(list: string[]): string[] {
+  return list.map(
+    (path) =>
+      `FLAGGED: ${JSON.stringify(path)} has glob or escape characters: its sandbox denyRead/denyWrite entries are written as given and may also deny other paths; no Read() rule, so Claude's file tools rely on the PreToolUse guard — rename it`,
+  );
 }
 
 export interface SandboxUninstallResult {
@@ -923,7 +938,7 @@ export function uninstallSecretSandbox(
       allowWrite: [],
       deny: [],
       excludedCommands: [],
-      unprotected: [],
+      flagged: [],
     };
   }
   const roots = userDataRoots(userData);
@@ -1007,7 +1022,7 @@ export function secretSandboxProblems(opts: { home?: string; userData: string })
         robinShaped(which, e, desired, roots),
     ).length;
   }
-  problems.push(...unprotectedLines(desired.unprotected));
+  problems.push(...flaggedLines(desired.flagged));
   if (missing || stale) {
     problems.push(
       `sandbox deny rules in ${path} differ from the protected secret paths (${missing} missing, ${stale} stale) — ${SANDBOX_FIX_HINT}`,

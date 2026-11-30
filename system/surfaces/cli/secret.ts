@@ -118,8 +118,9 @@ const USAGE = `usage: robin secret <command>
   import
   install | uninstall [--client claude|agy|all]  (hooks + global rule file)
   install --sandbox [--dry-run]   (also Claude Code's OS sandbox: reads and writes of every protected secret
-                                  path denied; writes elsewhere in home and local ports allowed)
-  install --strict-sandbox [--dry-run]  (the same without the home writes and local ports)
+                                  path denied; writes elsewhere in home (bar startup files, LaunchAgents,
+                                  ~/.claude, git config, ~/.local/bin) and local ports allowed; robin * unsandboxed)
+  install --strict-sandbox [--dry-run]  (no home writes, no local ports, no exclusions)
   uninstall --sandbox             (removes only Robin's sandbox and Read-deny entries)`;
 
 /** Ends the command with an exit code and a (value-free) message. */
@@ -1411,9 +1412,11 @@ async function cmdInstall(ctx: Ctx, args: string[]): Promise<number> {
         '  takes effect at the next sandboxed command; failIfUnavailable applies from the next session start',
       );
       d.out(
-        '  no robin command is excluded: robin commands that need keys (robin secret …) fail inside the sandbox; run them yourself with ! or in a terminal',
+        mode === 'open'
+          ? '  robin * runs outside the sandbox (it reads the secrets .env); robin secret exec|pipe stay gated by the hook'
+          : '  strict: nothing is excluded, so robin commands that need keys (robin secret …) fail inside the sandbox; run them yourself with ! or in a terminal',
       );
-      if (s.unprotected.length) return 1;
+      if (s.flagged.length) return 1;
     }
   }
 

@@ -14,6 +14,7 @@ import {
   formatSandboxChanges,
   installSecretHooks,
   installSecretSandbox,
+  OPEN_DENY_WRITE,
   refreshSecretSandbox,
   SANDBOX_FIX_HINT,
   sandboxSidecarPath,
@@ -148,30 +149,25 @@ test('install --sandbox: merges, keeps every other key and the user entries as t
   assert.ok(existsSync(sandboxSidecarPath(f.userData)));
 });
 
-test("install --sandbox: excludes only git's network commands, and removes an older install's robin exclusions", () => {
+test("install --sandbox: excludes robin only, and removes an older install's exclusions", () => {
   const f = fixture();
   installSecretSandbox(opts(f));
-  assert.deepEqual(read(f).sandbox.excludedCommands, [
-    'docker *',
+  assert.deepEqual(read(f).sandbox.excludedCommands, ['docker *', 'robin *']);
+  // An earlier install recorded git and node exclusions.
+  const s = read(f);
+  const legacy = [
     'git push *',
     'git pull *',
     'git fetch *',
-  ]);
-  // An earlier install recorded the two broad exclusions.
-  const s = read(f);
-  const legacy = ['robin *', `node ${f.distRoot}/surfaces/cli/index.js *`];
+    `node ${f.distRoot}/surfaces/cli/index.js *`,
+  ];
   s.sandbox.excludedCommands.push(...legacy);
   writeFileSync(f.settingsPath, JSON.stringify(s, null, 2));
   const rec = JSON.parse(readFileSync(sandboxSidecarPath(f.userData), 'utf8'));
   rec.added.excludedCommands = [...rec.added.excludedCommands, ...legacy];
   writeFileSync(sandboxSidecarPath(f.userData), JSON.stringify(rec));
   installSecretSandbox(opts(f));
-  assert.deepEqual(read(f).sandbox.excludedCommands, [
-    'docker *',
-    'git push *',
-    'git pull *',
-    'git fetch *',
-  ]);
+  assert.deepEqual(read(f).sandbox.excludedCommands, ['docker *', 'robin *']);
 });
 
 test('re-install with a changed protected set replaces only Robin entries', () => {
@@ -400,7 +396,12 @@ test('the sidecar is protected: guard (exact + locked), denyRead, denyWrite, Rea
   const robinDenyRead = s.sandbox.filesystem.denyRead.filter(
     (p: string) => p !== '~/.aws/credentials',
   );
-  assert.deepEqual(denyWrite.slice().sort(), robinDenyRead.sort());
+  // Open mode adds the startup and trust-anchor paths on top of the protected set.
+  assert.deepEqual(
+    denyWrite.filter((p) => !OPEN_DENY_WRITE.includes(p)).sort(),
+    robinDenyRead.sort(),
+  );
+  for (const p of OPEN_DENY_WRITE) assert.ok(denyWrite.includes(p), p);
 });
 
 test('a tampered sidecar naming the user entries removes none of them', () => {
@@ -453,7 +454,7 @@ test('a sidecar that is not a record of string lists is refused', () => {
   assert.equal(readFileSync(f.settingsPath, 'utf8'), bytes);
 });
 
-test('paths with glob or escape characters are UNPROTECTED, in install output and doctor', () => {
+test('paths with glob or escape characters stay denied and are FLAGGED, in install output and doctor', () => {
   const f = fixture();
   const odd = join(f.root, 'odd');
   mkdirSync(odd);
@@ -469,44 +470,35 @@ test('paths with glob or escape characters are UNPROTECTED, in install output an
   const r = installSecretSandbox(opts(f));
   const s = read(f);
   const denyRead: string[] = s.sandbox.filesystem.denyRead;
+  const denyWrite: string[] = s.sandbox.filesystem.denyWrite;
   const deny: string[] = s.permissions.deny;
-  // * and ! : no entry of either kind (coverage of the literal isn't documented).
-  for (const p of [star, bang]) {
-    assert.equal(denyRead.includes(p), false, p);
-    assert.equal(
-      deny.some((d) => d.includes(p)),
-      false,
-      p,
-    );
-  }
-  // Braces and brackets: the sandbox docs confirm the literal is covered; no Read() rule.
-  for (const p of [brace, bracket]) {
+  for (const p of [star, bang, brace, bracket]) {
+    // Never dropped: the sandbox entries are written as given.
     assert.ok(denyRead.includes(p), p);
+    assert.ok(denyWrite.includes(p), p);
+    // No Read() rule: the rule syntax would read the characters as a pattern.
     assert.equal(
       deny.some((d) => d.includes(p)),
       false,
       p,
     );
   }
+  assert.deepEqual(r.flagged.slice().sort(), r.flagged.filter((x) => /[*!{[]/.test(x)).sort());
   const out = formatSandboxChanges(r).join('\n');
   for (const p of [star, bang, brace, bracket]) {
-    assert.ok(out.includes(`UNPROTECTED: ${JSON.stringify(p)}`), p);
+    const line = out.split('\n').find((l) => l.startsWith(`FLAGGED: ${JSON.stringify(p)}`)) ?? '';
+    assert.match(line, /may also deny other paths; no Read\(\) rule/, p);
+    assert.match(line, /rename it/);
   }
-  assert.equal(out.includes('denyRead still covers'), false);
-  const starLine =
-    out.split('\n').find((l) => l.startsWith(`UNPROTECTED: ${JSON.stringify(star)}`)) ?? '';
-  assert.match(starLine, /no sandbox denyRead, no Read rule/);
-  assert.equal(starLine.includes('still denied'), false);
-  const braceLine =
-    out.split('\n').find((l) => l.startsWith(`UNPROTECTED: ${JSON.stringify(brace)}`)) ?? '';
-  assert.match(braceLine, /no Read rule; sandboxed shell reads are still denied/);
-  assert.match(braceLine, /rename it/);
+  assert.equal(out.includes('UNPROTECTED'), false);
+  assert.equal(out.includes('still covers'), false);
+  // The plain path has its rule.
+  assert.ok(deny.includes(`Read(/${f.listedFile})`));
 
   const problems = secretSandboxProblems({ home: f.home, userData: f.userData }) ?? [];
-  // Logical and realpath forms both show (tmpdir is a symlink on macOS).
   for (const p of [star, bang, brace, bracket]) {
     assert.ok(
-      problems.some((l) => l.startsWith(`UNPROTECTED: ${JSON.stringify(p)}`)),
+      problems.some((l) => l.startsWith(`FLAGGED: ${JSON.stringify(p)}`)),
       p,
     );
   }
@@ -518,14 +510,18 @@ test('--strict-sandbox omits the home writes and local binding; switching modes 
   let s = read(f);
   assert.equal('allowWrite' in s.sandbox.filesystem, false);
   assert.equal(s.sandbox.network.allowLocalBinding, false);
-  assert.deepEqual(s.sandbox.excludedCommands, ['git push *', 'git pull *', 'git fetch *']);
+  // Strict: no exclusions and no startup-file denies.
+  assert.equal('excludedCommands' in s.sandbox, false);
   assert.ok(s.sandbox.filesystem.denyWrite.length > 0);
+  assert.equal(s.sandbox.filesystem.denyWrite.includes('~/.zshrc'), false);
 
   // Strict → open (the CLI's plain --sandbox): both appear.
   installSecretSandbox({ ...opts(f), mode: 'open' });
   s = read(f);
   assert.deepEqual(s.sandbox.filesystem.allowWrite, ['~/']);
   assert.equal(s.sandbox.network.allowLocalBinding, true);
+  assert.deepEqual(s.sandbox.excludedCommands, ['robin *']);
+  assert.ok(s.sandbox.filesystem.denyWrite.includes('~/.local/bin'));
 
   // A refresh keeps the recorded mode.
   writeDeliveries(f.userData, [f.envLocal, join(f.root, 'proj', 'later.env.local')]);
@@ -536,6 +532,8 @@ test('--strict-sandbox omits the home writes and local binding; switching modes 
   s = read(f);
   assert.equal('allowWrite' in s.sandbox.filesystem, false);
   assert.equal(s.sandbox.network.allowLocalBinding, false);
+  assert.equal('excludedCommands' in s.sandbox, false);
+  assert.equal(s.sandbox.filesystem.denyWrite.includes('~/.local/bin'), false);
   assert.ok(
     r.flags.some((c) => c.key === 'sandbox.network.allowLocalBinding' && c.after === false),
   );
@@ -550,7 +548,18 @@ test('dry run shows the open-mode keys', () => {
   assert.match(out, /mode: open/);
   assert.match(out, /~ sandbox\.network\.allowLocalBinding: \(unset\) -> true/);
   assert.match(out, /sandbox\.filesystem\.allowWrite:\n\+ {3}"~\/"/);
-  assert.ok(out.includes('"git push *"'));
+  assert.ok(out.includes('"robin *"'));
+  assert.equal(out.includes('git push'), false);
+  for (const p of [
+    '~/.zshrc',
+    '~/Library/LaunchAgents',
+    '~/.claude',
+    '~/.gitconfig',
+    '~/.config/git',
+    '~/.local/bin',
+  ]) {
+    assert.ok(out.includes(JSON.stringify(p)), p);
+  }
   assert.equal(readFileSync(f.settingsPath, 'utf8'), f.original);
 });
 
