@@ -30,6 +30,7 @@ import {
   runPipe,
 } from '../../lib/secrets/deliveries.ts';
 import { readEnvFile } from '../../lib/secrets/env-file.ts';
+import { refreshSecretSandbox, SANDBOX_FIX_HINT } from '../../lib/secrets/install.ts';
 import { type ExecFn, MAC_TOOLS, realExec, TOOL_ENV } from '../../lib/secrets/mac-tools.ts';
 import { googleIntegrationFor } from '../../lib/secrets/recipes/google.ts';
 import { buildBlindScripts, getRecipe, type Recipe } from '../../lib/secrets/recipes/index.ts';
@@ -115,7 +116,9 @@ const USAGE = `usage: robin secret <command>
   restart
   log [--limit N]
   import
-  install | uninstall [--client claude|agy|all]  (hooks + global rule file)`;
+  install | uninstall [--client claude|agy|all]  (hooks + global rule file)
+  install --sandbox [--dry-run]   (also Claude Code's OS sandbox, with read-deny rules for every protected secret path)
+  uninstall --sandbox             (removes only Robin's sandbox and Read-deny entries)`;
 
 /** Ends the command with an exit code and a (value-free) message. */
 class CliExit extends Error {
@@ -791,6 +794,24 @@ function printReport(ctx: Ctx, name: string, r: DeliveryReport): void {
       );
     }
   }
+  refreshSandboxAfterDelivery(ctx, r.written);
+}
+
+/**
+ * A new delivered file widens the protected set, so an installed `--sandbox`
+ * gets its read-deny entries refreshed at once (doctor also flags any drift).
+ * Never fails the delivery: a problem prints the fix instead.
+ */
+function refreshSandboxAfterDelivery(ctx: Ctx, written: DeliveryTarget[]): void {
+  if (!written.some((t) => t.kind === 'env-local' || t.kind === 'secret-file')) return;
+  try {
+    const s = refreshSecretSandbox({ home: ctx.d.home, userData: ctx.d.userData });
+    if (s && !s.dryRun) ctx.d.out('sandbox: read-deny rules refreshed for the new file');
+  } catch (err) {
+    ctx.d.out(
+      `sandbox: refresh failed — ${scrub(ctx, (err as Error).message)} — ${SANDBOX_FIX_HINT}`,
+    );
+  }
 }
 
 async function cmdSet(ctx: Ctx, args: string[]): Promise<number> {
@@ -1343,9 +1364,30 @@ function resolveClientSelection(flagValue: string | undefined, home: string) {
 
 async function cmdInstall(ctx: Ctx, args: string[]): Promise<number> {
   const { d } = ctx;
-  const p = parse(args, ['client']);
+  const p = parse(args, ['client', 'sandbox', 'dry-run']);
   if (p.pos.length > 0) throw new CliExit(2, USAGE);
+  const sandbox = p.flags.get('sandbox') === true;
+  const dryRun = p.flags.get('dry-run') === true;
+  if (dryRun && !sandbox) throw new CliExit(2, `--dry-run goes with --sandbox\n${USAGE}`);
   const clients = resolveClientSelection(flag(p, 'client'), d.home);
+  if (sandbox && !clients.claude) {
+    throw new CliExit(2, '--sandbox configures Claude Code only; drop --client agy');
+  }
+
+  if (dryRun) {
+    // Nothing else runs: no hooks, no rule file, no settings write.
+    const { formatSandboxChanges, installSecretSandbox } = await import(
+      '../../lib/secrets/install.ts'
+    );
+    const r = installSecretSandbox({
+      home: d.home,
+      userData: d.userData,
+      distRoot: d.distRoot,
+      dryRun: true,
+    });
+    for (const line of formatSandboxChanges(r)) d.out(line);
+    return 0;
+  }
 
   if (clients.claude) {
     const { installSecretHooks } = await import('../../lib/secrets/install.ts');
@@ -1359,6 +1401,17 @@ async function cmdInstall(ctx: Ctx, args: string[]): Promise<number> {
     }
     d.out(`hooks: ${r.replaced ? 'updated' : 'installed'} PreToolUse + PostToolUse in ${r.path}`);
     d.out(`rule file: ${installRuleFile(d.home)}`);
+    if (sandbox) {
+      const { formatSandboxChanges, installSecretSandbox } = await import(
+        '../../lib/secrets/install.ts'
+      );
+      const s = installSecretSandbox({ home: d.home, userData: d.userData, distRoot: d.distRoot });
+      d.out('sandbox:');
+      for (const line of formatSandboxChanges(s)) d.out(`  ${line}`);
+      d.out(
+        '  takes effect at the next sandboxed command; failIfUnavailable applies from the next session start',
+      );
+    }
   }
 
   if (clients.agy) {
@@ -1382,8 +1435,22 @@ async function cmdInstall(ctx: Ctx, args: string[]): Promise<number> {
 
 async function cmdUninstall(ctx: Ctx, args: string[]): Promise<number> {
   const { d } = ctx;
-  const p = parse(args, ['client']);
+  const p = parse(args, ['client', 'sandbox']);
   if (p.pos.length > 0) throw new CliExit(2, USAGE);
+  if (p.flags.get('sandbox') === true) {
+    if (p.flags.has('client')) throw new CliExit(2, '--sandbox configures Claude Code only');
+    // Only the sandbox entries: the hooks and rule file stay.
+    const { uninstallSecretSandbox } = await import('../../lib/secrets/install.ts');
+    const r = uninstallSecretSandbox({ home: d.home, userData: d.userData });
+    if (r.unreadable) {
+      d.out(`sandbox: settings.json unreadable (${r.path}); nothing removed`);
+      return 1;
+    }
+    d.out(
+      r.removed ? `sandbox: Robin's entries removed from ${r.path}` : 'sandbox: none installed',
+    );
+    return 0;
+  }
   const clients = resolveClientSelection(flag(p, 'client'), d.home);
 
   let exitCode = 0;

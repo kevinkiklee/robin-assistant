@@ -17,9 +17,11 @@ import {
   defaultDistRoot,
   HOOK_TIMEOUT_SECONDS,
   installSecretHooks,
+  refreshSecretSandbox,
   SECRET_HOOK_SIGNATURE,
   secretGuardCommand,
   secretPostToolCommand,
+  secretSandboxProblems,
 } from '../../../lib/secrets/install.ts';
 import {
   installAgyRuleFile,
@@ -364,6 +366,14 @@ export function secretsHygieneInvariant(opts: {
           });
         }
         installRuleFile(home());
+        // Only an installed `--sandbox` is refreshed; doctor never turns it on.
+        try {
+          if (secretSandboxProblems({ home: home(), userData: opts.userData })?.length) {
+            refreshSecretSandbox({ home: home(), userData: opts.userData });
+          }
+        } catch {
+          // An incomplete protected set or corrupt file: the check keeps reporting it.
+        }
       }
       if (active.agy) {
         const agyHooks = readAgyHooks(agyHooksPath());
@@ -410,6 +420,7 @@ export function secretsHygieneInvariant(opts: {
     };
     if (active.claude) {
       problems.push(...hookProblems(settings, sPath));
+      problems.push(...(secretSandboxProblems({ home: home(), userData: opts.userData }) ?? []));
       checkRuleFile(
         'rule file',
         join(home(), '.claude', 'rules', 'secrets.md'),
