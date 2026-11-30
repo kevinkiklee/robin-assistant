@@ -1223,7 +1223,10 @@ const SED_FILE_RE = /[wre]/i;
 function inertSedScripts(c: ShellCommand, active: RegExp): Set<ShellWord> {
   const out = new Set<ShellWord>();
   if (c.name !== 'sed' && c.name !== 'gsed') return out;
-  const scripts: ShellWord[] = [];
+  // Each script's text plus the exact word it came from: only that word is
+  // skipped, never another word that merely has the same text (a file operand).
+  const scripts: { src: ShellWord; text: string }[] = [];
+  const script = (src: ShellWord, text = src.text) => scripts.push({ src, text });
   let given = false;
   let endOpts = false;
   const ops: ShellWord[] = [];
@@ -1235,10 +1238,10 @@ function inertSedScripts(c: ShellCommand, active: RegExp): Set<ShellWord> {
       endOpts = true;
     } else if (t === '--expression') {
       given = true;
-      if (c.args[i + 1]) scripts.push(c.args[++i]);
+      if (c.args[i + 1]) script(c.args[++i]);
     } else if (t.startsWith('--expression=')) {
       given = true;
-      scripts.push({ ...c.args[i], text: t.slice('--expression='.length) });
+      script(c.args[i], t.slice('--expression='.length));
     } else if (t.startsWith('--')) {
       if (t === '--file' || t.startsWith('--file=')) given = true;
     } else if (/^-[a-zA-Z]*[ef]/.test(t)) {
@@ -1247,15 +1250,17 @@ function inertSedScripts(c: ShellCommand, active: RegExp): Set<ShellWord> {
       const k = t.search(/[ef]/);
       const rest = t.slice(k + 1);
       if (t[k] === 'e') {
-        if (rest !== '') scripts.push({ ...c.args[i], text: rest });
-        else if (c.args[i + 1]) scripts.push(c.args[++i]);
+        if (rest !== '') script(c.args[i], rest);
+        else if (c.args[i + 1]) script(c.args[++i]);
       } else if (rest === '') i++;
     }
   }
-  if (!given && ops[0]) scripts.push(ops[0]);
+  if (!given && ops[0]) script(ops[0]);
   for (const s of scripts) {
     if (active.test(s.text)) continue;
-    for (const w of c.words) if (w.text === s.text) out.add(w);
+    // Identity, not text equality. An `-escript` word carries an option prefix, so
+    // skipping it is safe: it was never a path.
+    out.add(s.src);
   }
   return out;
 }

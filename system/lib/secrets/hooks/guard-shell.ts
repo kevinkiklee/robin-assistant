@@ -624,9 +624,11 @@ function run(cmds: Cmd[], st: State): void {
       st.chainPos = 0;
       st.chainClean = true;
     }
+    // Expand once: `args` must hold the same objects as `words`, so policy can
+    // single out an exact word (a sed script) by identity, not by its text.
     const all = cmd.words.map((w) => expand(w, st));
     const argvWords = cmd.words.filter((w) => !w.redirect);
-    const argv = argvWords.map((w) => expand(w, st));
+    const argv = all.filter((_, i) => !cmd.words[i].redirect);
     let first = 0;
     const isAssign = (k: number): boolean => {
       const m = ASSIGN_RE.exec(argv[k].text);
