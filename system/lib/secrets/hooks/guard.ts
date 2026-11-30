@@ -8,10 +8,9 @@
 // Code treats as a non-blocking error and lets the call through. For the same
 // reason this file writes its deny JSON itself instead of using io.ts `emit`.
 
-import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
-import type { GuardContext, ProtectedPaths } from './guard-policy.ts';
+import { readFileSync, statSync } from 'node:fs';
+import { isAbsolute, resolve } from 'node:path';
+import type { GuardContext } from './guard-policy.ts';
 import type { HookClient, HookInput } from './io.ts';
 
 export const AGY_PASSTHROUGH_ENV = 'ROBIN_AGY_PRETOOL_PASSTHROUGH';
@@ -60,133 +59,6 @@ function readExistingArm(path: string): unknown {
   }
   try {
     return JSON.parse(raw);
-  } catch {
-    return undefined;
-  }
-}
-
-function tryRealpath(p: string): string | undefined {
-  try {
-    return realpathSync(p);
-  } catch {
-    return undefined;
-  }
-}
-
-/** Resolves `p` via realpath, falling back to `realpath(dirname(p)) + basename(p)` for new files inside symlinked dirs. */
-function tryRealpathOrParent(p: string): string | undefined {
-  const direct = tryRealpath(p);
-  if (direct) return direct;
-  const parent = tryRealpath(dirname(p));
-  return parent ? join(parent, basename(p)) : undefined;
-}
-
-function addResolved(set: Set<string>, p: string): void {
-  const abs = resolve(p);
-  set.add(abs);
-  const real = tryRealpath(abs);
-  if (real) set.add(real);
-}
-
-function expandHome(p: string): string {
-  if (p === '~') return homedir();
-  if (p.startsWith('~/')) return join(homedir(), p.slice(2));
-  return p;
-}
-
-/**
- * Loads static core secret paths + dynamic paths from `redact-files.txt` and
- * `secret-deliveries.json`. Outside a window, corrupt dynamic config sets
- * `dynamicDegraded: true` (keeping static paths + `.env*`/secret/token blocked
- * without wedging unrelated tool calls).
- */
-function loadProtectedPaths(paths: {
-  vault: string;
-  robinEnv: string;
-  daemonEnv: string;
-  redactFiles: string;
-  deliveries: string;
-}): ProtectedPaths {
-  const exact = new Set<string>();
-  const dirs = new Set<string>();
-  let dynamicDegraded = false;
-
-  addResolved(exact, paths.vault);
-  addResolved(exact, paths.robinEnv);
-  addResolved(exact, paths.daemonEnv);
-  addResolved(dirs, dirname(paths.vault));
-
-  // redact-files.txt
-  try {
-    const raw = readFileSync(paths.redactFiles, 'utf8');
-    for (const line of raw.split(/\r?\n/)) {
-      const t = line.trim();
-      if (!t || t.startsWith('#')) continue;
-      const exp = expandHome(t);
-      const abs = isAbsolute(exp) ? resolve(exp) : resolve(dirname(paths.redactFiles), exp);
-      try {
-        const st = statSync(abs);
-        if (st.isDirectory()) {
-          addResolved(dirs, abs);
-          for (const name of readdirSync(abs)) addResolved(exact, join(abs, name));
-        } else {
-          addResolved(exact, abs);
-        }
-      } catch {
-        addResolved(exact, abs);
-      }
-    }
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') dynamicDegraded = true;
-  }
-
-  // secret-deliveries.json
-  try {
-    const raw = readFileSync(paths.deliveries, 'utf8');
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      dynamicDegraded = true;
-    } else {
-      for (const list of Object.values(parsed)) {
-        if (!Array.isArray(list)) continue;
-        for (const item of list) {
-          if (typeof item !== 'object' || item === null) continue;
-          const rec = item as { kind?: unknown; path?: unknown };
-          if (
-            (rec.kind === 'env-local' || rec.kind === 'secret-file') &&
-            typeof rec.path === 'string'
-          ) {
-            addResolved(exact, expandHome(rec.path));
-          }
-        }
-      }
-    }
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') dynamicDegraded = true;
-  }
-
-  return { exact, dirs, ...(dynamicDegraded ? { dynamicDegraded: true } : {}) };
-}
-
-/**
- * Verifies that `sourcePath` resolves (via `realpathSync`, no traversal or
- * symlinks outside) strictly inside `scriptsDir`, then returns its SHA-256.
- */
-function resolveVerifiedScriptHash(
-  scriptsDir: string,
-  sourcePath: unknown,
-  hashText: (s: string) => string,
-): string | undefined {
-  if (typeof sourcePath !== 'string' || sourcePath.length === 0) return undefined;
-  const realDir = tryRealpath(scriptsDir);
-  if (!realDir) return undefined;
-  const realFile = tryRealpath(sourcePath);
-  if (!realFile) return undefined;
-  if (!realFile.startsWith(`${realDir}/`)) return undefined;
-  try {
-    const st = statSync(realFile);
-    if (!st.isFile()) return undefined;
-    return hashText(readFileSync(realFile, 'utf8'));
   } catch {
     return undefined;
   }
@@ -251,6 +123,8 @@ export async function main(): Promise<void> {
       throw new Error('unreadable hook input');
     }
 
+    const { expandHome, loadProtectedPaths, resolveVerifiedScriptHash, tryRealpathOrParent } =
+      await import('./guard-paths.ts');
     const protectedPaths = loadProtectedPaths(paths);
     const rawTarget =
       policy.targetPathOf(input) ??

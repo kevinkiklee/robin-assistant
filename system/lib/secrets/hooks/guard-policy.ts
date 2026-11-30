@@ -6,8 +6,9 @@
 // secret files and shell clipboard reads (`pbpaste`) are blocked so clients
 // without PostToolUse output redaction (`agy`) cannot leak secrets.
 
+import { lstatSync, readlinkSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, isAbsolute, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { hashText } from '../clipboard.ts';
 import { ARM_TTL_MS, isExpired, type SecretWindow } from '../window.ts';
 import type { HookInput } from './io.ts';
@@ -338,22 +339,126 @@ function expandHome(p: string): string {
   return p;
 }
 
+/**
+ * `p` made absolute against `cwd` WITHOUT lexical normalisation: `link/../x`
+ * must reach `canonicalPath` intact, since the kernel resolves `link` first.
+ */
 function resolveMaybeRelative(p: string, cwd?: string): string {
   const exp = expandHome(p);
-  if (isAbsolute(exp)) return resolve(exp);
-  return cwd ? resolve(cwd, exp) : resolve(exp);
+  if (isAbsolute(exp)) return exp;
+  return `${cwd ?? process.cwd()}/${exp}`;
 }
 
-function isProtectedPath(abs: string, paths: ProtectedPaths): boolean {
-  if (paths.exact.has(abs)) return true;
-  for (const exact of paths.exact) {
+// APFS (and HFS+) are case-insensitive by default, so `SECRETS/.ENV` opens
+// `secrets/.env`. Folding on a case-sensitive darwin volume only over-blocks.
+const CASE_FOLD = process.platform === 'darwin';
+const fold = (s: string): string => (CASE_FOLD ? s.toLowerCase() : s);
+const MAX_SYMLINK_HOPS = 40;
+
+function realpathNative(p: string): string | undefined {
+  try {
+    return realpathSync.native(p);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Kernel-faithful resolution of an absolute path that may not exist: each
+ * existing prefix goes through `realpath` (symlinks, then `..` from the real
+ * dir); a dangling symlink is followed to its target; from the first missing
+ * component on, the rest cannot cross a symlink and resolves lexically.
+ */
+function resolveWalk(abs: string, hops: number): string {
+  const parts = abs.split('/');
+  let cur = '/';
+  for (let i = 0; i < parts.length; i++) {
+    const c = parts[i];
+    if (c === '' || c === '.') continue;
+    if (c === '..') {
+      cur = dirname(cur);
+      continue;
+    }
+    const next = cur === '/' ? `/${c}` : `${cur}/${c}`;
+    const real = realpathNative(next);
+    if (real !== undefined) {
+      cur = real;
+      continue;
+    }
+    const rest = parts.slice(i + 1).join('/');
+    if (hops < MAX_SYMLINK_HOPS) {
+      try {
+        if (lstatSync(next).isSymbolicLink()) {
+          const target = readlinkSync(next);
+          const base = isAbsolute(target) ? target : `${cur}/${target}`;
+          return resolveWalk(rest ? `${base}/${rest}` : base, hops + 1);
+        }
+      } catch {
+        // missing: fall through to the lexical rest
+      }
+    }
+    return resolve(next, rest);
+  }
+  return cur;
+}
+
+/**
+ * The form protected-path checks compare: absolute, symlinks / `.` / `..` /
+ * doubled and trailing slashes resolved as the kernel would (`realpath` where
+ * the path exists, its nearest existing ancestor plus the rest where it does
+ * not), and case-folded on darwin. Relative paths resolve against `cwd`.
+ */
+export function canonicalPath(p: string, cwd?: string): string {
+  let abs = resolveMaybeRelative(p, cwd);
+  if (!isAbsolute(abs)) abs = `${process.cwd()}/${abs}`;
+  return fold(realpathNative(abs) ?? resolveWalk(abs, 0));
+}
+
+interface CanonicalSets {
+  exact: Set<string>;
+  dirs: string[];
+}
+const canonicalCache = new WeakMap<ProtectedPaths, CanonicalSets>();
+
+/** The canonical form of a protected set, built once per `ProtectedPaths` object. */
+function canonicalSets(paths: ProtectedPaths): CanonicalSets {
+  let c = canonicalCache.get(paths);
+  if (!c) {
+    c = {
+      exact: new Set([...paths.exact].map((p) => canonicalPath(p))),
+      dirs: [...paths.dirs].map((p) => canonicalPath(p)),
+    };
+    canonicalCache.set(paths, c);
+  }
+  return c;
+}
+
+function isProtectedPath(raw: string, paths: ProtectedPaths): boolean {
+  const abs = canonicalPath(raw);
+  const sets = canonicalSets(paths);
+  if (sets.exact.has(abs)) return true;
+  for (const exact of sets.exact) {
     if (abs.startsWith(`${exact}.bak-`)) return true;
   }
-  for (const d of paths.dirs) {
-    if (abs === d || abs.startsWith(`${d}/`)) return true;
+  for (const d of sets.dirs) {
+    if (abs === d || abs.startsWith(d === '/' ? '/' : `${d}/`)) return true;
   }
-  if (paths.dynamicDegraded && DEGRADED_BASENAME_RE.test(basename(abs))) {
+  if (
+    paths.dynamicDegraded &&
+    (DEGRADED_BASENAME_RE.test(basename(abs)) || DEGRADED_BASENAME_RE.test(basename(raw)))
+  ) {
     return true;
+  }
+  return false;
+}
+
+/** True when `needle` occurs in `hay` as a whole path (not as the prefix of a longer name). */
+function mentionsPath(hay: string, needle: string): boolean {
+  const h = fold(hay);
+  const n = fold(needle);
+  for (let i = h.indexOf(n); i >= 0; i = h.indexOf(n, i + 1)) {
+    const after = h[i + n.length];
+    if (after === undefined || !/[\w.-]/.test(after)) return true;
   }
   return false;
 }
@@ -386,14 +491,14 @@ function shellPathTokens(cmd: string): string[] {
 /** Collects `input.cwd` plus any `cd <dir>` targets in a compound shell command. */
 function shellEffectiveCwds(cmd: string, baseCwd?: string): string[] {
   const cwds: string[] = [];
-  let cur = baseCwd ? resolve(baseCwd) : undefined;
+  let cur = baseCwd;
   if (cur) cwds.push(cur);
   const cdRe = /(?:^|[;&|]\s*)cd\s+(?:"([^"]+)"|'([^']+)'|([^\s;&|]+))/g;
   for (const m of cmd.matchAll(cdRe)) {
     const raw = m[1] ?? m[2] ?? m[3];
     if (!raw) continue;
-    const exp = expandHome(raw);
-    cur = isAbsolute(exp) ? resolve(exp) : cur ? resolve(cur, exp) : resolve(exp);
+    // Left unnormalised: `canonicalPath` resolves `link/..` the way the kernel does.
+    cur = resolveMaybeRelative(raw, cur);
     cwds.push(cur);
   }
   return cwds;
@@ -414,7 +519,7 @@ export function isProtectedAccess(
     const candidates: string[] = [];
     if (raw) candidates.push(resolveMaybeRelative(raw, input.cwd));
     else if ((input.tool_name === 'Grep' || input.tool_name === 'grep_search') && input.cwd) {
-      candidates.push(resolve(input.cwd));
+      candidates.push(input.cwd);
     }
     if (resolvedTargetPath) candidates.push(resolvedTargetPath);
     if (candidates.some((c) => isProtectedPath(c, paths))) {
@@ -448,29 +553,26 @@ export function isProtectedAccess(
       const cwds = shellEffectiveCwds(cmd, input.cwd);
       for (const tok of shellPathTokens(cmd)) {
         const expanded = expandHome(tok);
-        if (isAbsolute(expanded)) {
-          if (isProtectedPath(resolve(expanded), paths)) return PROTECTED_READ_REASON;
-        } else if (cwds.length > 0) {
+        if (isAbsolute(expanded) || cwds.length === 0) {
+          if (isProtectedPath(expanded, paths)) return PROTECTED_READ_REASON;
+        } else {
           for (const c of cwds) {
-            if (isProtectedPath(resolve(c, expanded), paths)) return PROTECTED_READ_REASON;
+            if (isProtectedPath(`${c}/${expanded}`, paths)) return PROTECTED_READ_REASON;
           }
-        } else if (isProtectedPath(resolve(expanded), paths)) {
-          return PROTECTED_READ_REASON;
         }
       }
       // Catch substring references to protected absolute paths inside inline scripts (e.g. `node -e "...vault.env..."`)
       for (const exact of paths.exact) {
-        if (cmd.includes(exact) || cmd.includes(basename(exact))) {
-          if (
-            cmd.includes(exact) ||
-            /(?:vault\.env|daemon\.env|config\/secrets\/\.env)/.test(cmd)
-          ) {
-            return PROTECTED_READ_REASON;
-          }
+        if (mentionsPath(cmd, exact)) return PROTECTED_READ_REASON;
+        if (
+          fold(cmd).includes(fold(basename(exact))) &&
+          /(?:vault\.env|daemon\.env|config\/secrets\/\.env)/i.test(cmd)
+        ) {
+          return PROTECTED_READ_REASON;
         }
       }
       for (const d of paths.dirs) {
-        if (cmd.includes(d)) return PROTECTED_READ_REASON;
+        if (mentionsPath(cmd, d)) return PROTECTED_READ_REASON;
       }
     }
   }
