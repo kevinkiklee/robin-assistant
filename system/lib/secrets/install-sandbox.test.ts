@@ -522,6 +522,9 @@ test('--strict-sandbox omits the home writes and local binding; switching modes 
   assert.equal(s.sandbox.network.allowLocalBinding, true);
   assert.deepEqual(s.sandbox.excludedCommands, ['robin *']);
   assert.ok(s.sandbox.filesystem.denyWrite.includes('~/.local/bin'));
+  for (const p of ['~/.ssh/config', '~/.npmrc', '~/.oh-my-zsh']) {
+    assert.ok(s.sandbox.filesystem.denyWrite.includes(p), p);
+  }
 
   // A refresh keeps the recorded mode.
   writeDeliveries(f.userData, [f.envLocal, join(f.root, 'proj', 'later.env.local')]);
