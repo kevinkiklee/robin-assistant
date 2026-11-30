@@ -229,9 +229,9 @@ function writeAndWait(sink: NodeJS.WritableStream, buf: Buffer): Promise<void> {
 
 /**
  * Runs `argv` with the named vault values in its env. The child's stdout and
- * stderr are piped through a `StreamRedactor` (each value and its base64 /
- * URL-encoded forms → the marker) before reaching the terminal; stdin stays
- * inherited. Resolves with the child's exit code (1 if it could not start or
+ * stderr are piped through a `StreamRedactor` (raw, base64, URL, hex and
+ * reversed copies of each value → the marker; best-effort, other transforms
+ * pass) before reaching the terminal; stdin stays inherited. Resolves with the child's exit code (1 if it could not start or
  * was killed) once all output is written.
  */
 export async function runExec(

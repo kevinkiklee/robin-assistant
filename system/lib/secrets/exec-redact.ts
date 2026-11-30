@@ -1,8 +1,12 @@
 // Output redaction for `robin secret exec`. The child's stdout and stderr are
-// piped through a StreamRedactor that replaces every injected value, and its
-// base64 / base64url / URL-encoded forms, with the redaction marker before a
-// byte reaches the terminal (and so the agent). This is the real control; the
-// guard's EXEC_ENV_DUMP_RE denylist is only a first filter.
+// piped through a StreamRedactor that replaces each injected value before a
+// byte reaches the terminal (and so the agent).
+//
+// Best-effort defence in depth, not a boundary: it catches raw, base64, URL,
+// hex and reversed copies only. Any other transform (a hash, a cipher, a
+// split with filler, a custom encoding) passes through. The controls are the
+// guard's command denylist (EXEC_ENV_DUMP_RE) and the rule that `exec` never
+// sends a key to an outside service; `robin secret pipe` is for that.
 //
 // Matching runs on latin1 strings (one char per byte), so patterns and output
 // compare byte-for-byte and a multi-byte UTF-8 char split across chunks is
@@ -41,11 +45,14 @@ function addUrlForms(forms: Set<string>, value: string): void {
 /** Every form of `value` the redactor removes, as latin1 byte strings, longest first. */
 export function secretForms(value: string): string[] {
   if (value.length === 0) return [];
-  const forms = new Set<string>([value]);
-  addBase64Forms(forms, Buffer.from(value, 'utf8'));
+  const bytes = Buffer.from(value, 'utf8');
+  const reversed = [...value].reverse().join('');
+  const hex = bytes.toString('hex');
+  const forms = new Set<string>([value, reversed, hex, hex.toUpperCase()]);
+  addBase64Forms(forms, bytes);
   addUrlForms(forms, value);
   return [...forms]
-    .filter((f) => f === value || f.length >= MIN_FORM_LENGTH)
+    .filter((f) => f === value || f === reversed || f.length >= MIN_FORM_LENGTH)
     .map((f) => Buffer.from(f, 'utf8').toString('latin1'))
     .sort((a, b) => b.length - a.length);
 }

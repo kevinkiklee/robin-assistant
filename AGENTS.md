@@ -56,6 +56,8 @@ An integration or job manifest may set `platforms: [darwin]` (or `linux`); on an
 
 Secrets live in `user-data/config/secrets/.env` (gitignored). **Every process entry point must call `loadEnvFile(userData)` before running integrations** — daemon, both MCP servers, and standalone scripts. Forgetting this fails silently (integration skips with "not set"). Refresh OAuth tokens with `robin reauth <integration>`.
 
+`robin secret exec` redacts the injected values from its child's output, but only raw, base64, URL, hex and reversed copies: best-effort defence in depth, not a boundary. The controls are the guard's command denylist and the rule that `exec` never sends a key to an outside service (`robin secret pipe` does that, behind an operator dialog).
+
 ## Notifications
 
 One fan-out, `notifyOperator()` in `system/lib/notify/operator.ts`: a macOS banner (`notify` builtin) **and** a Discord ping (`discord` builtin), attempted in parallel, neither able to throw or suppress the other. All operational callers go through it: health-monitor critical invariants, sky/sunset alerts (`lib/sky/deliver.ts`), and agent-paused/exhaustion notices (`agent/notify.ts`).

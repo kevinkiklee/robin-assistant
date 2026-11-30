@@ -161,3 +161,20 @@ test('StreamRedactor: a value fed one byte at a time, with idle drains between, 
   out.push(r.flush());
   assert.equal(Buffer.concat(out).toString('utf8'), `pre ${REDACTED} mid ${REDACTED} end`);
 });
+
+test('exec: lowercase hex, uppercase hex and reversed copies are redacted', async () => {
+  const r = await execNode(
+    'const v = process.env.FAKE_TEST_KEY; const b = Buffer.from(v);' +
+      'console.log("lo " + b.toString("hex"));' +
+      'console.log("up " + b.toString("hex").toUpperCase());' +
+      'console.log("rev " + [...v].reverse().join(""));' +
+      'console.log("rev2 " + [...process.env.FAKE_OTHER_KEY].reverse().join(""));',
+  );
+  for (const v of [FAKE, FAKE2]) {
+    const hex = Buffer.from(v).toString('hex');
+    for (const f of [hex, hex.toUpperCase(), [...v].reverse().join('')]) {
+      assert.ok(!r.out.includes(f), `leaked ${f}`);
+    }
+  }
+  assert.equal(r.out, `lo ${REDACTED}\nup ${REDACTED}\nrev ${REDACTED}\nrev2 ${REDACTED}\n`);
+});
