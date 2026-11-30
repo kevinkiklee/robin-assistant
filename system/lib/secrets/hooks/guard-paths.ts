@@ -51,6 +51,8 @@ export function loadProtectedPaths(paths: {
   deliveries: string;
   /** `secret-scripts/` (no longer written; locked so nothing can stage files there). */
   scriptsDir?: string;
+  /** `secret-sandbox.json`: drives settings rewrites, so nothing but Robin may read or write it. */
+  sandboxRecord?: string;
 }): ProtectedPaths {
   const exact = new Set<string>();
   const dirs = new Set<string>();
@@ -60,6 +62,10 @@ export function loadProtectedPaths(paths: {
   if (paths.scriptsDir) {
     addResolved(dirs, paths.scriptsDir);
     addResolved(locked, paths.scriptsDir);
+  }
+  if (paths.sandboxRecord) {
+    addResolved(exact, paths.sandboxRecord);
+    addResolved(locked, paths.sandboxRecord);
   }
 
   addResolved(exact, paths.vault);

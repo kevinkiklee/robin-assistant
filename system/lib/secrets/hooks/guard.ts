@@ -83,6 +83,7 @@ export async function main(): Promise<void> {
     window: string;
     scriptsDir: string;
     armSession: string;
+    sandboxRecord: string;
   };
   let hasWindow: boolean;
   try {

@@ -11,7 +11,7 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveUserDataDir } from '../paths.ts';
-import { loadProtectedPaths, tryRealpathOrParent } from './hooks/guard-paths.ts';
+import { loadProtectedPaths, tryRealpath, tryRealpathOrParent } from './hooks/guard-paths.ts';
 import { secretsPaths } from './store.ts';
 
 /** Every secret hook command contains this; nothing else should. */
@@ -224,41 +224,99 @@ export function uninstallSecretHooks(opts: { home?: string } = {}): SecretInstal
 // sandbox (Seatbelt on macOS) enforces `sandbox.filesystem.denyRead` on every
 // sandboxed Bash command and its children. This merges, into the same user
 // settings file: the sandbox switched on, the unsandboxed retry off,
-// fail-if-unavailable, a denyRead entry and a `Read(...)` deny rule per
-// protected secret path, and Robin's own CLI in `excludedCommands` (it loads
-// the secrets `.env`). Settings arrays hold plain strings and the settings
-// schema may reject unknown keys, so ownership lives in a sidecar under
-// `state/runtime/`: exactly the entries Robin added, the booleans it set (with
-// what was there before) and the containers it created.
+// fail-if-unavailable, and for every protected secret path a denyRead entry,
+// a denyWrite entry (so a sandboxed command can't rewrite the lists that
+// define the set, the sidecar, or a vault it can no longer read) and a
+// `Read(...)` deny rule. The default (open) mode also lets sandboxed commands
+// write anywhere in home (`allowWrite: ["~/"]`, still under every denyWrite and
+// the sandbox's own protected paths) and bind local ports; `--strict-sandbox`
+// leaves both out. `excludedCommands` holds only git's network commands (SSH
+// remotes fail inside the sandbox on macOS). No `robin` subcommand is
+// excluded: an excluded command runs with full access, and every `robin`
+// command loads code from a repo the sandbox lets Claude write to.
+// Settings arrays hold plain strings and the settings schema may reject
+// unknown keys, so ownership lives in a sidecar (`secretsPaths().sandboxRecord`,
+// itself protected): the entries Robin added, the booleans it set (with what
+// was there before) and the containers it created. Only entries of Robin's own
+// shape are ever removed, whatever the sidecar says.
 
 export const SANDBOX_FIX_HINT = 'run robin secret install --sandbox';
 
-type SandboxFlag = 'enabled' | 'allowUnsandboxedCommands' | 'failIfUnavailable';
+/** Dotted keys under `sandbox`. */
+type SandboxFlag =
+  | 'enabled'
+  | 'allowUnsandboxedCommands'
+  | 'failIfUnavailable'
+  | 'network.allowLocalBinding';
 
-/** The booleans `--sandbox` sets. `enabled` is restored last on uninstall. */
-export const SANDBOX_FLAGS: Readonly<Record<SandboxFlag, boolean>> = {
-  enabled: true,
-  allowUnsandboxedCommands: false,
-  failIfUnavailable: true,
-};
+export type SandboxMode = 'open' | 'strict';
 
-type SandboxList = 'denyRead' | 'deny' | 'excludedCommands';
+/** The booleans `--sandbox` sets, per mode. `enabled` is restored last on uninstall. */
+export function sandboxFlags(mode: SandboxMode): Partial<Record<SandboxFlag, boolean>> {
+  return {
+    enabled: true,
+    allowUnsandboxedCommands: false,
+    failIfUnavailable: true,
+    ...(mode === 'open' ? { 'network.allowLocalBinding': true } : {}),
+  };
+}
+
+const ALL_FLAGS: readonly SandboxFlag[] = [
+  'enabled',
+  'allowUnsandboxedCommands',
+  'failIfUnavailable',
+  'network.allowLocalBinding',
+];
+
+/** Git's network commands: an SSH remote can't connect from inside the sandbox on macOS. */
+export const SANDBOX_EXCLUDED_COMMANDS: readonly string[] = [
+  'git push *',
+  'git pull *',
+  'git fetch *',
+];
+
+/** Writes anywhere in home, under every denyWrite (open mode only). */
+const OPEN_ALLOW_WRITE = '~/';
+
+type SandboxList = 'denyRead' | 'denyWrite' | 'allowWrite' | 'deny' | 'excludedCommands';
 
 /** Where each list lives in settings.json, as the dry run prints it. */
 const LIST_KEYS: Readonly<Record<SandboxList, string>> = {
   denyRead: 'sandbox.filesystem.denyRead',
+  denyWrite: 'sandbox.filesystem.denyWrite',
+  allowWrite: 'sandbox.filesystem.allowWrite',
   deny: 'permissions.deny',
   excludedCommands: 'sandbox.excludedCommands',
 };
+
+const LISTS = ['denyRead', 'denyWrite', 'allowWrite', 'deny', 'excludedCommands'] as const;
 
 const CONTAINERS = [
   'sandbox',
   'sandbox.filesystem',
   'sandbox.filesystem.denyRead',
+  'sandbox.filesystem.denyWrite',
+  'sandbox.filesystem.allowWrite',
+  'sandbox.network',
   'sandbox.excludedCommands',
   'permissions',
   'permissions.deny',
 ] as const;
+
+/**
+ * Characters the `Read(...)` rule syntax (gitignore patterns) can't hold
+ * literally; the docs give no escape. Also leading/trailing whitespace.
+ */
+const RULE_UNSAFE = /[()*?[\]{}!\\\n\r]|^\s|\s$/;
+
+/**
+ * Characters for which the sandbox docs don't confirm a `denyRead` entry
+ * still covers the literal path (`*`, `?` are wildcards; `!`, `\` aren't
+ * documented). Brackets, braces and parentheses are fine: the docs say a
+ * bracketed name is "the directory's real name, brackets included" (also
+ * matched as a pattern), and braces and parentheses "are ordinary characters".
+ */
+const SANDBOX_PATH_UNSAFE = /[*?!\\\n\r]|^\s|\s$/;
 
 interface FlagRecord {
   /** The value Robin wrote. */
@@ -272,10 +330,10 @@ export interface SandboxSidecar {
   version: 1;
   /** The settings file these entries were merged into. */
   settingsPath: string;
-  /** Compiled CLI root the `node …/surfaces/cli/index.js` exclusion points at. */
-  distRoot: string;
-  /** Exactly the entries Robin added (absent before it), per list. */
-  added: Record<SandboxList, string[]>;
+  /** Open (default) or strict; a refresh and the doctor check keep it. */
+  mode?: SandboxMode;
+  /** The entries Robin added (absent before it), per list. Removal re-checks their shape. */
+  added: Partial<Record<SandboxList, string[]>>;
   flags: Partial<Record<SandboxFlag, FlagRecord>>;
   /** Dotted container keys Robin created; uninstall drops them once empty. */
   created: string[];
@@ -307,12 +365,20 @@ function sandboxHash(sandbox: unknown): string {
   return createHash('sha256').update(stableJson(rest)).digest('hex');
 }
 
+/** A protected path Robin can't fully express in settings; the fix is renaming it. */
+export interface UnprotectedPath {
+  path: string;
+  /** What it lacks: the Read() rule (Claude's file tools), the sandbox entries (shell), or both. */
+  missing: ('Read rule' | 'sandbox denyRead')[];
+}
+
 export interface SandboxDesired {
   denyRead: string[];
+  denyWrite: string[];
+  allowWrite: string[];
   deny: string[];
   excludedCommands: string[];
-  /** Protected paths with no `Read(...)` rule (a character the rule syntax can't hold). */
-  skippedRules: string[];
+  unprotected: UnprotectedPath[];
 }
 
 export interface SandboxChange {
@@ -326,20 +392,24 @@ export interface SandboxFlagChange {
   key: string;
   /** `undefined` when the key was absent. */
   before: unknown;
-  after: boolean;
+  /** `undefined` when the key is removed (a strict re-install restoring the prior state). */
+  after: unknown;
 }
 
 export interface SandboxInstallResult {
   path: string;
   sidecarPath: string;
   dryRun: boolean;
+  mode: SandboxMode;
   lists: SandboxChange[];
   flags: SandboxFlagChange[];
-  skippedRules: string[];
+  unprotected: UnprotectedPath[];
+  /** Old Robin-recorded entries left in place: not of Robin's shape, so never removed. */
+  kept: string[];
 }
 
 export function sandboxSidecarPath(userData: string): string {
-  return join(userData, 'state', 'runtime', 'secret-sandbox.json');
+  return secretsPaths(userData).sandboxRecord;
 }
 
 function isUnder(p: string, dir: string): boolean {
@@ -363,12 +433,21 @@ export function sandboxProtectedPaths(userData: string): { dirs: string[]; files
       `secret sandbox: ${sp.deliveries} or the redact file list is unreadable, so the protected set is incomplete; fix it, then ${SANDBOX_FIX_HINT}`,
     );
   }
-  const files = new Set(pp.exact);
-  for (const f of [sp.deliveries, sp.window, sp.armSession, sp.op]) {
-    files.add(resolve(f));
-    const real = tryRealpathOrParent(f);
-    if (real) files.add(real);
-  }
+  // Each entry also gets its realpath-or-parent form, so a path that doesn't
+  // exist yet (the sidecar before the first install) has the same set before
+  // and after it is created, and the guard's case-folded form always has a
+  // mixed-case twin to be dropped against.
+  const withReal = (set: Iterable<string>): Set<string> => {
+    const out = new Set<string>();
+    for (const p of set) {
+      out.add(resolve(p));
+      const real = tryRealpathOrParent(p);
+      if (real) out.add(real);
+    }
+    return out;
+  };
+  const files = withReal([...pp.exact, sp.deliveries, sp.window, sp.armSession, sp.op]);
+  const dirSet = withReal(pp.dirs);
   const dropFolded = (set: Set<string>, all: Set<string>): string[] =>
     [...set].filter(
       (p) =>
@@ -376,8 +455,8 @@ export function sandboxProtectedPaths(userData: string): { dirs: string[]; files
         p !== p.toLowerCase() ||
         ![...all].some((o) => o !== p && o.toLowerCase() === p),
     );
-  const all = new Set([...files, ...pp.dirs]);
-  const dirList = dropFolded(pp.dirs, all);
+  const all = new Set([...files, ...dirSet]);
+  const dirList = dropFolded(dirSet, all);
   const dirs = dirList.filter((d) => !dirList.some((o) => o !== d && isUnder(d, o))).sort();
   const fileList = dropFolded(files, all)
     .filter((f) => !dirs.some((d) => isUnder(f, d)))
@@ -385,28 +464,79 @@ export function sandboxProtectedPaths(userData: string): { dirs: string[]; files
   return { dirs, files: fileList };
 }
 
-/** A path the `Read(...)` rule syntax can't hold literally (glob, escape, parens, edge space). */
-const RULE_UNSAFE = /[()*?[\]\\\n\r]|^\s|\s$/;
+/** The user-data dir in its logical and realpath forms. */
+function userDataRoots(userData: string): string[] {
+  const roots = new Set([resolve(userData)]);
+  const real = tryRealpath(userData);
+  if (real) roots.add(real);
+  return [...roots];
+}
 
-/** What `--sandbox` wants in settings.json for this user-data and dist root. */
-export function sandboxDesired(userData: string, distRoot: string): SandboxDesired {
-  if (/[\n\r]/.test(distRoot)) throw new Error('secret sandbox: distRoot contains a newline');
+/**
+ * What `--sandbox` wants in settings.json for this user-data. A path whose
+ * characters the syntax can't hold literally gets no entry of that kind and
+ * is reported in `unprotected` (fail closed: no escaping is documented).
+ */
+export function sandboxDesired(userData: string, mode: SandboxMode = 'open'): SandboxDesired {
   const { dirs, files } = sandboxProtectedPaths(userData);
-  const skippedRules: string[] = [];
-  const deny: string[] = [];
-  for (const [p, rule] of [
-    ...dirs.map((d) => [d, `Read(/${d}/**)`]),
-    ...files.map((f) => [f, `Read(/${f})`]),
-  ]) {
-    if (RULE_UNSAFE.test(p)) skippedRules.push(p);
-    else deny.push(rule);
-  }
-  return {
-    denyRead: [...dirs, ...files],
-    deny,
-    excludedCommands: ['robin *', `node ${distRoot}/surfaces/cli/index.js *`],
-    skippedRules,
+  const out: SandboxDesired = {
+    denyRead: [],
+    denyWrite: [],
+    allowWrite: mode === 'open' ? [OPEN_ALLOW_WRITE] : [],
+    deny: [],
+    excludedCommands: [...SANDBOX_EXCLUDED_COMMANDS],
+    unprotected: [],
   };
+  for (const [p, isDir] of [
+    ...dirs.map((d) => [d, true] as const),
+    ...files.map((f) => [f, false] as const),
+  ]) {
+    const missing: UnprotectedPath['missing'] = [];
+    if (SANDBOX_PATH_UNSAFE.test(p)) {
+      missing.push('sandbox denyRead');
+    } else {
+      out.denyRead.push(p);
+      out.denyWrite.push(p);
+    }
+    if (RULE_UNSAFE.test(p)) missing.push('Read rule');
+    else out.deny.push(isDir ? `Read(/${p}/**)` : `Read(/${p})`);
+    if (missing.length) out.unprotected.push({ path: p, missing });
+  }
+  return out;
+}
+
+/** The path inside a `Read(//…)` rule of Robin's shape, else undefined. */
+function rulePath(rule: string): string | undefined {
+  const m = /^Read\((\/\/[^()]*?)(\/\*\*)?\)$/.exec(rule);
+  return m ? m[1].slice(1) : undefined;
+}
+
+/**
+ * Whether a sidecar-recorded entry is of Robin's generated shape, so a
+ * re-install or uninstall may remove it: still wanted, or an absolute path
+ * (or its `Read(//…)` rule) under user-data. A tampered record naming the
+ * user's own entries (`~/…`, a rule elsewhere) removes nothing. For
+ * `excludedCommands` and `allowWrite` the shapes are the fixed strings Robin
+ * writes, plus the two `robin` exclusions an earlier install wrote.
+ */
+function robinShaped(
+  which: SandboxList,
+  entry: string,
+  desired: SandboxDesired,
+  roots: string[],
+): boolean {
+  if (which === 'excludedCommands') {
+    return (
+      SANDBOX_EXCLUDED_COMMANDS.includes(entry) ||
+      entry === 'robin *' ||
+      /^node \/[^\n]*\/surfaces\/cli\/index\.js \*$/.test(entry)
+    );
+  }
+  if (which === 'allowWrite') return entry === OPEN_ALLOW_WRITE;
+  if (desired[which].includes(entry)) return true;
+  const p = which === 'deny' ? rulePath(entry) : entry;
+  if (p === undefined || !p.startsWith('/') || SANDBOX_PATH_UNSAFE.test(p)) return false;
+  return roots.some((r) => isUnder(p, r));
 }
 
 /**
@@ -441,7 +571,11 @@ function assertSandboxShape(settings: SettingsShape, path: string): void {
     const v = getKey(settings, key);
     if (v === undefined) continue;
     const isList =
-      key.endsWith('denyRead') || key.endsWith('excludedCommands') || key === 'permissions.deny';
+      key.endsWith('denyRead') ||
+      key.endsWith('denyWrite') ||
+      key.endsWith('allowWrite') ||
+      key.endsWith('excludedCommands') ||
+      key === 'permissions.deny';
     if (isList ? !Array.isArray(v) : !isPlainObject(v)) {
       throw new Error(
         `secret sandbox: ${key} in ${path} is not ${isList ? 'an array' : 'an object'}; refusing to rewrite it`,
@@ -467,8 +601,8 @@ function listFor(settings: SettingsShape, which: SandboxList): unknown[] {
     return sandbox.excludedCommands as unknown[];
   }
   const fs = ensureObject(sandbox, 'filesystem');
-  if (!Array.isArray(fs.denyRead)) fs.denyRead = [];
-  return fs.denyRead as unknown[];
+  if (!Array.isArray(fs[which])) fs[which] = [];
+  return fs[which] as unknown[];
 }
 
 function readSidecar(userData: string, settingsPath: string): SandboxSidecar | null {
@@ -480,7 +614,14 @@ function readSidecar(userData: string, settingsPath: string): SandboxSidecar | n
   } catch {
     throw new Error(`secret sandbox: ${path} is not valid JSON; move it aside and reinstall`);
   }
-  if (parsed?.version !== 1 || !isPlainObject(parsed.added)) {
+  const listsOk =
+    isPlainObject(parsed?.added) &&
+    Object.values(parsed.added).every(
+      (l) => Array.isArray(l) && l.every((e) => typeof e === 'string'),
+    ) &&
+    isPlainObject(parsed.flags) &&
+    Array.isArray(parsed.created);
+  if (parsed?.version !== 1 || !listsOk) {
     throw new Error(`secret sandbox: ${path} is not a sandbox record; move it aside and reinstall`);
   }
   // A record for another settings file (another HOME) owns nothing here.
@@ -510,9 +651,67 @@ function removeEntries(list: unknown[], drop: Iterable<string>): string[] {
 export interface SandboxInstallOptions {
   home?: string;
   userData?: string;
-  distRoot?: string;
+  /** Open (writes in home + local binding) or strict; default: the installed mode, else open. */
+  mode?: SandboxMode;
   /** Compute and report the change; write nothing. */
   dryRun?: boolean;
+}
+
+/** Every container but `sandbox` itself, innermost first. */
+const PRUNE_ORDER = [
+  'sandbox.filesystem.denyRead',
+  'sandbox.filesystem.denyWrite',
+  'sandbox.filesystem.allowWrite',
+  'sandbox.filesystem',
+  'sandbox.network',
+  'sandbox.excludedCommands',
+  'permissions.deny',
+  'permissions',
+];
+
+/** Drops each container Robin created that is now empty (an empty list or object). */
+function pruneCreated(settings: SettingsShape, created: Set<string>, keys: string[]): void {
+  for (const key of keys) {
+    if (!created.has(key)) continue;
+    const v = getKey(settings, key);
+    const empty = Array.isArray(v) ? v.length === 0 : isPlainObject(v) && !Object.keys(v).length;
+    if (!empty) continue;
+    const parts = key.split('.');
+    const parent = parts.length === 1 ? settings : getKey(settings, parts.slice(0, -1).join('.'));
+    if (isPlainObject(parent)) delete parent[parts[parts.length - 1]];
+  }
+}
+
+/** Reads a dotted flag under `sandbox`. */
+function flagGet(sandbox: Record<string, unknown>, flag: SandboxFlag): unknown {
+  return getKey(sandbox, flag);
+}
+
+function flagSet(sandbox: Record<string, unknown>, flag: SandboxFlag, value: unknown): void {
+  const parts = flag.split('.');
+  let cur = sandbox;
+  for (const part of parts.slice(0, -1)) cur = ensureObject(cur, part);
+  cur[parts[parts.length - 1]] = value;
+}
+
+/**
+ * Puts a flag back to what was there before Robin's first install, only while
+ * it still holds Robin's value. Returns whether it changed anything.
+ */
+function restoreFlag(
+  sandbox: Record<string, unknown>,
+  flag: SandboxFlag,
+  rec: FlagRecord,
+): boolean {
+  if (flagGet(sandbox, flag) !== rec.set) return false;
+  if (rec.hadPrior) {
+    flagSet(sandbox, flag, rec.prior);
+  } else {
+    const parts = flag.split('.');
+    const parent = parts.length === 1 ? sandbox : getKey(sandbox, parts.slice(0, -1).join('.'));
+    if (isPlainObject(parent)) delete parent[parts[parts.length - 1]];
+  }
+  return true;
 }
 
 /**
@@ -528,24 +727,38 @@ export function installSecretSandbox(opts: SandboxInstallOptions = {}): SandboxI
   const settings = readSettingsValueFree(path);
   assertSandboxShape(settings, path);
   const prev = readSidecar(userData, path);
-  const distRoot = opts.distRoot ?? prev?.distRoot ?? defaultDistRoot();
-  const desired = sandboxDesired(userData, distRoot);
+  const mode: SandboxMode = opts.mode ?? prev?.mode ?? 'open';
+  const desired = sandboxDesired(userData, mode);
+  const roots = userDataRoots(userData);
 
   const priorSandboxHash = prev?.priorSandboxHash ?? sandboxHash(settings.sandbox);
   const created = new Set(prev?.created ?? []);
   for (const key of CONTAINERS) if (getKey(settings, key) === undefined) created.add(key);
 
-  const added: Record<SandboxList, string[]> = { denyRead: [], deny: [], excludedCommands: [] };
+  const added: Record<SandboxList, string[]> = {
+    denyRead: [],
+    denyWrite: [],
+    allowWrite: [],
+    deny: [],
+    excludedCommands: [],
+  };
   const lists: SandboxChange[] = [];
-  for (const which of ['denyRead', 'deny', 'excludedCommands'] as const) {
+  const kept: string[] = [];
+  for (const which of LISTS) {
     const want = new Set(desired[which]);
+    const prevAdded = (prev?.added[which] ?? []).filter((e) => typeof e === 'string');
+    const stale = prevAdded.filter((e) => !want.has(e));
+    // Leave an untouched, absent list absent (excludedCommands now wants nothing).
+    if (!want.size && !stale.length) {
+      lists.push({ key: LIST_KEYS[which], added: [], removed: [] });
+      continue;
+    }
     const list = listFor(settings, which);
-    const prevAdded = prev?.added[which] ?? [];
-    // Robin's old entries that are no longer wanted go; wanted ones stay put.
-    const removed = removeEntries(
-      list,
-      prevAdded.filter((e) => !want.has(e)),
-    );
+    // Robin's old entries that are no longer wanted go, but only those of
+    // Robin's own shape; wanted ones stay put.
+    const removable = stale.filter((e) => robinShaped(which, e, desired, roots));
+    for (const e of stale) if (!removable.includes(e) && list.includes(e)) kept.push(e);
+    const removed = removeEntries(list, removable);
     const fresh: string[] = [];
     for (const e of desired[which]) {
       if (list.includes(e)) {
@@ -560,27 +773,41 @@ export function installSecretSandbox(opts: SandboxInstallOptions = {}): SandboxI
   }
 
   const sandbox = ensureObject(settings, 'sandbox');
+  const want = sandboxFlags(mode);
   const flagRecords: Partial<Record<SandboxFlag, FlagRecord>> = {};
   const flags: SandboxFlagChange[] = [];
-  for (const [flag, value] of Object.entries(SANDBOX_FLAGS) as [SandboxFlag, boolean][]) {
-    const before = sandbox[flag];
-    flagRecords[flag] = prev?.flags[flag] ?? {
+  for (const flag of ALL_FLAGS) {
+    const value = want[flag];
+    const before = flagGet(sandbox, flag);
+    const rec = prev?.flags[flag];
+    if (value === undefined) {
+      // Not set in this mode: put back what an earlier install replaced.
+      if (rec && restoreFlag(sandbox, flag, rec)) {
+        flags.push({ key: `sandbox.${flag}`, before, after: flagGet(sandbox, flag) });
+      }
+      continue;
+    }
+    flagRecords[flag] = rec ?? {
       set: value,
-      hadPrior: Object.hasOwn(sandbox, flag),
-      ...(Object.hasOwn(sandbox, flag) ? { prior: before } : {}),
+      hadPrior: before !== undefined,
+      ...(before !== undefined ? { prior: before } : {}),
     };
     if (before !== value) flags.push({ key: `sandbox.${flag}`, before, after: value });
-    sandbox[flag] = value;
+    flagSet(sandbox, flag, value);
   }
+  // A mode switch can empty a list or object Robin created (strict drops allowWrite).
+  pruneCreated(settings, created, PRUNE_ORDER);
 
   const sidecarPath = sandboxSidecarPath(userData);
   const result: SandboxInstallResult = {
     path,
     sidecarPath,
     dryRun: opts.dryRun === true,
+    mode,
     lists,
     flags,
-    skippedRules: desired.skippedRules,
+    unprotected: desired.unprotected,
+    kept,
   };
   if (opts.dryRun) return result;
   // Sidecar first: a crash between the two writes leaves a record that owns
@@ -588,7 +815,7 @@ export function installSecretSandbox(opts: SandboxInstallOptions = {}): SandboxI
   writeSidecar(userData, {
     version: 1,
     settingsPath: path,
-    distRoot,
+    mode,
     added,
     flags: flagRecords,
     created: CONTAINERS.filter((k) => created.has(k)),
@@ -600,7 +827,7 @@ export function installSecretSandbox(opts: SandboxInstallOptions = {}): SandboxI
 
 /**
  * Re-runs `--sandbox` when it is installed for this HOME (after a new
- * delivery), keeping the recorded dist root. Returns null when it isn't.
+ * delivery), writing only on a change. Returns null when it isn't installed.
  */
 export function refreshSecretSandbox(opts: {
   home?: string;
@@ -621,9 +848,12 @@ export function formatSandboxChanges(r: SandboxInstallResult): string[] {
     `${r.path}${r.dryRun ? ' (dry run: nothing written)' : ''}`,
     `ownership record: ${r.sidecarPath}`,
   ];
+  out.push(
+    `mode: ${r.mode}${r.mode === 'open' ? ' (writes anywhere in home, local ports; --strict-sandbox for neither)' : ''}`,
+  );
   const show = (v: unknown): string =>
     v === undefined ? '(unset)' : typeof v === 'boolean' ? String(v) : `(a ${typeof v})`;
-  for (const f of r.flags) out.push(`~ ${f.key}: ${show(f.before)} -> ${f.after}`);
+  for (const f of r.flags) out.push(`~ ${f.key}: ${show(f.before)} -> ${show(f.after)}`);
   for (const c of r.lists) {
     if (!c.added.length && !c.removed.length) continue;
     out.push(`  ${c.key}:`);
@@ -633,12 +863,25 @@ export function formatSandboxChanges(r: SandboxInstallResult): string[] {
   if (!r.flags.length && r.lists.every((c) => !c.added.length && !c.removed.length)) {
     out.push('(no change)');
   }
-  for (const p of r.skippedRules) {
+  out.push(...unprotectedLines(r.unprotected));
+  for (const e of r.kept) {
     out.push(
-      `note: no Read() rule for ${JSON.stringify(p)} (unsafe characters); denyRead still covers it`,
+      `kept: ${JSON.stringify(e)} (recorded as Robin's but not of Robin's shape; remove by hand if unwanted)`,
     );
   }
   return out;
+}
+
+/** One line per path Robin can't fully protect. Wording claims only what the docs confirm. */
+export function unprotectedLines(list: UnprotectedPath[]): string[] {
+  return list.map(({ path, missing }) => {
+    const shellCovered = !missing.includes('sandbox denyRead');
+    return `UNPROTECTED: ${JSON.stringify(path)} has characters the settings syntax can't hold (no ${missing.join(', no ')}${
+      shellCovered
+        ? '; sandboxed shell reads are still denied, since the sandbox docs treat brackets, braces and parentheses as covering the literal name'
+        : ''
+    }) — rename it`;
+  });
 }
 
 export interface SandboxUninstallResult {
@@ -668,38 +911,41 @@ export function uninstallSecretSandbox(
   } catch {
     return { path, removed: false, unreadable: true };
   }
-  for (const which of ['denyRead', 'deny', 'excludedCommands'] as const) {
+  // The set as it is now decides "still wanted"; an unreadable dynamic list
+  // falls back to the user-data shape test alone.
+  let desired: SandboxDesired;
+  try {
+    desired = sandboxDesired(userData, sidecar.mode ?? 'open');
+  } catch {
+    desired = {
+      denyRead: [],
+      denyWrite: [],
+      allowWrite: [],
+      deny: [],
+      excludedCommands: [],
+      unprotected: [],
+    };
+  }
+  const roots = userDataRoots(userData);
+  for (const which of LISTS) {
     const list = getKey(settings, LIST_KEYS[which]);
-    if (Array.isArray(list)) removeEntries(list, sidecar.added[which] ?? []);
+    const recorded = (sidecar.added[which] ?? []).filter((e) => typeof e === 'string');
+    if (Array.isArray(list)) {
+      removeEntries(
+        list,
+        recorded.filter((e) => robinShaped(which, e, desired, roots)),
+      );
+    }
   }
   const sandbox = isPlainObject(settings.sandbox) ? settings.sandbox : undefined;
   const restore = (flag: SandboxFlag): void => {
     const rec = sidecar.flags[flag];
-    if (!sandbox || !rec || sandbox[flag] !== rec.set) return;
-    if (rec.hadPrior) sandbox[flag] = rec.prior;
-    else delete sandbox[flag];
+    if (sandbox && rec) restoreFlag(sandbox, flag, rec);
   };
-  restore('allowUnsandboxedCommands');
-  restore('failIfUnavailable');
+  for (const flag of ALL_FLAGS) if (flag !== 'enabled') restore(flag);
   const created = new Set(sidecar.created);
-  const pruneIfEmpty = (key: string): void => {
-    if (!created.has(key)) return;
-    const v = getKey(settings, key);
-    const empty = Array.isArray(v) ? v.length === 0 : isPlainObject(v) && !Object.keys(v).length;
-    if (!empty) return;
-    const parts = key.split('.');
-    const parent = parts.length === 1 ? settings : getKey(settings, parts.slice(0, -1).join('.'));
-    if (isPlainObject(parent)) delete parent[parts[parts.length - 1]];
-  };
-  for (const key of [
-    'sandbox.filesystem.denyRead',
-    'sandbox.filesystem',
-    'sandbox.excludedCommands',
-    'permissions.deny',
-    'permissions',
-  ]) {
-    pruneIfEmpty(key);
-  }
+  const pruneIfEmpty = (key: string): void => pruneCreated(settings, created, [key]);
+  pruneCreated(settings, created, PRUNE_ORDER);
   // `enabled` goes back only when no other sandbox config remains, or what
   // remains is exactly the user's config from before the first install.
   if (
@@ -737,30 +983,37 @@ export function secretSandboxProblems(opts: { home?: string; userData: string })
   } catch {
     return [`${path} is not valid JSON, so the sandbox rules can't be checked`];
   }
+  const mode = sidecar.mode ?? 'open';
   let desired: SandboxDesired;
   try {
-    desired = sandboxDesired(opts.userData, sidecar.distRoot);
+    desired = sandboxDesired(opts.userData, mode);
   } catch (e) {
     return [(e as Error).message];
   }
+  const roots = userDataRoots(opts.userData);
   const problems: string[] = [];
   let missing = 0;
   let stale = 0;
-  for (const which of ['denyRead', 'deny', 'excludedCommands'] as const) {
+  for (const which of LISTS) {
     const live = getKey(settings, LIST_KEYS[which]);
     const liveList = Array.isArray(live) ? live : [];
     const want = new Set(desired[which]);
     missing += desired[which].filter((e) => !liveList.includes(e)).length;
     stale += (sidecar.added[which] ?? []).filter(
-      (e) => !want.has(e) && liveList.includes(e),
+      (e) =>
+        typeof e === 'string' &&
+        !want.has(e) &&
+        liveList.includes(e) &&
+        robinShaped(which, e, desired, roots),
     ).length;
   }
+  problems.push(...unprotectedLines(desired.unprotected));
   if (missing || stale) {
     problems.push(
-      `sandbox read-deny rules in ${path} differ from the protected secret paths (${missing} missing, ${stale} stale) — ${SANDBOX_FIX_HINT}`,
+      `sandbox deny rules in ${path} differ from the protected secret paths (${missing} missing, ${stale} stale) — ${SANDBOX_FIX_HINT}`,
     );
   }
-  for (const [flag, value] of Object.entries(SANDBOX_FLAGS) as [SandboxFlag, boolean][]) {
+  for (const [flag, value] of Object.entries(sandboxFlags(mode))) {
     if (getKey(settings, `sandbox.${flag}`) !== value) {
       problems.push(`sandbox.${flag} in ${path} is not ${value} — ${SANDBOX_FIX_HINT}`);
     }

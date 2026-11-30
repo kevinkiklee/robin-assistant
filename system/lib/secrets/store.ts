@@ -14,6 +14,8 @@ export function secretsPaths(userData: string): {
   armSession: string;
   deliveries: string;
   log: string;
+  /** Ownership record for `install --sandbox`; it drives settings rewrites, so it is protected. */
+  sandboxRecord: string;
 } {
   const secrets = join(userData, 'config', 'secrets');
   const runtime = join(userData, 'state', 'runtime');
@@ -28,6 +30,7 @@ export function secretsPaths(userData: string): {
     armSession: join(runtime, 'secret-arm-session.json'),
     deliveries: join(runtime, 'secret-deliveries.json'),
     log: join(runtime, 'secret-log.jsonl'),
+    sandboxRecord: join(runtime, 'secret-sandbox.json'),
   };
 }
 

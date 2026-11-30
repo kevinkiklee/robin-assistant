@@ -117,7 +117,9 @@ const USAGE = `usage: robin secret <command>
   log [--limit N]
   import
   install | uninstall [--client claude|agy|all]  (hooks + global rule file)
-  install --sandbox [--dry-run]   (also Claude Code's OS sandbox, with read-deny rules for every protected secret path)
+  install --sandbox [--dry-run]   (also Claude Code's OS sandbox: reads and writes of every protected secret
+                                  path denied; writes elsewhere in home and local ports allowed)
+  install --strict-sandbox [--dry-run]  (the same without the home writes and local ports)
   uninstall --sandbox             (removes only Robin's sandbox and Read-deny entries)`;
 
 /** Ends the command with an exit code and a (value-free) message. */
@@ -1364,9 +1366,11 @@ function resolveClientSelection(flagValue: string | undefined, home: string) {
 
 async function cmdInstall(ctx: Ctx, args: string[]): Promise<number> {
   const { d } = ctx;
-  const p = parse(args, ['client', 'sandbox', 'dry-run']);
+  const p = parse(args, ['client', 'sandbox', 'strict-sandbox', 'dry-run']);
   if (p.pos.length > 0) throw new CliExit(2, USAGE);
-  const sandbox = p.flags.get('sandbox') === true;
+  const strict = p.flags.get('strict-sandbox') === true;
+  const sandbox = strict || p.flags.get('sandbox') === true;
+  const mode = strict ? 'strict' : 'open';
   const dryRun = p.flags.get('dry-run') === true;
   if (dryRun && !sandbox) throw new CliExit(2, `--dry-run goes with --sandbox\n${USAGE}`);
   const clients = resolveClientSelection(flag(p, 'client'), d.home);
@@ -1379,12 +1383,7 @@ async function cmdInstall(ctx: Ctx, args: string[]): Promise<number> {
     const { formatSandboxChanges, installSecretSandbox } = await import(
       '../../lib/secrets/install.ts'
     );
-    const r = installSecretSandbox({
-      home: d.home,
-      userData: d.userData,
-      distRoot: d.distRoot,
-      dryRun: true,
-    });
+    const r = installSecretSandbox({ home: d.home, userData: d.userData, mode, dryRun: true });
     for (const line of formatSandboxChanges(r)) d.out(line);
     return 0;
   }
@@ -1405,12 +1404,16 @@ async function cmdInstall(ctx: Ctx, args: string[]): Promise<number> {
       const { formatSandboxChanges, installSecretSandbox } = await import(
         '../../lib/secrets/install.ts'
       );
-      const s = installSecretSandbox({ home: d.home, userData: d.userData, distRoot: d.distRoot });
+      const s = installSecretSandbox({ home: d.home, userData: d.userData, mode });
       d.out('sandbox:');
       for (const line of formatSandboxChanges(s)) d.out(`  ${line}`);
       d.out(
         '  takes effect at the next sandboxed command; failIfUnavailable applies from the next session start',
       );
+      d.out(
+        '  no robin command is excluded: robin commands that need keys (robin secret …) fail inside the sandbox; run them yourself with ! or in a terminal',
+      );
+      if (s.unprotected.length) return 1;
     }
   }
 
