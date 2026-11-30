@@ -623,3 +623,223 @@ export function analyzeShell(src: string, baseCwd: string): ShellAnalysis {
   run(cmds, st);
   return { commands: st.commands, allCwds: [...st.all], unknownCwd: st.unknown };
 }
+
+/** What a recursive search command reads, as far as its argv shows. */
+export interface SearchSpec {
+  /** Directories or files it searches; empty means the cwd (or stdin, see `readsStdin`). */
+  roots: ShellWord[];
+  /** No path given and input comes from a pipe or redirect, so nothing on disk is searched. */
+  readsStdin: boolean;
+  /** The paths come from stdin (`xargs`), so the guard can't see them. */
+  rootsUnknown: boolean;
+  /** rg-style globs (`-g`, `--glob`, `--iglob`), in order; `fold` for case-insensitive ones. */
+  globs: { glob: string; fold: boolean }[];
+  /** grep `--exclude-dir=` values. */
+  excludeDirs: string[];
+  /** grep `--exclude=` values. */
+  excludeFiles: string[];
+  /** grep `--include=` values. */
+  includes: string[];
+}
+
+const GREP_NAMES = new Set(['grep', 'egrep', 'fgrep', 'ggrep']);
+const GREP_LONG_VALUE = new Set([
+  '--regexp',
+  '--file',
+  '--max-count',
+  '--after-context',
+  '--before-context',
+  '--context',
+  '--directories',
+  '--devices',
+  '--exclude',
+  '--exclude-from',
+  '--exclude-dir',
+  '--include',
+  '--label',
+  '--binary-files',
+  '--group-separator',
+]);
+const RG_LONG_VALUE = new Set([
+  '--regexp',
+  '--file',
+  '--glob',
+  '--iglob',
+  '--type',
+  '--type-not',
+  '--type-add',
+  '--type-clear',
+  '--max-count',
+  '--after-context',
+  '--before-context',
+  '--context',
+  '--max-columns',
+  '--threads',
+  '--encoding',
+  '--replace',
+  '--colors',
+  '--color',
+  '--sort',
+  '--sortr',
+  '--pre',
+  '--pre-glob',
+  '--max-depth',
+  '--maxdepth',
+  '--max-filesize',
+  '--path-separator',
+  '--context-separator',
+  '--field-match-separator',
+  '--field-context-separator',
+  '--engine',
+  '--dfa-size-limit',
+  '--regex-size-limit',
+  '--ignore-file',
+  '--hyperlink-format',
+  '--generate',
+]);
+// rg modes that print names, help or config, not file contents.
+const RG_NO_CONTENT = new Set([
+  '--files',
+  '--type-list',
+  '--version',
+  '--help',
+  '-V',
+  '-h',
+  '--pcre2-version',
+]);
+const FIND_READ_ACTIONS = new Set(['-exec', '-execdir', '-ok', '-okdir']);
+
+function emptySpec(): SearchSpec {
+  return {
+    roots: [],
+    readsStdin: false,
+    rootsUnknown: false,
+    globs: [],
+    excludeDirs: [],
+    excludeFiles: [],
+    includes: [],
+  };
+}
+
+/** A literal option value (no expansion, no glob), else undefined. */
+function literal(w: ShellWord | undefined): string | undefined {
+  return w?.resolved ? w.text : undefined;
+}
+
+/** Splits grep/rg-style argv into options (handed to `onOpt`) and positionals. */
+function scanArgs(
+  args: ShellWord[],
+  longValue: Set<string>,
+  shortValue: string,
+  onOpt: (name: string, value: ShellWord | undefined) => void,
+): ShellWord[] {
+  const positional: ShellWord[] = [];
+  let done = false;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    const t = a.text;
+    if (done || !a.resolved || !t.startsWith('-') || t === '-') {
+      positional.push(a);
+      continue;
+    }
+    if (t === '--') {
+      done = true;
+      continue;
+    }
+    if (t.startsWith('--')) {
+      const eq = t.indexOf('=');
+      const name = eq < 0 ? t : t.slice(0, eq);
+      let value: ShellWord | undefined;
+      if (eq >= 0) value = { ...a, text: t.slice(eq + 1) };
+      else if (longValue.has(name)) value = args[++i];
+      onOpt(name, value);
+      continue;
+    }
+    for (let k = 1; k < t.length; k++) {
+      const ch = t[k];
+      if (shortValue.includes(ch)) {
+        const value = k + 1 < t.length ? { ...a, text: t.slice(k + 1) } : args[++i];
+        onOpt(`-${ch}`, value);
+        break;
+      }
+      onOpt(`-${ch}`, undefined);
+    }
+  }
+  return positional;
+}
+
+/**
+ * The search a grep / rg / ag / ack / find command makes, or null when it is
+ * not a recursive content search (plain grep on files, `find` that only lists
+ * names, `rg --files`).
+ */
+export function searchSpecOf(c: ShellCommand, raw: string): SearchSpec | null {
+  const spec = emptySpec();
+  // `xargs` appends paths from stdin, whatever the argv shows.
+  spec.rootsUnknown = c.viaXargs;
+  if (GREP_NAMES.has(c.name)) {
+    let recursive = false;
+    let patternInOption = false;
+    const pos = scanArgs(c.args, GREP_LONG_VALUE, 'efmABCdD', (name, value) => {
+      const v = literal(value);
+      if (name === '-r' || name === '-R' || name === '--recursive') recursive = true;
+      else if (name === '--dereference-recursive') recursive = true;
+      else if ((name === '-d' || name === '--directories') && v === 'recurse') recursive = true;
+      else if (name === '-e' || name === '-f' || name === '--regexp' || name === '--file') {
+        patternInOption = true;
+      } else if (name === '--exclude-dir' && v !== undefined) spec.excludeDirs.push(v);
+      else if (name === '--exclude' && v !== undefined) spec.excludeFiles.push(v);
+      else if (name === '--include' && v !== undefined) spec.includes.push(v);
+    });
+    if (!recursive) return null;
+    spec.roots = patternInOption ? pos : pos.slice(1);
+    // grep -r with no file searches the cwd even when stdin is a pipe (GNU).
+    return spec;
+  }
+  if (c.name === 'rg') {
+    let patternInOption = false;
+    let foldAll = false;
+    let noContent = false;
+    const pos = scanArgs(c.args, RG_LONG_VALUE, 'efgtTmABCMjEdr', (name, value) => {
+      if (RG_NO_CONTENT.has(name)) noContent = true;
+      else if (name === '-e' || name === '-f' || name === '--regexp' || name === '--file') {
+        patternInOption = true;
+      } else if (name === '--glob-case-insensitive') foldAll = true;
+      else if (name === '-g' || name === '--glob' || name === '--iglob') {
+        const v = literal(value);
+        // An unreadable glob is dropped: it can only exclude, and exclusions are never assumed.
+        if (v !== undefined) spec.globs.push({ glob: v, fold: name === '--iglob' });
+      }
+    });
+    if (noContent) return null;
+    if (foldAll) for (const g of spec.globs) g.fold = true;
+    spec.roots = patternInOption ? pos : pos.slice(1);
+    if (spec.roots.length === 0 && c.stdin) spec.readsStdin = true;
+    return spec;
+  }
+  if (c.name === 'ag' || c.name === 'ack' || c.name === 'ack-grep') {
+    const pos = c.args.filter((a) => !(a.resolved && a.text.startsWith('-')));
+    spec.roots = pos.slice(1);
+    if (spec.roots.length === 0 && c.stdin) spec.readsStdin = true;
+    return spec;
+  }
+  if (c.name === 'find') {
+    const reads =
+      c.args.some((a) => FIND_READ_ACTIONS.has(a.text)) ||
+      /(?:^|[^\w-])xargs(?=$|[^\w-])/.test(raw);
+    if (!reads) return null;
+    let i = 0;
+    while (i < c.args.length && /^-(?:[HLP]|D|O\d*)$/.test(c.args[i].text)) {
+      i += c.args[i].text === '-D' ? 2 : 1;
+    }
+    const roots: ShellWord[] = [];
+    for (; i < c.args.length; i++) {
+      const t = c.args[i].text;
+      if (c.args[i].resolved && (t.startsWith('-') || t === '(' || t === '!')) break;
+      roots.push(c.args[i]);
+    }
+    spec.roots = roots;
+    return spec;
+  }
+  return null;
+}

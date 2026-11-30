@@ -11,7 +11,15 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { hashText } from '../clipboard.ts';
 import { ARM_TTL_MS, isExpired, type SecretWindow } from '../window.ts';
-import { analyzeShell, type ShellCommand, type ShellWord, UNRESOLVED } from './guard-shell.ts';
+import {
+  analyzeShell,
+  type SearchSpec,
+  type ShellAnalysis,
+  type ShellCommand,
+  type ShellWord,
+  searchSpecOf,
+  UNRESOLVED,
+} from './guard-shell.ts';
 import type { HookInput } from './io.ts';
 import { REDACTED } from './redact-policy.ts';
 
@@ -134,6 +142,21 @@ export const SOURCE_PATH_REASON =
   'evaluate_script with `sourcePath` (or `filePath`) is refused during a secret window: a file can change after the guard hashes it. Pass the script inline as `function`, exactly as `robin secret begin --client agy` printed it.';
 export const SCRIPTS_WRITE_REASON =
   'Writing into `secret-scripts/` is blocked: those files are the hashed scripts a blind secret window runs. `robin secret arm` writes them.';
+export const RECURSIVE_SEARCH_REASON =
+  'Recursive search over a folder that holds secret files is blocked: it would read them.';
+export const SEARCH_ROOT_UNKNOWN_REASON = `${RECURSIVE_SEARCH_REASON} The guard can't tell which folder this search covers (a variable, command substitution or xargs); give the path literally.`;
+export const GLOB_LIST_REASON =
+  'This file pattern would list secret files. Narrow the pattern or the path.';
+
+/** The recursive-search deny reason, naming what to exclude or avoid. */
+export function recursiveSearchReason(names: string[]): string {
+  const n = names[0] ?? 'secrets';
+  const all = names
+    .slice(0, 3)
+    .map((x) => `\`${x}\``)
+    .join(', ');
+  return `${RECURSIVE_SEARCH_REASON} Search a narrower path, or exclude ${all}: grep \`--exclude-dir=${n}\` (\`--exclude=${n}\` for a file), rg \`-g '!${n}'\`, or the Grep tool's \`glob: "!${n}"\`.`;
+}
 export const CLIPBOARD_READ_REASON =
   'Reading the clipboard via shell is blocked to prevent leaking keys into context. Use `robin secret` instead.';
 // Superset of the brief's list: also refuses redirects, `$VAR`, subshells and
@@ -774,6 +797,281 @@ function shellWordHits(
   return cwds.some((d) => hitPath(`${d}/${t}`));
 }
 
+interface SearchItem {
+  /** Real path (`realpath`, true case). */
+  real: string;
+  isDir: boolean;
+}
+
+interface SearchSets {
+  /** Existing protected dirs, and existing protected files outside them. */
+  items: SearchItem[];
+  /** Every existing protected file (real path), for include-glob checks. */
+  files: string[];
+  /** The walk under protected dirs hit its cap, so `files` is incomplete. */
+  filesCapped: boolean;
+}
+
+const searchCache = new WeakMap<ProtectedPaths, SearchSets>();
+
+function statKind(p: string): 'file' | 'dir' | undefined {
+  try {
+    const st = statSync(p);
+    return st.isDirectory() ? 'dir' : st.isFile() ? 'file' : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** What a recursive search must stay out of; built only when a search is checked. */
+function searchSets(paths: ProtectedPaths): SearchSets {
+  const cached = searchCache.get(paths);
+  if (cached) return cached;
+  const realDirs = new Set<string>();
+  for (const d of paths.dirs) {
+    const r = realpathNative(d);
+    if (r && statKind(r) === 'dir') realDirs.add(r);
+  }
+  const inDir = (p: string, dirs: Iterable<string>): boolean => {
+    const f = fold(p);
+    for (const d of dirs) if (f !== fold(d) && f.startsWith(`${fold(d)}/`)) return true;
+    return false;
+  };
+  const topDirs = [...realDirs].filter((d) => !inDir(d, realDirs));
+  const realFiles = new Set<string>();
+  for (const e of paths.exact) {
+    const r = realpathNative(e);
+    if (!r || statKind(r) !== 'file') continue;
+    realFiles.add(r);
+    // `<file>.bak-*` backups next to it are protected too.
+    try {
+      const base = `${basename(r)}.bak-`;
+      for (const n of readdirSync(dirname(r))) {
+        if (fold(n).startsWith(fold(base))) realFiles.add(join(dirname(r), n));
+      }
+    } catch {
+      // unreadable parent: nothing more to add
+    }
+  }
+  const files = [...realFiles];
+  let capped = false;
+  let count = 0;
+  const walk = (d: string, depth: number): void => {
+    let names: string[];
+    try {
+      names = readdirSync(d);
+    } catch {
+      return;
+    }
+    for (const name of names) {
+      if (capped) return;
+      const p = join(d, name);
+      let st: ReturnType<typeof lstatSync>;
+      try {
+        st = lstatSync(p);
+      } catch {
+        continue;
+      }
+      if (st.isDirectory()) {
+        if (depth >= INODE_WALK_MAX_DEPTH) capped = true;
+        else walk(p, depth + 1);
+      } else if (++count > INODE_WALK_MAX_FILES) capped = true;
+      else files.push(p);
+    }
+  };
+  for (const d of topDirs) walk(d, 1);
+  const sets: SearchSets = {
+    items: [
+      ...topDirs.map((real) => ({ real, isDir: true })),
+      ...[...realFiles].filter((f) => !inDir(f, realDirs)).map((real) => ({ real, isDir: false })),
+    ],
+    files,
+    filesCapped: capped,
+  };
+  searchCache.set(paths, sets);
+  return sets;
+}
+
+interface SearchFilter {
+  /** Literal dir names a recursive grep skips (`--exclude-dir=`). */
+  excludeDirs: string[];
+  /** Literal file names it skips (`--exclude=`). */
+  excludeFiles: string[];
+  /** rg-style `!name` exclusions: any file or dir (or, `dirOnly`, any dir) with that name. */
+  excludeAny: { name: string; dirOnly: boolean; fold: boolean }[];
+  /** Basename globs a file must match to be searched; undefined = every file. */
+  includes?: RegExp[];
+}
+
+/**
+ * An rg `!glob` that excludes one name at any depth: `!name`, `!name/`,
+ * `!**\/name`, `!**\/name/`, `!**\/name/**`. Anything else (wildcards,
+ * anchored paths) earns no credit.
+ */
+function negatedName(g: string, fold: boolean): SearchFilter['excludeAny'][number] | undefined {
+  let body = g.slice(1);
+  const deep = body.startsWith('**/');
+  if (deep) body = body.slice(3);
+  let dirOnly = false;
+  if (body.endsWith('/**')) {
+    if (!deep) return undefined;
+    body = body.slice(0, -3);
+    dirOnly = true;
+  } else if (body.endsWith('/')) {
+    body = body.slice(0, -1);
+    dirOnly = true;
+  }
+  if (body === '' || /[/*?[\]{}\\!]/.test(body)) return undefined;
+  return { name: body, dirOnly, fold };
+}
+
+const LITERAL_NAME_RE = /^[^/*?[\]{}\\]+$/;
+
+function filterOf(
+  spec: Pick<SearchSpec, 'globs' | 'excludeDirs' | 'excludeFiles' | 'includes'>,
+): SearchFilter {
+  const positive = spec.globs.filter((g) => !g.glob.startsWith('!'));
+  const excludeAny: SearchFilter['excludeAny'] = [];
+  for (const g of spec.globs) {
+    if (!g.glob.startsWith('!')) continue;
+    const n = negatedName(g.glob, g.fold);
+    // A positive glob that matches the name could re-include it.
+    if (n && !positive.some((p) => globRegExp(p.glob).test(n.name))) excludeAny.push(n);
+  }
+  const incl = [...spec.includes, ...positive.map((p) => p.glob)];
+  const pathGlob = incl.some((g) => g.includes('/'));
+  return {
+    excludeDirs: spec.excludeDirs.filter((d) => LITERAL_NAME_RE.test(d)),
+    excludeFiles: spec.excludeFiles.filter((d) => LITERAL_NAME_RE.test(d)),
+    excludeAny,
+    ...(incl.length > 0 && !pathGlob ? { includes: incl.map(globRegExp) } : {}),
+  };
+}
+
+/** True when the filter keeps a search away from `item`, reached via path components `rel`. */
+function filterCovers(item: SearchItem, rel: string[], f: SearchFilter, sets: SearchSets): boolean {
+  for (let k = 0; k < rel.length; k++) {
+    const comp = rel[k];
+    const isDirComp = k < rel.length - 1 || item.isDir;
+    if (isDirComp && f.excludeDirs.includes(comp)) return true;
+    if (!isDirComp && f.excludeFiles.includes(comp)) return true;
+    for (const x of f.excludeAny) {
+      if (x.dirOnly && !isDirComp) continue;
+      if (x.fold ? x.name.toLowerCase() === comp.toLowerCase() : x.name === comp) return true;
+    }
+  }
+  if (!f.includes) return false;
+  // A positive glob matching a dir on the way may whitelist that whole dir.
+  const dirComps = item.isDir ? rel : rel.slice(0, -1);
+  if (dirComps.some((comp) => f.includes?.some((re) => re.test(comp)))) return false;
+  let files: string[];
+  if (item.isDir) {
+    if (sets.filesCapped) return false;
+    const d = `${fold(item.real)}/`;
+    files = sets.files.filter((p) => fold(p).startsWith(d));
+  } else files = [item.real];
+  return files.every((p) => !f.includes?.some((re) => re.test(basename(p))));
+}
+
+/**
+ * When a recursive search of `root` would reach a protected file or dir that
+ * `filter` does not exclude: the first path components to exclude. Null when
+ * the search is clear. The caller checks `root` itself with `isProtectedPath`.
+ */
+function searchLeak(root: string, filter: SearchFilter, paths: ProtectedPaths): string[] | null {
+  const sets = searchSets(paths);
+  const names = new Set<string>();
+  for (const form of new Set([root, resolve(root)])) {
+    const rootReal = realpathNative(form);
+    if (!rootReal) continue; // a missing root reads nothing
+    const rf = fold(rootReal);
+    for (const item of sets.items) {
+      const f = fold(item.real);
+      if (rf !== '/' && !f.startsWith(`${rf}/`)) continue;
+      const rel = item.real.slice(rf === '/' ? 1 : rootReal.length + 1).split('/');
+      if (!filterCovers(item, rel, filter, sets)) names.add(rel[0]);
+    }
+  }
+  return names.size > 0 ? [...names] : null;
+}
+
+/** True when the Glob tool's `pattern` under `root` could list a protected file. */
+function globListsProtected(pattern: string, root: string, paths: ProtectedPaths): boolean {
+  let base = root;
+  let pat = pattern;
+  if (isAbsolute(pat)) {
+    base = '/';
+    pat = pat.slice(1);
+  }
+  while (pat.startsWith('./')) pat = pat.slice(2);
+  while (pat.startsWith('../')) {
+    base = dirname(base);
+    pat = pat.slice(3);
+  }
+  if (/(?:^|\/)\.\.(?:\/|$)/.test(pat)) {
+    base = '/';
+    pat = '**';
+  }
+  const re = globRegExp(pat);
+  const anyDepth = !pat.includes('/');
+  const sets = searchSets(paths);
+  for (const form of new Set([base, resolve(base)])) {
+    const real = realpathNative(form);
+    if (!real) continue;
+    const rf = fold(real);
+    const relOf = (p: string): string | undefined => {
+      if (rf === '/') return p.slice(1);
+      return fold(p).startsWith(`${rf}/`) ? p.slice(real.length + 1) : undefined;
+    };
+    for (const p of sets.files) {
+      const rel = relOf(p);
+      if (rel !== undefined && (re.test(rel) || (anyDepth && re.test(basename(p))))) return true;
+    }
+    if (sets.filesCapped) {
+      for (const item of sets.items) {
+        const f = fold(item.real);
+        if (item.isDir && (relOf(item.real) !== undefined || f === rf || rf.startsWith(`${f}/`))) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+const DOT: ShellWord = { text: '.', resolved: true, glob: false };
+
+/** A deny reason when a shell command recursively searches a folder holding protected paths. */
+function shellSearchReason(sh: ShellAnalysis, raw: string, paths: ProtectedPaths): string | null {
+  for (const c of sh.commands) {
+    const spec = searchSpecOf(c, raw);
+    if (!spec) continue;
+    if (spec.rootsUnknown) return SEARCH_ROOT_UNKNOWN_REASON;
+    const filter = filterOf(spec);
+    const roots = spec.roots.length > 0 ? spec.roots : spec.readsStdin ? [] : [DOT];
+    for (const r of roots) {
+      if (!r.resolved) return SEARCH_ROOT_UNKNOWN_REASON;
+      let t = r.text;
+      if (r.glob) {
+        // The literal folder before the first wildcard covers everything it can expand to.
+        const segs = t.split('/');
+        const k = segs.findIndex((x) => GLOB_CHAR_RE.test(x));
+        t = segs.slice(0, k).join('/') || (isAbsolute(t) ? '/' : '.');
+      }
+      let cands: string[];
+      if (isAbsolute(t)) cands = [t];
+      else if (c.unknownCwd) return SEARCH_ROOT_UNKNOWN_REASON;
+      else cands = c.cwds.map((d) => `${d}/${t}`);
+      for (const p of cands) {
+        if (isProtectedPath(p, paths)) return PROTECTED_READ_REASON;
+        const leak = searchLeak(p, filter, paths);
+        if (leak) return recursiveSearchReason(leak);
+      }
+    }
+  }
+  return null;
+}
+
 /**
  * A write into a locked dir (`secret-scripts/`): any edit tool, or a shell
  * command naming a path inside it. The shell half is a best-effort tripwire
@@ -848,6 +1146,30 @@ export function isProtectedAccess(
     if (candidates.some((c) => isProtectedPath(c, paths))) {
       return PROTECTED_READ_REASON;
     }
+    if (input.tool_name === 'Grep' || input.tool_name === 'grep_search') {
+      const g = input.tool_name === 'Grep' ? input.tool_input.glob : undefined;
+      const filter = filterOf({
+        globs: typeof g === 'string' && g !== '' ? [{ glob: g, fold: false }] : [],
+        excludeDirs: [],
+        excludeFiles: [],
+        includes: [],
+      });
+      for (const c of candidates) {
+        const leak = searchLeak(c, filter, paths);
+        if (leak) return recursiveSearchReason(leak);
+      }
+    }
+    return null;
+  }
+
+  if (input.tool_name === 'Glob') {
+    const ti = input.tool_input;
+    const pattern = typeof ti.pattern === 'string' ? ti.pattern : '';
+    const root = resolveMaybeRelative(
+      typeof ti.path === 'string' && ti.path !== '' ? ti.path : (input.cwd ?? process.cwd()),
+      input.cwd,
+    );
+    if (pattern !== '' && globListsProtected(pattern, root, paths)) return GLOB_LIST_REASON;
     return null;
   }
 
@@ -872,8 +1194,10 @@ export function isProtectedAccess(
     if (SHELL_PRINTENV_RE.test(cmd)) return PROTECTED_READ_REASON;
     const execMatch = ROBIN_SECRET_EXEC_RE.exec(trimmed);
     if (execMatch && EXEC_ENV_DUMP_RE.test(execMatch[1])) return PROTECTED_READ_REASON;
+    const sh = analyzeShell(cmd, input.cwd ?? process.cwd());
+    const search = shellSearchReason(sh, cmd, paths);
+    if (search) return search;
     if (SHELL_PRINT_READER_RE.test(cmd)) {
-      const sh = analyzeShell(cmd, input.cwd ?? process.cwd());
       const cwds = sh.allCwds;
       const sets = canonicalSets(paths);
       for (const tok of shellPathTokens(cmd)) {
