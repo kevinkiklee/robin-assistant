@@ -58,6 +58,8 @@ Secrets live in `user-data/config/secrets/.env` (gitignored). **Every process en
 
 `robin secret exec` redacts the injected values from its child's output, but only raw, base64, URL, hex, reversed and upper-case copies and runs of 12+ characters: best-effort defence in depth, not a boundary. The controls are the guard's command denylist and the rule that `exec` never sends a key to an outside service (`robin secret pipe` does that, behind an operator dialog).
 
+The PreToolUse guard relaxes its Bash text checks (the raw-text name backstop, search-root and symlink-follow refusals) only for Claude with a verified `robin secret install --sandbox` (`verifiedSecretSandbox`: sidecar present, `sandbox.enabled: true`, `allowUnsandboxedCommands: false`, every protected path in `denyRead`, no project or managed settings undoing it). Commands that may match `sandbox.excludedCommands` (`robin *`) and agy stay strict; file-tool, Grep/Glob, `robin secret` and locked-path checks apply in every mode, and `ps` with environment flags is always refused.
+
 ## Notifications
 
 One fan-out, `notifyOperator()` in `system/lib/notify/operator.ts`: a macOS banner (`notify` builtin) **and** a Discord ping (`discord` builtin), attempted in parallel, neither able to throw or suppress the other. All operational callers go through it: health-monitor critical invariants, sky/sunset alerts (`lib/sky/deliver.ts`), and agent-paused/exhaustion notices (`agent/notify.ts`).

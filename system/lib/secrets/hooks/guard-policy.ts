@@ -48,11 +48,24 @@ export interface ProtectedPaths {
   lockedReadable?: Set<string>;
 }
 
+/**
+ * A verified OS sandbox install (`verifiedSecretSandbox` in `../install.ts`):
+ * Claude's sandboxed Bash can't read the protected paths, so the shell-text
+ * checks that only stood in for that (the raw-text backstop, the search-root
+ * and symlink-follow refusals) are skipped. Absent means strict.
+ */
+export interface OsSandbox {
+  /** `sandbox.excludedCommands`: these run unsandboxed, so they stay strict. */
+  excludedCommands: string[];
+}
+
 export interface GuardContext {
   /** `realpathSync` of the tool's target file path, computed by `guard.ts` for symlink defense. */
   resolvedTargetPath?: string;
   /** Dynamic + static protected secret paths loaded by `guard.ts`. */
   protectedPaths?: ProtectedPaths;
+  /** Set only for Claude with a verified sandbox install. */
+  osSandbox?: OsSandbox;
 }
 
 // Two matches, split by direction. ALLOW decisions use the anchored form (the
@@ -166,6 +179,85 @@ export function recursiveSearchReason(names: string[]): string {
 export function backstopReason(name: string): string {
   return `This command names a protected secret file or folder (\`${name}\`), so it is blocked whatever it does. Use \`robin secret list\` or \`robin secret check <path>\` to inspect keys without their values.`;
 }
+export const PS_ENV_REASON =
+  '`ps` with `e`, `-E` or `eww` prints process environments, which can hold keys, so it is blocked. Drop the environment flag.';
+
+// `ps` options that take the next word (or the rest of the cluster) as a value.
+const PS_DASH_VALUED = 'oOpUuGgtCqsMNJ';
+const PS_BSD_VALUED = 'oOpUtk';
+const PS_LONG_VALUED = new Set([
+  '--format',
+  '--sort',
+  '--pid',
+  '--ppid',
+  '--user',
+  '--User',
+  '--group',
+  '--Group',
+  '--tty',
+  '--sid',
+  '--cols',
+  '--columns',
+  '--lines',
+  '--rows',
+  '--width',
+]);
+
+/**
+ * True when a `ps` argv prints environments: a BSD-style cluster with `e`
+ * (`ps e`, `ps eww`, `ps auxe`) or a dashed cluster with `E` (`ps -E`,
+ * `ps -wwE`). Option values (`-o etime`, `-p $PID`) are skipped. Dashed `-e`
+ * is "every process", not environments.
+ */
+export function psShowsEnv(args: ShellWord[]): boolean {
+  for (let i = 0; i < args.length; i++) {
+    const t = args[i].text;
+    if (t === '--') break;
+    if (t.startsWith('--')) {
+      if (!t.includes('=') && PS_LONG_VALUED.has(t)) i++;
+      continue;
+    }
+    const dashed = t.startsWith('-');
+    const cluster = dashed ? t.slice(1) : t;
+    if (!/^[A-Za-z]+$/.test(cluster)) continue; // a pid, a value, an unresolved word
+    const valued = dashed ? PS_DASH_VALUED : PS_BSD_VALUED;
+    for (let k = 0; k < cluster.length; k++) {
+      const c = cluster[k];
+      if (dashed ? c === 'E' : c === 'e') return true;
+      if (valued.includes(c)) {
+        if (k === cluster.length - 1) i++; // the value is the next word
+        break; // otherwise the rest of the cluster is the value
+      }
+    }
+  }
+  return false;
+}
+
+/** True when some command in `sh` is `ps` printing environments. */
+function psEnvIn(sh: ShellAnalysis): boolean {
+  return sh.commands.some((c) => c.name === 'ps' && psShowsEnv(c.args));
+}
+
+/**
+ * True when Claude Code may run this command outside the sandbox: some
+ * command in it (wrappers stripped, or an unresolved name) or its first word
+ * could match an excluded pattern's command. A pattern whose command is
+ * itself a wildcard matches everything.
+ */
+function mayRunUnsandboxed(cmd: string, sh: ShellAnalysis, excluded: string[]): boolean {
+  if (excluded.length === 0) return false;
+  const names = sh.commands.map((c) => c.name);
+  if (names.some((n) => n.includes(UNRESOLVED))) return true;
+  const first = cmd.trim().split(/\s+/)[0] ?? '';
+  for (const pattern of excluded) {
+    const head = pattern.trim().split(/\s+/)[0] ?? '';
+    if (head === '' || /[*?[\]{}]/.test(head)) return true;
+    const base = head.slice(head.lastIndexOf('/') + 1);
+    if (first === head || names.includes(base) || names.includes(head)) return true;
+  }
+  return false;
+}
+
 export const CLIPBOARD_READ_REASON =
   'Reading the clipboard via shell is blocked to prevent leaking keys into context. Use `robin secret` instead.';
 // Superset of the brief's list: also refuses redirects, `$VAR`, subshells and
@@ -1212,6 +1304,7 @@ export function isProtectedAccess(
   input: HookInput,
   paths: ProtectedPaths,
   resolvedTargetPath?: string,
+  osSandbox?: OsSandbox,
 ): string | null {
   const locked = lockedWrite(input, paths, resolvedTargetPath);
   if (locked) return locked;
@@ -1268,13 +1361,25 @@ export function isProtectedAccess(
     if (isRobinSecretCommand(trimmed, ROBIN_SECRET_SAFE_CMD_RE)) return null;
     if (SHELL_CLIPBOARD_READ_RE.test(cmd)) return CLIPBOARD_READ_REASON;
     if (SHELL_PRINTENV_RE.test(cmd)) return PROTECTED_READ_REASON;
+    const cwd = input.cwd ?? process.cwd();
     const execMatch = ROBIN_SECRET_EXEC_RE.exec(trimmed);
     if (execMatch && EXEC_ENV_DUMP_RE.test(execMatch[1])) return PROTECTED_READ_REASON;
-    const named = backstopHit(cmd, canonicalSets(paths));
-    if (named) return backstopReason(named);
-    const sh = analyzeShell(cmd, input.cwd ?? process.cwd());
-    const search = shellSearchReason(sh, cmd, paths);
-    if (search) return search;
+    if (execMatch && psEnvIn(analyzeShell(execMatch[1], cwd))) return PS_ENV_REASON;
+    const sh = analyzeShell(cmd, cwd);
+    if (psEnvIn(sh)) return PS_ENV_REASON;
+    // With a verified OS sandbox (Claude only), a sandboxed command can't read
+    // the protected paths, so the text checks that stood in for that go. A
+    // command that may run unsandboxed (`robin *`) keeps them.
+    const relaxed =
+      osSandbox !== undefined &&
+      input.client !== 'agy' &&
+      !mayRunUnsandboxed(cmd, sh, osSandbox.excludedCommands);
+    if (!relaxed) {
+      const named = backstopHit(cmd, canonicalSets(paths));
+      if (named) return backstopReason(named);
+      const search = shellSearchReason(sh, cmd, paths);
+      if (search) return search;
+    }
     if (SHELL_PRINT_READER_RE.test(cmd) || sh.commands.some((c) => c.chdir)) {
       const cwds = sh.allCwds;
       const sets = canonicalSets(paths);
@@ -1449,7 +1554,12 @@ export function decideGuard(
     const tabId = armTab(input);
     if (tabId !== undefined) return { decision: 'allow', recordArm: { tabId } };
     if (ctx?.protectedPaths) {
-      const blocked = isProtectedAccess(input, ctx.protectedPaths, ctx.resolvedTargetPath);
+      const blocked = isProtectedAccess(
+        input,
+        ctx.protectedPaths,
+        ctx.resolvedTargetPath,
+        ctx.osSandbox,
+      );
       if (blocked) return deny(blocked);
     }
     return ALLOW;
@@ -1465,7 +1575,12 @@ export function decideGuard(
         : deny(`A secret window is open in another session; it expires at ${clock(releaseAt)}.`);
     }
     if (ctx?.protectedPaths) {
-      const blocked = isProtectedAccess(input, ctx.protectedPaths, ctx.resolvedTargetPath);
+      const blocked = isProtectedAccess(
+        input,
+        ctx.protectedPaths,
+        ctx.resolvedTargetPath,
+        ctx.osSandbox,
+      );
       if (blocked) return deny(blocked);
     }
     if (released) return ALLOW;

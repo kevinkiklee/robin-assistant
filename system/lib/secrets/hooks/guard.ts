@@ -143,14 +143,29 @@ export async function main(): Promise<void> {
         )
       : undefined;
 
-    const ctx: GuardContext = { protectedPaths, resolvedTargetPath };
+    // The OS sandbox check only matters to shell calls, and only Claude runs
+    // its Bash inside that sandbox; agy and any doubt stay strict.
+    let osSandbox: import('./guard-policy.ts').OsSandbox | undefined;
+    if (client === 'claude' && (input.tool_name === 'Bash' || input.tool_name === 'run_command')) {
+      const { verifiedSecretSandbox } = await import('../install.ts');
+      osSandbox =
+        verifiedSecretSandbox({
+          userData,
+          protectedPaths,
+          projectDirs: [process.env.CLAUDE_PROJECT_DIR, input.cwd].filter(
+            (d): d is string => typeof d === 'string' && d !== '',
+          ),
+        }) ?? undefined;
+    }
+
+    const ctx: GuardContext = { protectedPaths, resolvedTargetPath, osSandbox };
 
     // Fast exit when no window is open and the call is neither an arm, marker edit, nor protected access.
     if (
       !hasWindow &&
       !policy.isArmCall(input) &&
       !policy.isMarkerEdit(input) &&
-      policy.isProtectedAccess(input, protectedPaths, resolvedTargetPath) === null
+      policy.isProtectedAccess(input, protectedPaths, resolvedTargetPath, osSandbox) === null
     ) {
       allowOut(client);
       return;

@@ -263,6 +263,17 @@ test('guard command: no window but an arm call reaches node', () => {
   assert.equal(existsSync(marker), true);
 });
 
+test('guard command: a ps call reaches node (its environment flags are checked there)', () => {
+  const f = fixture();
+  const marker = stubDist(f, ECHO_STUB);
+  mkdirSync(join(f.userData, 'state', 'runtime'), { recursive: true });
+  const input = JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'ps eww' } });
+  const r = runCommand(f, input);
+  assert.equal(r.status, 0);
+  assert.equal(r.stdout, input);
+  assert.equal(existsSync(marker), true);
+});
+
 test('guard command: a node failure becomes a blocking exit 2', () => {
   const f = fixture();
   stubDist(f, 'process.exit(1);');

@@ -12,7 +12,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveUserDataDir } from '../paths.ts';
 import { loadProtectedPaths, tryRealpath, tryRealpathOrParent } from './hooks/guard-paths.ts';
-import type { ProtectedPaths } from './hooks/guard-policy.ts';
+import type { OsSandbox, ProtectedPaths } from './hooks/guard-policy.ts';
 import { secretsPaths } from './store.ts';
 
 /** Every secret hook command contains this; nothing else should. */
@@ -96,7 +96,7 @@ function hookInvocation(p: SecretHookPaths, script: string): string {
  * failure becomes exit 2, the only exit code Claude Code treats as blocking.
  */
 /** Shell `case` patterns that trigger Node outside an open blind window (pure shell, zero forks). */
-export const GUARD_FASTPATH_PATTERNS = `*'robin secret arm'*|*'[REDACTED-SECRET]'*|*'"Read"'*|*'"read_file"'*|*'"view_file"'*|*'"Grep"'*|*'"grep_search"'*|*'"NotebookRead"'*|*'"Write"'*|*'"write_file"'*|*'"write_to_file"'*|*'.env'*|*'.ENV'*|*'"env"'*|*'"env '*|*' env'*|*';env'*|*'|env'*|*'&env'*|*'/env'*|*'cat '*|*'head '*|*'tail '*|*'node -e'*|*'node -p'*|*'node --eval'*|*'node --print'*|*'python3 -c'*|*'python -c'*|*'vault'*|*'secret'*|*'SECRET'*|*'token'*|*'TOKEN'*|*'pbpaste'*|*'PBPASTE'*|*'clipboard'*|*'pasteboard'*|*'osascript'*|*'OSASCRIPT'*|*'printenv'*|*'PRINTENV'*|*'key'*|*'KEY'*|*'cred'*|*'auth'*|*'password'*|*'netrc'*|*'cloudflare'*`;
+export const GUARD_FASTPATH_PATTERNS = `*'robin secret arm'*|*'[REDACTED-SECRET]'*|*'"Read"'*|*'"read_file"'*|*'"view_file"'*|*'"Grep"'*|*'"grep_search"'*|*'"NotebookRead"'*|*'"Write"'*|*'"write_file"'*|*'"write_to_file"'*|*'.env'*|*'.ENV'*|*'"env"'*|*'"env '*|*' env'*|*';env'*|*'|env'*|*'&env'*|*'/env'*|*'cat '*|*'head '*|*'tail '*|*'node -e'*|*'node -p'*|*'node --eval'*|*'node --print'*|*'python3 -c'*|*'python -c'*|*'vault'*|*'secret'*|*'SECRET'*|*'token'*|*'TOKEN'*|*'pbpaste'*|*'PBPASTE'*|*'clipboard'*|*'pasteboard'*|*'osascript'*|*'OSASCRIPT'*|*'printenv'*|*'PRINTENV'*|*'key'*|*'KEY'*|*'cred'*|*'auth'*|*'password'*|*'netrc'*|*'cloudflare'*|*'ps '*`;
 
 export function secretGuardCommand(p: SecretHookPaths): string {
   const windowPath = secretsPaths(p.userData).window;
@@ -998,6 +998,111 @@ export function uninstallSecretSandbox(
   writeSettings(path, settings);
   rmSync(sandboxSidecarPath(userData), { force: true });
   return { path, removed: true };
+}
+
+/** Managed settings outrank the user's; a policy there can turn the sandbox off. */
+export const MANAGED_SETTINGS_FILES: readonly string[] =
+  process.platform === 'darwin'
+    ? ['/Library/Application Support/ClaudeCode/managed-settings.json']
+    : ['/etc/claude-code/managed-settings.json'];
+
+/** `dir` and each ancestor up to `/`. */
+function ancestors(dir: string): string[] {
+  const out: string[] = [];
+  for (let d = resolve(dir); ; d = dirname(d)) {
+    out.push(d);
+    if (dirname(d) === d) return out;
+  }
+}
+
+/**
+ * Settings files other than the user's that Claude Code may merge in: managed
+ * settings, and `.claude/settings{,.local}.json` in the project dirs and
+ * their ancestors. Returns their extra `excludedCommands`, or null when any
+ * turns the sandbox off, re-allows unsandboxed retries, or can't be parsed.
+ */
+function otherSettingsExclusions(
+  userSettings: string,
+  projectDirs: string[],
+  managed: readonly string[],
+): string[] | null {
+  const files = new Set<string>(managed);
+  for (const d of projectDirs) {
+    for (const a of ancestors(d)) {
+      files.add(join(a, '.claude', 'settings.json'));
+      files.add(join(a, '.claude', 'settings.local.json'));
+    }
+  }
+  files.delete(userSettings);
+  const extra: string[] = [];
+  for (const f of files) {
+    let raw: string;
+    try {
+      raw = readFileSync(f, 'utf8');
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') continue;
+      return null;
+    }
+    let s: unknown;
+    try {
+      s = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+    if (!isPlainObject(s)) return null;
+    if (getKey(s, 'sandbox.enabled') === false) return null;
+    if (getKey(s, 'sandbox.allowUnsandboxedCommands') === true) return null;
+    const ex = getKey(s, 'sandbox.excludedCommands');
+    if (ex === undefined) continue;
+    if (!Array.isArray(ex) || !ex.every((e) => typeof e === 'string')) return null;
+    extra.push(...ex);
+  }
+  return extra;
+}
+
+/**
+ * The guard's relax check: the OS sandbox is installed and healthy for this
+ * HOME, so sandboxed Bash can't read any protected path. All must hold: the
+ * sidecar exists and is a record for this settings file; settings.json has
+ * `sandbox.enabled: true` and `allowUnsandboxedCommands: false`; its
+ * `denyRead` holds every path of the current protected set; and no managed or
+ * project settings file switches either flag back or fails to parse. Returns
+ * the commands that still run unsandboxed (they stay strict), or null on any
+ * doubt. Reads a few small files; never throws.
+ */
+export function verifiedSecretSandbox(opts: {
+  home?: string;
+  userData: string;
+  /** The guard's already-loaded set, to skip a second load. */
+  protectedPaths?: ProtectedPaths;
+  /** Project dirs (`CLAUDE_PROJECT_DIR`, the call's cwd) whose settings could override. */
+  projectDirs?: string[];
+  /** Override the managed settings files (tests). */
+  managedSettings?: readonly string[];
+}): OsSandbox | null {
+  try {
+    const path = settingsPathFor(opts.home ?? homedir());
+    if (!readSidecar(opts.userData, path)) return null;
+    const settings = readSettings(path);
+    if (getKey(settings, 'sandbox.enabled') !== true) return null;
+    if (getKey(settings, 'sandbox.allowUnsandboxedCommands') !== false) return null;
+    const denyRead = getKey(settings, 'sandbox.filesystem.denyRead');
+    if (!Array.isArray(denyRead)) return null;
+    const live = new Set(denyRead);
+    const { dirs, files } = sandboxProtectedPaths(opts.userData, opts.protectedPaths);
+    if (![...dirs, ...files].every((p) => live.has(p))) return null;
+    const ex = getKey(settings, 'sandbox.excludedCommands') ?? [];
+    if (!Array.isArray(ex) || !ex.every((e) => typeof e === 'string')) return null;
+    const extra = otherSettingsExclusions(
+      path,
+      opts.projectDirs ?? [],
+      opts.managedSettings ?? MANAGED_SETTINGS_FILES,
+    );
+    if (extra === null) return null;
+    return { excludedCommands: [...new Set([...ex, ...extra])] };
+  } catch {
+    return null;
+  }
 }
 
 /**
