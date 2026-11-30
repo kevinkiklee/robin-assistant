@@ -1628,6 +1628,22 @@ async function dispatch(ctx: Ctx, args: string[]): Promise<number> {
   }
 }
 
+/** Commands that can change the secrets `.env`, or are the documented way to refresh the cache. */
+const REFRESHES_SCAN_TERMS = new Set(['set', 'mint', 'deliver', 'install', 'restart', 'import']);
+
+/**
+ * Rewrites private-scan's host cache: `robin *` runs outside the OS sandbox,
+ * where the secrets `.env` is readable. Never fails the command.
+ */
+async function refreshScanTerms(ctx: Ctx): Promise<void> {
+  try {
+    const { refreshScanTermsCache } = await import('../../lib/secrets/scan-terms.ts');
+    await refreshScanTermsCache(ctx.d.userData);
+  } catch (err) {
+    ctx.d.out(`private-scan host cache: not refreshed — ${scrub(ctx, (err as Error).message)}`);
+  }
+}
+
 export async function runSecretCommand(
   args: string[],
   deps: Partial<SecretDeps> = {},
@@ -1636,7 +1652,11 @@ export async function runSecretCommand(
   const ctx: Ctx = { d: undefined as unknown as SecretDeps, values: [] };
   try {
     ctx.d = await withDefaults(deps);
-    return await dispatch(ctx, args);
+    const code = await dispatch(ctx, args);
+    if (REFRESHES_SCAN_TERMS.has(args[0]) && !args.includes('--dry-run')) {
+      await refreshScanTerms(ctx);
+    }
+    return code;
   } catch (err) {
     if (err instanceof CliExit) {
       if (err.message) out(scrub(ctx, err.message));

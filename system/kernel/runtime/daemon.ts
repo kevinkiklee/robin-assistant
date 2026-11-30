@@ -12,6 +12,7 @@ import { readRole, roleHoldsWork } from '../../lib/cloud/role.ts';
 import { createLogger } from '../../lib/logging/logger.ts';
 import { dbFilePath, pidFilePath, resolveUserDataDir } from '../../lib/paths.ts';
 import { loadEnvFile } from '../../lib/secrets/load-env.ts';
+import { refreshScanTermsCache } from '../../lib/secrets/scan-terms.ts';
 import { writeTelemetry } from '../../lib/telemetry/write.ts';
 import { VERSION } from '../../lib/version.ts';
 import { type HttpHandle, startHttpServer } from '../../surfaces/http/server.ts';
@@ -215,6 +216,15 @@ export class Daemon {
       this.log.info({ bootClass, prevBootAt }, 'boot classified');
     } catch (err) {
       this.log.warn({ err }, 'failed to record boot timestamp');
+    }
+
+    // private-scan's host cache: the daemon runs outside Claude Code's OS
+    // sandbox, so it can read the secrets `.env` a sandboxed git hook can't.
+    try {
+      const r = await refreshScanTermsCache(userData);
+      this.log.info({ hosts: r.hosts }, 'private-scan host cache refreshed');
+    } catch (err) {
+      this.log.warn({ err }, 'private-scan host cache not refreshed');
     }
 
     writeTelemetry(this.db, 'daemon.start', { version: VERSION }, { source: 'daemon' });

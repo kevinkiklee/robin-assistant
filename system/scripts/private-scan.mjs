@@ -17,7 +17,8 @@
 //   - names Robin's own memory holds for people, medications and financial accounts
 //     (read-only via the sqlite3 CLI) — so a new person or prescription is covered
 //     without anyone updating a list
-//   - deployment hostnames from the operator's secrets file (hosts only, never values)
+//   - deployment hostnames from the operator's secrets file (hosts only, never values);
+//     under the OS sandbox, from its cache (private-scan-terms.mjs); neither → exit 3
 //   - shapes: US phone numbers, personal-mailbox addresses, card/account last-4s
 //   - copied text: added lines sharing a 6-word run with the operator's personal notes,
 //     corrections and beliefs (a fact can leak with no name in it)
@@ -37,6 +38,9 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+// A URL in the secrets file is a real endpoint (a tunnel, a blob store): its host
+// is private. Where the OS sandbox denies that file, the hosts come from a cache.
+import { deploymentHosts } from './private-scan-terms.mjs';
 
 const REPO = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const SKIP_FILES = new Set(['pnpm-lock.yaml']);
@@ -159,45 +163,6 @@ function homeCoordsMatcher(home) {
       return null;
     },
   };
-}
-
-// Deployment hostnames from the operator's secrets file: a URL there is a real
-// endpoint (a tunnel, a blob store). Only hosts are taken — never values — and only
-// subdomain hosts (a bare apex like a public product domain is fine to mention),
-// minus loopback and well-known provider APIs.
-const PUBLIC_HOST_SUFFIXES = [
-  'anthropic.com',
-  'openai.com',
-  'googleapis.com',
-  'google.com',
-  'github.com',
-  'githubusercontent.com',
-  'discord.com',
-  'vercel.com',
-  'cloudflare.com',
-  'amazonaws.com',
-  'example.com',
-];
-
-function envHosts(ud) {
-  const file = join(ud, 'config', 'secrets', '.env');
-  if (!existsSync(file)) return [];
-  const hosts = [];
-  for (const line of readFileSync(file, 'utf8').split('\n')) {
-    const m = /^\s*[A-Za-z_][A-Za-z0-9_]*\s*=\s*["']?(https?:\/\/[^\s"']+)/.exec(line);
-    if (!m) continue;
-    let host;
-    try {
-      host = new URL(m[1]).hostname.toLowerCase();
-    } catch {
-      continue;
-    }
-    if (host === 'localhost' || /^[\d.]+$/.test(host) || host.includes(':')) continue;
-    if (host.split('.').length < 3) continue;
-    if (PUBLIC_HOST_SUFFIXES.some((s) => host === s || host.endsWith(`.${s}`))) continue;
-    hosts.push(host);
-  }
-  return hosts;
 }
 
 // Lowercase dictionary words ("grant", "baker") can't stand alone as a first-name
@@ -368,7 +333,7 @@ function scanCopied(path, text, findings, lineNumbers) {
 
 async function buildMatchers() {
   const ud = userDataDir();
-  const terms = [...operatorTerms(ud), ...memoryTerms(ud), ...envHosts(ud)]
+  const terms = [...operatorTerms(ud), ...memoryTerms(ud), ...deploymentHosts(ud)]
     .filter((t) => typeof t === 'string')
     .map((t) => t.trim())
     .filter((t) => t.length >= 3);

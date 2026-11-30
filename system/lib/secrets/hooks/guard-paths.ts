@@ -53,10 +53,13 @@ export function loadProtectedPaths(paths: {
   scriptsDir?: string;
   /** `secret-sandbox.json`: drives settings rewrites, so nothing but Robin may read or write it. */
   sandboxRecord?: string;
+  /** `private-scan-terms.json`: holds no values, so it stays readable; only Robin writes it. */
+  scanTerms?: string;
 }): ProtectedPaths {
   const exact = new Set<string>();
   const dirs = new Set<string>();
   const locked = new Set<string>();
+  const lockedReadable = new Set<string>();
   let dynamicDegraded = false;
 
   if (paths.scriptsDir) {
@@ -66,6 +69,10 @@ export function loadProtectedPaths(paths: {
   if (paths.sandboxRecord) {
     addResolved(exact, paths.sandboxRecord);
     addResolved(locked, paths.sandboxRecord);
+  }
+  if (paths.scanTerms) {
+    addResolved(locked, paths.scanTerms);
+    addResolved(lockedReadable, paths.scanTerms);
   }
 
   addResolved(exact, paths.vault);
@@ -126,6 +133,7 @@ export function loadProtectedPaths(paths: {
     exact,
     dirs,
     ...(locked.size ? { locked } : {}),
+    ...(lockedReadable.size ? { lockedReadable } : {}),
     ...(dynamicDegraded ? { dynamicDegraded: true } : {}),
   };
 }

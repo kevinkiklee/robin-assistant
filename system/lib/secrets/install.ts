@@ -12,6 +12,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveUserDataDir } from '../paths.ts';
 import { loadProtectedPaths, tryRealpath, tryRealpathOrParent } from './hooks/guard-paths.ts';
+import type { ProtectedPaths } from './hooks/guard-policy.ts';
 import { secretsPaths } from './store.ts';
 
 /** Every secret hook command contains this; nothing else should. */
@@ -453,10 +454,15 @@ function isUnder(p: string, dir: string): boolean {
  * darwin) plus the runtime files the guard covers by name. Entries inside a
  * protected dir are left out, since the dir covers its subtree. Throws when a
  * dynamic list is unreadable: a partial set would quietly leave paths open.
+ * `writeOnly` is the guard's locked-but-readable set (private-scan's host
+ * cache): denyWrite only, never denyRead or a `Read()` rule.
  */
-export function sandboxProtectedPaths(userData: string): { dirs: string[]; files: string[] } {
+export function sandboxProtectedPaths(
+  userData: string,
+  preloaded?: ProtectedPaths,
+): { dirs: string[]; files: string[]; writeOnly: string[] } {
   const sp = secretsPaths(userData);
-  const pp = loadProtectedPaths(sp);
+  const pp = preloaded ?? loadProtectedPaths(sp);
   if (pp.dynamicDegraded) {
     throw new Error(
       `secret sandbox: ${sp.deliveries} or the redact file list is unreadable, so the protected set is incomplete; fix it, then ${SANDBOX_FIX_HINT}`,
@@ -490,7 +496,11 @@ export function sandboxProtectedPaths(userData: string): { dirs: string[]; files
   const fileList = dropFolded(files, all)
     .filter((f) => !dirs.some((d) => isUnder(f, d)))
     .sort();
-  return { dirs, files: fileList };
+  const readable = withReal(pp.lockedReadable ?? []);
+  const writeOnly = dropFolded(readable, readable)
+    .filter((f) => !dirs.some((d) => isUnder(f, d)) && !fileList.includes(f))
+    .sort();
+  return { dirs, files: fileList, writeOnly };
 }
 
 /** The user-data dir in its logical and realpath forms. */
@@ -507,7 +517,7 @@ function userDataRoots(userData: string): string[] {
  * glob characters gets no `Read()` rule and is reported in `flagged`.
  */
 export function sandboxDesired(userData: string, mode: SandboxMode = 'open'): SandboxDesired {
-  const { dirs, files } = sandboxProtectedPaths(userData);
+  const { dirs, files, writeOnly } = sandboxProtectedPaths(userData);
   const open = mode === 'open';
   const out: SandboxDesired = {
     denyRead: [],
@@ -526,6 +536,8 @@ export function sandboxDesired(userData: string, mode: SandboxMode = 'open'): Sa
     if (GLOB_CHARS.test(p)) out.flagged.push(p);
     else out.deny.push(isDir ? `Read(/${p}/**)` : `Read(/${p})`);
   }
+  // Readable but never writable from a sandboxed command (it could empty it).
+  out.denyWrite.push(...writeOnly);
   if (open) out.denyWrite.push(...OPEN_DENY_WRITE);
   return out;
 }

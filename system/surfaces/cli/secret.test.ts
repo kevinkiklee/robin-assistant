@@ -551,6 +551,33 @@ test('exec: runs with the names and never prints the value', async () => {
   assert.equal(await run(h, ['exec', 'ANTHROPIC_API_KEY', '--', 'node']), 2);
 });
 
+test('restart, set, deliver: refresh the private-scan host cache (hosts only)', async () => {
+  const h = harness();
+  const sp = secretsPaths(h.userData);
+  mkdirSync(join(h.userData, 'config', 'secrets'), { recursive: true });
+  writeFileSync(sp.robinEnv, `TUNNEL_PUBLIC_URL=https://relay.quillsite.test/x?k=${OTHER}\n`, {
+    mode: 0o600,
+  });
+  assert.equal(await run(h, ['restart']), 0);
+  const cache = (): { hosts: string[] } => JSON.parse(readFileSync(sp.scanTerms, 'utf8'));
+  assert.deepEqual(cache().hosts, ['relay.quillsite.test']);
+  assert.ok(!readFileSync(sp.scanTerms, 'utf8').includes(OTHER), 'no value in the cache');
+
+  writeFileSync(sp.robinEnv, 'BLOB_URL=https://store.quillsite.test/b\n', { mode: 0o600 });
+  setMaster(h.userData, 'SPK_TEST_KEY', VALUE);
+  assert.equal(await run(h, ['deliver', 'SPK_TEST_KEY']), 0);
+  assert.deepEqual(cache().hosts, ['store.quillsite.test']);
+
+  writeFileSync(sp.robinEnv, 'EDGE_URL=https://edge.quillsite.test/\n', { mode: 0o600 });
+  assert.equal(await run(h, ['set', 'SPK_TEST_KEY', '--stdin']), 0);
+  assert.deepEqual(cache().hosts, ['edge.quillsite.test']);
+
+  // Read-only commands leave it alone.
+  writeFileSync(sp.robinEnv, 'OTHER_URL=https://other.quillsite.test/\n', { mode: 0o600 });
+  assert.equal(await run(h, ['list']), 0);
+  assert.deepEqual(cache().hosts, ['edge.quillsite.test']);
+});
+
 test('restart: bounces the daemon and prints the /mcp line', async () => {
   const h = harness();
   assert.equal(await run(h, ['restart']), 0);

@@ -1,10 +1,23 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { secretsPaths } from '../lib/secrets/store.ts';
+import {
+  readScanTermsCache,
+  scanTermsCachePath,
+  writeScanTermsCache,
+} from './private-scan-terms.mjs';
 
 const SCRIPT = fileURLToPath(new URL('./private-scan.mjs', import.meta.url));
 const HAS_DICT = existsSync('/usr/share/dict/words') || existsSync('/usr/dict/words');
@@ -190,6 +203,89 @@ test('private-scan: deployment hostnames from the secrets file are private; apex
   );
   g('add', 'f.ts');
   assert.equal(scan(repo, ud, '--staged').code, 0);
+});
+
+// The OS sandbox read-denies the secrets dir (EPERM); a 000 file stands in (EACCES).
+const CAN_DENY = typeof process.getuid !== 'function' || process.getuid() !== 0;
+
+function unreadableEnv(ud: string): string {
+  mkdirSync(join(ud, 'config', 'secrets'), { recursive: true });
+  const env = join(ud, 'config', 'secrets', '.env');
+  writeFileSync(env, 'TUNNEL_PUBLIC_URL=https://relay.quillsite.test/mcp\nAPI_TOKEN=not-a-url\n');
+  chmodSync(env, 0o000);
+  return env;
+}
+
+test('private-scan: an unreadable secrets file falls back to the host cache', {
+  skip: !CAN_DENY,
+}, () => {
+  const { repo, ud, g } = fixture();
+  unreadableEnv(ud);
+  mkdirSync(join(ud, 'state', 'runtime'), { recursive: true });
+  writeFileSync(
+    scanTermsCachePath(ud),
+    JSON.stringify({
+      version: 1,
+      updatedAt: '2026-01-01T00:00:00.000Z',
+      hosts: ['relay.quillsite.test'],
+    }),
+  );
+  writeFileSync(join(repo, 'f.ts'), "const origin = 'https://relay.quillsite.test';\n");
+  g('add', 'f.ts');
+  const r = scan(repo, ud, '--staged');
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /term: relay\.quillsite\.test/);
+});
+
+test('private-scan: unreadable secrets file and no cache fails closed with the fix', {
+  skip: !CAN_DENY,
+}, () => {
+  const { repo, ud, g } = fixture();
+  unreadableEnv(ud);
+  writeFileSync(join(repo, 'f.ts'), 'clean\n');
+  g('add', 'f.ts');
+  const r = scan(repo, ud, '--staged');
+  assert.equal(r.code, 3);
+  assert.match(r.out, /robin secret restart/);
+  // A corrupt cache counts as missing.
+  mkdirSync(join(ud, 'state', 'runtime'), { recursive: true });
+  writeFileSync(scanTermsCachePath(ud), '{not json');
+  assert.equal(scan(repo, ud, '--staged').code, 3);
+});
+
+test('private-scan-terms: the cache holds hosts only, never values', () => {
+  const ud = mkdtempSync(join(tmpdir(), 'robin-pscan-cache-'));
+  mkdirSync(join(ud, 'config', 'secrets'), { recursive: true });
+  writeFileSync(
+    join(ud, 'config', 'secrets', '.env'),
+    [
+      'TUNNEL_PUBLIC_URL=https://relay.quillsite.test/mcp?k=fake-value-0410',
+      'SITE_URL="https://quillsite.test"',
+      'LLM_BASE_URL=https://api.anthropic.com/v1',
+      'API_TOKEN=fake-value-0411',
+    ].join('\n'),
+  );
+  const r = writeScanTermsCache(ud);
+  assert.equal(r.path, scanTermsCachePath(ud));
+  assert.equal(r.path, secretsPaths(ud).scanTerms);
+  const raw = readFileSync(r.path, 'utf8');
+  assert.ok(!raw.includes('fake-value'), 'no secret value in the cache');
+  assert.deepEqual(readScanTermsCache(ud), ['relay.quillsite.test']);
+  // No .env at all: an empty host list, not an error.
+  const empty = mkdtempSync(join(tmpdir(), 'robin-pscan-cache-'));
+  assert.deepEqual(writeScanTermsCache(empty).hosts, 0);
+});
+
+test('private-scan-terms: a sandboxed writer never replaces the cache with an empty one', {
+  skip: !CAN_DENY,
+}, () => {
+  const ud = mkdtempSync(join(tmpdir(), 'robin-pscan-cache-'));
+  mkdirSync(join(ud, 'state', 'runtime'), { recursive: true });
+  const good = JSON.stringify({ version: 1, hosts: ['relay.quillsite.test'] });
+  writeFileSync(scanTermsCachePath(ud), good);
+  unreadableEnv(ud);
+  assert.throws(() => writeScanTermsCache(ud), /EACCES|EPERM/);
+  assert.equal(readFileSync(scanTermsCachePath(ud), 'utf8'), good);
 });
 
 test('private-scan: citations of rewritten-away commits are refused; other hex passes', () => {

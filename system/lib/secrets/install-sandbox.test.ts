@@ -364,6 +364,44 @@ test('doctor (secrets.hygiene) flags sandbox drift and repair fixes it', async (
   assert.equal((await inv.check()).ok, true);
 });
 
+test('the private-scan host cache is write-protected but stays readable', () => {
+  const f = fixture();
+  const sp = secretsPaths(f.userData);
+  mkdirSync(join(f.userData, 'state', 'runtime'), { recursive: true });
+  writeFileSync(sp.scanTerms, '{"version":1,"hosts":[]}\n');
+  const pp = loadProtectedPaths(sp);
+  const cache = resolve(sp.scanTerms);
+  assert.ok(pp.locked?.has(cache), 'locked');
+  assert.ok(pp.lockedReadable?.has(cache), 'marked readable');
+  assert.ok(!pp.exact.has(cache), 'not a read-protected file');
+  // Guard: every write tool and a shell write are refused; the Read tool is not.
+  for (const tool_input of [
+    { file_path: sp.scanTerms, content: '{}' },
+    { file_path: sp.scanTerms, old_string: '[]', new_string: '["x"]' },
+  ]) {
+    for (const tool_name of ['Write', 'Edit']) {
+      assert.equal(
+        isProtectedAccess({ session_id: 's1', tool_name, tool_input }, pp),
+        SCRIPTS_WRITE_REASON,
+        tool_name,
+      );
+    }
+  }
+  const bash = { session_id: 's1', tool_name: 'Bash', tool_input: { command: `: > ${cache}` } };
+  assert.equal(isProtectedAccess(bash, pp), SCRIPTS_WRITE_REASON);
+  const readCall = { session_id: 's1', tool_name: 'Read', tool_input: { file_path: cache } };
+  assert.equal(isProtectedAccess(readCall, pp), null);
+
+  // Sandbox: denyWrite only — no denyRead entry and no Read() rule.
+  installSecretSandbox(opts(f));
+  const s = read(f);
+  assert.ok(s.sandbox.filesystem.denyWrite.includes(cache));
+  assert.ok(!s.sandbox.filesystem.denyRead.includes(cache));
+  assert.ok(!s.permissions.deny.some((r: string) => r.includes('private-scan-terms')));
+  // And it never counts as drift.
+  assert.deepEqual(secretSandboxProblems({ home: f.home, userData: f.userData }), []);
+});
+
 test('the sidecar is protected: guard (exact + locked), denyRead, denyWrite, Read rule', () => {
   const f = fixture();
   const sp = secretsPaths(f.userData);
@@ -396,9 +434,12 @@ test('the sidecar is protected: guard (exact + locked), denyRead, denyWrite, Rea
   const robinDenyRead = s.sandbox.filesystem.denyRead.filter(
     (p: string) => p !== '~/.aws/credentials',
   );
-  // Open mode adds the startup and trust-anchor paths on top of the protected set.
+  // Open mode adds the startup and trust-anchor paths on top of the protected
+  // set; the write-only host cache is the one entry with no denyRead twin.
   assert.deepEqual(
-    denyWrite.filter((p) => !OPEN_DENY_WRITE.includes(p)).sort(),
+    denyWrite
+      .filter((p) => !OPEN_DENY_WRITE.includes(p) && !p.endsWith('/private-scan-terms.json'))
+      .sort(),
     robinDenyRead.sort(),
   );
   for (const p of OPEN_DENY_WRITE) assert.ok(denyWrite.includes(p), p);

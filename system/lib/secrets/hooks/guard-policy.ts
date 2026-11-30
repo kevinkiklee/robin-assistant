@@ -40,6 +40,12 @@ export interface ProtectedPaths {
    * list them in `dirs` so reads and overwrites are blocked too.
    */
   locked?: Set<string>;
+  /**
+   * Locked paths that hold no secret and must stay readable (private-scan's
+   * host cache): writes are refused like any locked path, but they are kept
+   * out of `exact`/`dirs`, and the OS sandbox gets only a denyWrite for them.
+   */
+  lockedReadable?: Set<string>;
 }
 
 export interface GuardContext {
@@ -140,7 +146,7 @@ export const PROTECTED_OVERWRITE_REASON =
 export const SOURCE_PATH_REASON =
   'evaluate_script with `sourcePath` (or `filePath`) is refused during a secret window: a file can change after the guard hashes it. Pass the script inline as `function`, exactly as `robin secret begin --client agy` printed it.';
 export const SCRIPTS_WRITE_REASON =
-  'Writing into `secret-scripts/` or `secret-sandbox.json` is blocked: they are the hashed scripts a blind secret window runs and the sandbox ownership record. Only `robin secret` writes them.';
+  'Writing into `secret-scripts/`, `secret-sandbox.json` or `private-scan-terms.json` is blocked: they are the hashed scripts a blind secret window runs, the sandbox ownership record and the privacy scan host list. Only `robin` writes them.';
 export const RECURSIVE_SEARCH_REASON =
   'Recursive search over a folder that holds secret files is blocked: it would read them.';
 export const SEARCH_ROOT_UNKNOWN_REASON = `${RECURSIVE_SEARCH_REASON} The guard can't tell which folder this search covers (a variable, command substitution, xargs or an unknown cwd); give the path literally.`;

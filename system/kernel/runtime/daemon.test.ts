@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -36,6 +36,26 @@ test('daemon: start writes pidfile, stop removes it', async () => {
   await daemon.stop('test');
   await startPromise.catch(() => {});
   assert.ok(!existsSync(pidFilePath(userData)), 'pidfile should be removed after stop');
+});
+
+test('daemon: start writes the private-scan host cache (hosts only)', async () => {
+  const userData = freshUserData();
+  process.env.ROBIN_USER_DATA_DIR = userData;
+  mkdirSync(join(userData, 'config', 'secrets'), { recursive: true });
+  writeFileSync(
+    join(userData, 'config', 'secrets', '.env'),
+    'ROBIN_FAKE_TUNNEL_URL=https://relay.quillsite.test/x\n',
+  );
+  const daemon = new Daemon();
+  const startPromise = daemon.start({ foreground: true });
+  await sleep(100);
+  await daemon.stop('test');
+  await startPromise.catch(() => {});
+  delete process.env.ROBIN_FAKE_TUNNEL_URL; // loadEnvFile copied it in
+  const cache = JSON.parse(
+    readFileSync(join(userData, 'state', 'runtime', 'private-scan-terms.json'), 'utf8'),
+  );
+  assert.deepEqual(cache.hosts, ['relay.quillsite.test']);
 });
 
 test('daemon: session_end hook reads transcript and writes session.captured event', async () => {
