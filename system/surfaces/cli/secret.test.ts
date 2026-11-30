@@ -419,7 +419,7 @@ test('arm: refuses when a window file already exists', async () => {
   assert.match(h.output(), /A secret window is already open; run `robin secret abort` first\./);
 });
 
-test('arm: opens a 120 s window with universal script hashes, writes secret-scripts, and prints the time', async () => {
+test('arm: opens a 120 s window with universal script hashes, writes no script files, and prints the time', async () => {
   const h = harness();
   await openWindow(h);
   const w = readWindow(h.userData);
@@ -427,10 +427,12 @@ test('arm: opens a 120 s window with universal script hashes, writes secret-scri
   assert.equal(w?.sessionId, 'sess-1');
   assert.equal(w?.name, 'SPK_TEST_KEY');
   assert.ok((w?.scriptHashes.length ?? 0) >= 6);
-  assert.equal(existsSync(join(secretsPaths(h.userData).scriptsDir, 'copy-now.js')), true);
+  // Scripts run inline only (a file could be swapped after the guard hashes it).
+  assert.equal(existsSync(secretsPaths(h.userData).scriptsDir), false);
   assert.equal(w?.expiresAt, new Date(NOW.getTime() + 120_000).toISOString());
   assert.match(h.output(), /window open for tab 7 until \d\d:\d\d:\d\d/);
-  assert.match(h.output(), /script copy-now\.js: .*secret-scripts\/copy-now\.js/);
+  assert.doesNotMatch(h.output(), /secret-scripts|sourcePath/);
+  assert.match(h.output(), /inline/);
 });
 
 test('abort: open window → aborted + live-key warning; again → closed', async () => {

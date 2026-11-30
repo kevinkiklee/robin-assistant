@@ -2,16 +2,8 @@
 // stores hashes only). Each is written 0600 via tmp + rename.
 
 import { randomBytes } from 'node:crypto';
-import {
-  chmodSync,
-  linkSync,
-  mkdirSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs';
-import { dirname, join } from 'node:path';
+import { linkSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
 import type { DeliveryTarget } from './deliveries.ts';
 import { secretsPaths } from './store.ts';
 
@@ -123,39 +115,7 @@ export function updateWindow(userData: string, patch: Partial<SecretWindow>): vo
   writeWindow(userData, { ...cur, ...patch });
 }
 
-/**
- * Writes materialized blind scripts into `secret-scripts/` (dir 0700, files
- * 0400: the guard hashes a file and the MCP server reads it later, so nothing
- * should be able to rewrite it in place) and returns filename → absPath.
- */
-export function writeWindowScripts(
-  userData: string,
-  files: Record<string, string>,
-): Record<string, string> {
-  const dir = secretsPaths(userData).scriptsDir;
-  rmSync(dir, { recursive: true, force: true });
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  chmodSync(dir, 0o700);
-  const out: Record<string, string> = {};
-  for (const [name, content] of Object.entries(files)) {
-    if (!/^[a-z0-9._-]+\.js$/i.test(name)) {
-      throw new Error(`invalid window script filename: ${name}`);
-    }
-    const dest = join(dir, name);
-    const tmp = `${dest}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`;
-    try {
-      writeFileSync(tmp, content, { mode: 0o400 });
-      chmodSync(tmp, 0o400);
-      renameSync(tmp, dest);
-    } catch (e) {
-      rmSync(tmp, { force: true });
-      throw e;
-    }
-    out[name] = dest;
-  }
-  return out;
-}
-
+/** Removes `secret-scripts/` (left by older versions that wrote script files). */
 export function removeWindowScripts(userData: string): void {
   rmSync(secretsPaths(userData).scriptsDir, { recursive: true, force: true });
 }

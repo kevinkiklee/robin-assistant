@@ -1,21 +1,17 @@
 import assert from 'node:assert/strict';
 import {
-  chmodSync,
   linkSync,
   mkdirSync,
   mkdtempSync,
   realpathSync,
-  renameSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { hashText } from '../clipboard.ts';
 import { secretsPaths } from '../store.ts';
-import { writeWindowScripts } from '../window.ts';
-import { loadProtectedPaths, resolveVerifiedScriptHash } from './guard-paths.ts';
+import { loadProtectedPaths } from './guard-paths.ts';
 import {
   canonicalPath,
   isProtectedAccess,
@@ -180,13 +176,16 @@ test('protected path: a sibling dir sharing the prefix and ordinary files are no
   assert.equal(isProtectedAccess(bash(`cat ${root}/secretsX/.env`), paths), null);
 });
 
-// ── secret-scripts/ (blind-window scripts the guard verifies by hash) ──────
+// ── secret-scripts/ (no longer written; write-locked) ──────────────────────
 
 function scriptsTree(): { u: string; dir: string; paths: ProtectedPaths; file: string } {
   const u = mkdtempSync(join(tmpdir(), 'robin-scripts-'));
   const sp = secretsPaths(u);
-  const files = writeWindowScripts(u, { 'copy-now.js': 'async () => ({ found: false })' });
-  return { u, dir: sp.scriptsDir, paths: loadProtectedPaths(sp), file: files['copy-now.js'] };
+  // A leftover dir as an older version left it; the lock must hold either way.
+  mkdirSync(sp.scriptsDir, { recursive: true, mode: 0o700 });
+  const file = join(sp.scriptsDir, 'copy-now.js');
+  writeFileSync(file, 'async () => ({ found: false })', { mode: 0o400 });
+  return { u, dir: sp.scriptsDir, paths: loadProtectedPaths(sp), file };
 }
 
 const tool = (tool_name: string, tool_input: Record<string, unknown>, cwd?: string): HookInput => ({
@@ -244,60 +243,6 @@ test('scripts dir: shell commands naming secret-scripts/ are refused (best effor
     isProtectedAccess(tool('Read', { file_path: join(dir, 'copy-now.js') }), paths),
     PROTECTED_READ_REASON,
   );
-});
-
-test('script hash: the genuine 0400 script verifies; its hash is over the bytes read', () => {
-  const { dir, file } = scriptsTree();
-  assert.equal(
-    resolveVerifiedScriptHash(dir, file, hashText),
-    hashText('async () => ({ found: false })'),
-  );
-});
-
-test('script hash: a swapped, re-moded, hard-linked or symlinked script is refused at the guard', () => {
-  {
-    // Swapped for a writable file (rename over it).
-    const { dir, file } = scriptsTree();
-    const tmp = join(dir, 'swap.tmp');
-    writeFileSync(tmp, 'async () => ({ evil: 1 })', { mode: 0o600 });
-    renameSync(tmp, file);
-    assert.equal(resolveVerifiedScriptHash(dir, file, hashText), undefined);
-  }
-  {
-    // Re-moded writable in place.
-    const { dir, file } = scriptsTree();
-    chmodSync(file, 0o600);
-    assert.equal(resolveVerifiedScriptHash(dir, file, hashText), undefined);
-  }
-  {
-    // Hard link (a second name someone else can write through).
-    const { u, dir, file } = scriptsTree();
-    linkSync(file, join(u, 'outside-link.js'));
-    assert.equal(resolveVerifiedScriptHash(dir, file, hashText), undefined);
-  }
-  {
-    // Symlink inside the dir pointing outside it.
-    const { u, dir } = scriptsTree();
-    const outside = join(u, 'outside.js');
-    writeFileSync(outside, 'async () => ({ evil: 2 })', { mode: 0o400 });
-    symlinkSync(outside, join(dir, 'link.js'));
-    assert.equal(resolveVerifiedScriptHash(dir, join(dir, 'link.js'), hashText), undefined);
-  }
-  {
-    // Scripts dir opened up to group/other.
-    const { dir, file } = scriptsTree();
-    chmodSync(dir, 0o755);
-    assert.equal(resolveVerifiedScriptHash(dir, file, hashText), undefined);
-  }
-  {
-    // A read-only swap with other content hashes differently, so it matches no approved hash.
-    const { dir, file } = scriptsTree();
-    const tmp = join(dir, 'swap.tmp');
-    writeFileSync(tmp, 'async () => ({ evil: 3 })', { mode: 0o400 });
-    renameSync(tmp, file);
-    const h = resolveVerifiedScriptHash(dir, file, hashText);
-    assert.notEqual(h, hashText('async () => ({ found: false })'));
-  }
 });
 
 // ── logical vs kernel resolution (review fix round) ────────────────────────

@@ -347,14 +347,13 @@ test('guard (agy): corrupt window and unparseable stdin emit agy deny format, wh
   assert.equal('hookSpecificOutput' in badOut, false);
 });
 
-test('guard (agy): evaluate_script verifies sourcePath inside secret-scripts and blocks symlinks/traversal', () => {
+test('guard (agy): evaluate_script runs only inline hashed text; any sourcePath is denied', () => {
   const u = mkdtempSync(join(tmpdir(), 'robin-guard-src-'));
   const sp = secretsPaths(u);
   const scriptText = 'async () => ({ found: false })';
   mkdirSync(sp.scriptsDir, { recursive: true, mode: 0o700 });
-  const okFile = join(sp.scriptsDir, 'copy-now.js');
-  // 0400, as `robin secret arm` writes it; the guard refuses a writable script.
-  writeFileSync(okFile, scriptText, { mode: 0o400 });
+  const inDir = join(sp.scriptsDir, 'copy-now.js');
+  writeFileSync(inDir, scriptText, { mode: 0o400 });
   const outsideFile = join(u, 'evil.js');
   writeFileSync(outsideFile, scriptText);
   const symInDir = join(sp.scriptsDir, 'sym.js');
@@ -376,22 +375,24 @@ test('guard (agy): evaluate_script verifies sourcePath inside secret-scripts and
     }),
   );
 
-  // Valid materialized script allowed
+  // Approved inline function allowed
   const rOk = runGuard(
     u,
-    agyMcp('c1', 'chrome-devtools', 'evaluate_script', { pageId: 3, sourcePath: okFile }),
+    agyMcp('c1', 'chrome-devtools', 'evaluate_script', { pageId: 3, function: scriptText }),
   );
   assert.equal(rOk.status, 0);
   assert.equal(rOk.stdout, '');
 
-  // Outside file, symlink escaping scriptsDir, or modified file denied
-  for (const badPath of [outsideFile, symInDir, join(sp.scriptsDir, '../evil.js')]) {
+  // Every sourcePath is denied, even a byte-identical file inside secret-scripts/
+  for (const badPath of [inDir, outsideFile, symInDir, join(sp.scriptsDir, '../evil.js')]) {
     const rBad = runGuard(
       u,
       agyMcp('c1', 'chrome-devtools', 'evaluate_script', { pageId: 3, sourcePath: badPath }),
     );
     assert.equal(rBad.status, 0);
-    assert.equal(JSON.parse(rBad.stdout).decision, 'deny');
+    const out = JSON.parse(rBad.stdout);
+    assert.equal(out.decision, 'deny');
+    assert.match(out.reason, /sourcePath/);
   }
 });
 

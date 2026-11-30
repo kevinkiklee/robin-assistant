@@ -10,6 +10,7 @@ import {
   isArmCall,
   isBareAbortCall,
   isMarkerEdit,
+  SOURCE_PATH_REASON,
 } from './guard-policy.ts';
 import type { HookInput } from './io.ts';
 
@@ -583,28 +584,21 @@ test('agy blind window: same-session allows and denies with strict pageId pinnin
     assert.deepEqual(decideGuard(ok, agyWin, now), ALLOW, JSON.stringify(ok));
   }
 
-  assert.deepEqual(
-    decideGuard(
-      agyCall('c1', devtools('evaluate_script'), { pageId: 3, sourcePath: '/tmp/copy-now.js' }),
-      agyWin,
-      now,
-      { verifiedScriptHash: fileHash },
+  // Script files are refused outright: only inline text the guard hashes runs.
+  assert.equal(
+    denied(
+      decideGuard(
+        agyCall('c1', devtools('evaluate_script'), {
+          pageId: 3,
+          sourcePath: '/tmp/copy-now.js',
+          format: 'function',
+          dialogAction: 'dismiss',
+        }),
+        agyWin,
+        now,
+      ),
     ),
-    ALLOW,
-  );
-  assert.deepEqual(
-    decideGuard(
-      agyCall('c1', devtools('evaluate_script'), {
-        pageId: 3,
-        sourcePath: '/tmp/copy-now.js',
-        format: 'function',
-        dialogAction: 'dismiss',
-      }),
-      agyWin,
-      now,
-      { verifiedScriptHash: fileHash },
-    ),
-    ALLOW,
+    SOURCE_PATH_REASON,
   );
 
   for (const key of ['cmd+c', 'Return', 'space', 'Escape']) {
@@ -684,11 +678,7 @@ test('agy blind window: same-session allows and denies with strict pageId pinnin
     agyCall('c1', chrome('computer'), { action: 'left_click', tabId: 3 }),
     call('c1', devtools('click'), { pageId: 3, uid: 'btn-1' }), // claude client cannot use devtools allowlist
   ]) {
-    denied(
-      decideGuard(bad, agyWin, now, {
-        verifiedScriptHash: bad.tool_input.format === 'script' ? fileHash : undefined,
-      }),
-    );
+    denied(decideGuard(bad, agyWin, now));
   }
 });
 

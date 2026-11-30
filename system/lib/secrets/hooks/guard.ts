@@ -123,8 +123,9 @@ export async function main(): Promise<void> {
       throw new Error('unreadable hook input');
     }
 
-    const { expandHome, loadProtectedPaths, resolveVerifiedScriptHash, tryRealpathOrParent } =
-      await import('./guard-paths.ts');
+    const { expandHome, loadProtectedPaths, tryRealpathOrParent } = await import(
+      './guard-paths.ts'
+    );
     const protectedPaths = loadProtectedPaths(paths);
     const rawTarget =
       policy.targetPathOf(input) ??
@@ -140,19 +141,6 @@ export async function main(): Promise<void> {
       : undefined;
 
     const ctx: GuardContext = { protectedPaths, resolvedTargetPath };
-    if (
-      hasWindow &&
-      input.client === 'agy' &&
-      policy.devtoolsToolName(input.tool_name) === 'evaluate_script' &&
-      typeof input.tool_input.sourcePath === 'string'
-    ) {
-      const { hashText } = await import('../clipboard.ts');
-      ctx.verifiedScriptHash = resolveVerifiedScriptHash(
-        paths.scriptsDir,
-        input.tool_input.sourcePath,
-        hashText,
-      );
-    }
 
     // Fast exit when no window is open and the call is neither an arm, marker edit, nor protected access.
     if (

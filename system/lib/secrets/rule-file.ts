@@ -41,7 +41,7 @@ Applies to every Antigravity (agy) session on this Mac, in every project.
   1. Run \`robin secret begin <provider> <NAME> [--get|--rotate] [--to <project>/.env.local] --client agy\`. If it prints a CLI-first \`robin secret mint …\` command, run it directly.
   2. Navigate and fill the dashboard form. Pause for OK ONLY if paid/billing or destructive roll.
   3. Pre-arm prep (no key exists yet): \`select_page({ pageId, bringToFront: true })\` → run baseline → fresh \`take_snapshot\` to grab the live Create/Roll button \`uid\`. (For \`--get\`: open \`about:blank\`, \`select_page\` \`bringToFront: true\`, arm first, then \`navigate_page\`.)
-  4. Blind window (pin \`pageId\` on every call): \`robin secret arm --tab <pageId>\` → \`click({ pageId, uid, includeSnapshot: false })\` → \`evaluate_script({ pageId, function: "<copyNow from begin>" })\` (works in every project; \`sourcePath\` to \`copy-now.js\` also works inside the Robin workspace) → \`robin secret set <NAME> --from-clipboard\` (if unchanged, try \`press_key("Enter")\` or \`selectOnly\` + \`press_key("Meta+c")\`, then \`set --from-clipboard\`).
+  4. Blind window (pin \`pageId\` on every call): \`robin secret arm --tab <pageId>\` → \`click({ pageId, uid, includeSnapshot: false })\` → \`evaluate_script({ pageId, function: "<copyNow from begin>" })\` (inline only, in every project; script files are refused) → \`robin secret set <NAME> --from-clipboard\` (if unchanged, try \`press_key("Enter")\` or \`selectOnly\` + \`press_key("Meta+c")\`, then \`set --from-clipboard\`).
   5. Close the tab with \`close_page({ pageId })\` (closes the blind window and removes \`secret-scripts/\`). Only use \`robin secret set <NAME> --wait\` if all automated attempts fail.
 - In code, read keys by env-var name. Run with \`robin secret exec <NAME> -- <cmd>\`, or deliver with \`robin secret set <NAME> --to <path>/.env.local\`.
 - To inspect which keys exist in the vault or a \`.env\`/\`.env.local\` file, use \`robin secret list\` or \`robin secret check <path>\` (fingerprints only). Never \`read_file\`, \`grep_search\`, \`cat\`, \`grep\`, \`env\`, \`printenv\`, or \`pbpaste\` secret files — \`PreToolUse\` blocks direct reads and full-file overwrites.
@@ -51,7 +51,7 @@ Applies to every Antigravity (agy) session on this Mac, in every project.
 - When a \`robin secret\` command prints a timeout hint, pass an appropriate \`WaitMsBeforeAsync\` / \`NotificationTimeoutSeconds\` on \`run_command\`.
 - IMPORTANT: \`agy\` \`PostToolUse\` does NOT redact saved secrets from tool output, and \`PreToolUse\` has no \`onFailure: 'block'\` — never echo, log, or read back secret values, env vars, or \`.env\` contents, even while debugging.
 - Text shown as [REDACTED-SECRET] was hidden from you — never write it back into a file.
-- After \`robin secret arm\`, use \`chrome-devtools\` only on the armed \`pageId\`: \`select_page\`, \`click\` (no snapshot), approved \`evaluate_script\` (\`sourcePath\` inside \`secret-scripts/\` or hashed \`function\`), \`press_key\` (\`Enter\`/\`Space\`/\`Meta+c\`/\`Escape\`), \`navigate_page\` (http/https), \`close_page\`, and \`robin secret set|abort\`.
+- After \`robin secret arm\`, use \`chrome-devtools\` only on the armed \`pageId\`: \`select_page\`, \`click\` (no snapshot), approved \`evaluate_script\` (hashed inline \`function\` only), \`press_key\` (\`Enter\`/\`Space\`/\`Meta+c\`/\`Escape\`), \`navigate_page\` (http/https), \`close_page\`, and \`robin secret set|abort\`.
 - Trading or brokerage keys are out of scope: never handle them.
 `;
 

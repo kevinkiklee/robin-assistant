@@ -9,7 +9,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { secretsPaths } from './store.ts';
 import {
@@ -24,7 +24,6 @@ import {
   writeArmSession,
   writeOp,
   writeWindow,
-  writeWindowScripts,
 } from './window.ts';
 
 const dir = () => mkdtempSync(join0());
@@ -65,14 +64,9 @@ test('window round-trip, update, scripts, close', () => {
   const u = dir();
   assert.equal(readWindow(u), null);
   writeWindow(u, win);
-  const scripts = writeWindowScripts(u, { 'copy-now.js': 'async () => ({ found: false })' });
-  // Read-only: the guard hashes the file and the MCP server reads it later.
-  assert.equal(statSync(scripts['copy-now.js']).mode & 0o777, 0o400);
-  assert.equal(statSync(secretsPaths(u).scriptsDir).mode & 0o777, 0o700);
-  // A second arm replaces read-only files without error.
-  const again = writeWindowScripts(u, { 'copy-now.js': 'async () => ({ found: true })' });
-  assert.equal(statSync(again['copy-now.js']).mode & 0o777, 0o400);
-  assert.equal(existsSync(secretsPaths(u).scriptsDir), true);
+  // A leftover secret-scripts/ from an older version is removed on close.
+  mkdirSync(secretsPaths(u).scriptsDir, { recursive: true, mode: 0o700 });
+  writeFileSync(join(secretsPaths(u).scriptsDir, 'copy-now.js'), 'old', { mode: 0o400 });
   assert.deepEqual(readWindow(u), win);
   assert.equal(statSync(secretsPaths(u).window).mode & 0o777, 0o600);
   updateWindow(u, { status: 'saved' });

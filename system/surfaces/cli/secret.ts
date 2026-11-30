@@ -57,7 +57,6 @@ import {
   updateWindow,
   writeOp,
   writeWindow,
-  writeWindowScripts,
 } from '../../lib/secrets/window.ts';
 
 type GitFn = NonNullable<Parameters<typeof checkIgnored>[1]>;
@@ -410,8 +409,8 @@ export function beginLines(a: {
   // Print inline scripts for every client:
   // - claude uses `javascript_tool` with the IIFE text
   // - agy uses `evaluate_script({ pageId, function })` with the arrow-function text
-  //   (works in EVERY project regardless of chrome-devtools-mcp workspace-root checks;
-  //   `sourcePath` printed by `arm` also works inside the Robin workspace).
+  //   (works in EVERY project; `sourcePath` is refused by the guard, since a file
+  //   could change between the guard's hash and the MCP server's read).
   if (client === 'agy') {
     const agyScripts: [string, string | undefined][] = [
       ['precheck', bundle.files['precheck.js']],
@@ -641,7 +640,8 @@ function cmdArm(ctx: Ctx, args: string[]): number {
   }
   const recipe = getRecipe(op.provider);
   const bundle = buildBlindScripts(recipe);
-  const scriptPaths = writeWindowScripts(userData, bundle.files);
+  // No script files: the guard runs only inline text it hashes itself.
+  removeWindowScripts(userData);
   const expires = new Date(now.getTime() + WINDOW_MS);
   const win: SecretWindow = {
     sessionId: session.sessionId,
@@ -662,9 +662,9 @@ function cmdArm(ctx: Ctx, args: string[]): number {
     session: session.sessionId,
   });
   ctx.d.out(`window open for tab ${tab} until ${hms(expires)}`);
-  for (const [file, abs] of Object.entries(scriptPaths)) {
-    ctx.d.out(`script ${file}: ${abs}`);
-  }
+  ctx.d.out(
+    'scripts: run them inline, exactly as `robin secret begin` printed them (evaluate_script `function` / javascript_tool text)',
+  );
   return 0;
 }
 

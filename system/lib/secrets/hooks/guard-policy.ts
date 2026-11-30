@@ -35,8 +35,6 @@ export interface ProtectedPaths {
 }
 
 export interface GuardContext {
-  /** SHA-256 of a `sourcePath` file verified by `guard.ts` to live inside `secret-scripts/`. */
-  verifiedScriptHash?: string;
   /** `realpathSync` of the tool's target file path, computed by `guard.ts` for symlink defense. */
   resolvedTargetPath?: string;
   /** Dynamic + static protected secret paths loaded by `guard.ts`. */
@@ -130,6 +128,8 @@ export const PROTECTED_READ_REASON =
   'Direct read of a secret file is blocked. Use `robin secret list` or `robin secret check <path>` to inspect key names and fingerprints without exposing values.';
 export const PROTECTED_OVERWRITE_REASON =
   'Full-file overwrite of a protected secret file is blocked (it would wipe saved keys). Use `robin secret set` or append-only writes (`Append: true`).';
+export const SOURCE_PATH_REASON =
+  'evaluate_script with `sourcePath` (or `filePath`) is refused during a secret window: a file can change after the guard hashes it. Pass the script inline as `function`, exactly as `robin secret begin --client agy` printed it.';
 export const SCRIPTS_WRITE_REASON =
   'Writing into `secret-scripts/` is blocked: those files are the hashed scripts a blind secret window runs. `robin secret arm` writes them.';
 export const CLIPBOARD_READ_REASON =
@@ -712,36 +712,29 @@ function clock(ms: number): string {
   return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
 }
 
-function agyEvaluateScriptAllowed(
-  ti: Record<string, unknown>,
-  win: SecretWindow,
-  ctx?: GuardContext,
-): boolean {
-  if (pageIdOf(ti) !== win.tabId) return false;
-  if (ti.filePath !== undefined && ti.filePath !== '') return false;
-  if (ti.args !== undefined && (!Array.isArray(ti.args) || ti.args.length > 0)) return false;
-  if (ti.dialogAction !== undefined && ti.dialogAction !== 'dismiss') return false;
-
-  const hasSourcePath = typeof ti.sourcePath === 'string' && ti.sourcePath.length > 0;
-  const hasFunction = typeof ti.function === 'string' && ti.function.length > 0;
-  if (hasSourcePath === hasFunction) return false;
-
-  if (hasSourcePath) {
-    if (ti.format !== undefined && ti.format !== 'function') return false;
-    return (
-      typeof ctx?.verifiedScriptHash === 'string' &&
-      win.scriptHashes.includes(ctx.verifiedScriptHash)
-    );
-  }
-  return win.scriptHashes.includes(hashText(ti.function as string));
+/** True when an evaluate_script call names a script file instead of inline text. */
+function namesScriptFile(ti: Record<string, unknown>): boolean {
+  return (
+    (ti.sourcePath !== undefined && ti.sourcePath !== '') ||
+    (ti.filePath !== undefined && ti.filePath !== '')
+  );
 }
 
-function agyDevtoolsAllowed(
-  tool: string,
-  ti: Record<string, unknown>,
-  win: SecretWindow,
-  ctx?: GuardContext,
-): boolean {
+/**
+ * Only inline `function` text, hashed here, runs: the bytes approved are the
+ * bytes the MCP server executes. A `sourcePath` file is read by the server
+ * after this hook returns, so it could be swapped in between.
+ */
+function agyEvaluateScriptAllowed(ti: Record<string, unknown>, win: SecretWindow): boolean {
+  if (pageIdOf(ti) !== win.tabId) return false;
+  if (namesScriptFile(ti)) return false;
+  if (ti.args !== undefined && (!Array.isArray(ti.args) || ti.args.length > 0)) return false;
+  if (ti.dialogAction !== undefined && ti.dialogAction !== 'dismiss') return false;
+  if (typeof ti.function !== 'string' || ti.function.length === 0) return false;
+  return win.scriptHashes.includes(hashText(ti.function));
+}
+
+function agyDevtoolsAllowed(tool: string, ti: Record<string, unknown>, win: SecretWindow): boolean {
   const devtools = devtoolsToolName(tool);
   if (devtools === undefined) return false;
   if (pageIdOf(ti) !== win.tabId) return false;
@@ -762,17 +755,17 @@ function agyDevtoolsAllowed(
     case 'press_key':
       return !ti.includeSnapshot && typeof ti.key === 'string' && AGY_SAFE_KEYS.has(ti.key);
     case 'evaluate_script':
-      return agyEvaluateScriptAllowed(ti, win, ctx);
+      return agyEvaluateScriptAllowed(ti, win);
     default:
       return false;
   }
 }
 
-function sameSessionAllowed(input: HookInput, win: SecretWindow, ctx?: GuardContext): boolean {
+function sameSessionAllowed(input: HookInput, win: SecretWindow): boolean {
   const ti = input.tool_input;
   if (input.tool_name === 'ToolSearch') return true;
   if (isShellTool(input)) return isRobinSecretCommand(commandOf(input), SET_OR_ABORT_RE);
-  if (input.client === 'agy') return agyDevtoolsAllowed(input.tool_name, ti, win, ctx);
+  if (input.client === 'agy') return agyDevtoolsAllowed(input.tool_name, ti, win);
   const chrome = chromeToolNameForAllow(input.tool_name);
   if (chrome === undefined || tabOf(ti) !== win.tabId) return false;
   switch (chrome) {
@@ -865,7 +858,13 @@ export function decideGuard(
         );
   }
 
-  if (sameSessionAllowed(input, win, ctx)) return ALLOW;
+  if (
+    devtoolsToolName(input.tool_name) === 'evaluate_script' &&
+    namesScriptFile(input.tool_input)
+  ) {
+    return deny(SOURCE_PATH_REASON);
+  }
+  if (sameSessionAllowed(input, win)) return ALLOW;
   const allowed =
     input.client === 'agy'
       ? `Allowed now (pageId ${win.tabId}): select_page, click (no snapshot), approved evaluate_script, press_key (Enter/Space/Meta+c/Escape), close_page or navigate_page (http/https), and \`robin secret set …\` / \`robin secret abort\`.`

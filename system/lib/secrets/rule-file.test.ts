@@ -20,7 +20,7 @@ test('RULE_FILE_TEXT and AGY_RULE_FILE_TEXT enforce automated zero-friction flow
     assert.match(text, /robin secret check/);
     assert.match(text, /robin secret mint/);
   }
-  assert.match(AGY_RULE_FILE_TEXT, /copy-now\.js/);
+  assert.match(AGY_RULE_FILE_TEXT, /copyNow from begin/);
   assert.match(AGY_RULE_FILE_TEXT, /select_page/);
   assert.equal(renderRuleFile().includes('{{operator}}'), false);
   assert.equal(renderAgyRuleFile().includes('{{operator}}'), false);
