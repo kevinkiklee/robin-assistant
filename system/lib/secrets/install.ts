@@ -303,11 +303,18 @@ export const OPEN_DENY_WRITE: readonly string[] = [
   '~/.gitconfig',
   '~/.config/git',
   '~/.local/bin',
-  // `ProxyCommand`/`Match exec` run on every ssh and git-over-ssh call.
-  '~/.ssh/config',
-  // npm/pnpm config can point at scripts or registries; oh-my-zsh loads at login.
-  '~/.npmrc',
+  '~/.zlogout',
+  '~/.p10k.zsh',
   '~/.oh-my-zsh',
+  // `ProxyCommand`/`Match exec`/`rc` run on ssh and git-over-ssh calls.
+  '~/.ssh',
+  // Package-manager config can point at scripts or registries.
+  '~/.npmrc',
+  '~/.config/pnpm',
+  '~/Library/Preferences/pnpm',
+  '~/.yarnrc',
+  '~/.yarnrc.yml',
+  '~/.config/yarn',
 ];
 
 type SandboxList = 'denyRead' | 'denyWrite' | 'allowWrite' | 'deny' | 'excludedCommands';
