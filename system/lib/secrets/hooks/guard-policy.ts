@@ -11,6 +11,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { hashText } from '../clipboard.ts';
 import { ARM_TTL_MS, isExpired, type SecretWindow } from '../window.ts';
+import { analyzeShell, type ShellCommand, type ShellWord, UNRESOLVED } from './guard-shell.ts';
 import type { HookInput } from './io.ts';
 import { REDACTED } from './redact-policy.ts';
 
@@ -435,6 +436,17 @@ interface CanonicalSets {
   inodes: Set<string>;
   /** The dir walk hit its cap, so `inodes` is incomplete: multi-link targets fail closed. */
   inodesCapped: boolean;
+  /** Basenames that can name a protected file or dir, for paths whose directory is unknown. */
+  names: NameSet;
+  /** The same for the locked dirs. */
+  lockedNames: NameSet;
+}
+
+interface NameSet {
+  /** Case-folded basenames of protected files and dirs. */
+  names: Set<string>;
+  /** Case-folded basenames whose `<name>.bak-*` backups are protected too. */
+  bak: string[];
 }
 
 /** Walk caps for the protected-dir inode set (the guard runs on every tool call). */
@@ -448,8 +460,13 @@ const inodeKey = (st: { dev: number; ino: number }): string => `${st.dev}:${st.i
  * file under a protected dir (lstat walk: symlinked dirs are not followed),
  * up to INODE_WALK_MAX_DEPTH levels and INODE_WALK_MAX_FILES files.
  */
-function protectedInodes(paths: ProtectedPaths): { inodes: Set<string>; capped: boolean } {
+function protectedInodes(paths: ProtectedPaths): {
+  inodes: Set<string>;
+  capped: boolean;
+  names: Set<string>;
+} {
   const inodes = new Set<string>();
+  const fileNames = new Set<string>();
   let files = 0;
   let capped = false;
   for (const p of paths.exact) {
@@ -482,6 +499,7 @@ function protectedInodes(paths: ProtectedPaths): { inodes: Set<string>; capped: 
           return;
         }
         inodes.add(inodeKey(st));
+        fileNames.add(fold(name));
       } else if (st.isDirectory()) {
         if (depth >= INODE_WALK_MAX_DEPTH) {
           capped = true;
@@ -492,7 +510,7 @@ function protectedInodes(paths: ProtectedPaths): { inodes: Set<string>; capped: 
     }
   };
   for (const d of paths.dirs) walk(d, 1);
-  return { inodes, capped };
+  return { inodes, capped, names: fileNames };
 }
 
 const canonicalCache = new WeakMap<ProtectedPaths, CanonicalSets>();
@@ -507,7 +525,19 @@ function canonicalSets(paths: ProtectedPaths): CanonicalSets {
       locked: [...(paths.locked ?? [])].map((p) => canonicalPath(p)),
       ...(() => {
         const r = protectedInodes(paths);
-        return { inodes: r.inodes, inodesCapped: r.capped };
+        const bak = [...paths.exact].map((p) => fold(basename(p)));
+        const names = new Set([
+          ...r.names,
+          ...bak,
+          ...[...paths.dirs].map((d) => fold(basename(d))),
+        ]);
+        const lockedNames = new Set([...(paths.locked ?? [])].map((d) => fold(basename(d))));
+        return {
+          inodes: r.inodes,
+          inodesCapped: r.capped,
+          names: { names, bak },
+          lockedNames: { names: lockedNames, bak: [] },
+        };
       })(),
     };
     canonicalCache.set(paths, c);
@@ -596,24 +626,152 @@ function shellPathTokens(cmd: string): string[] {
   return out;
 }
 
-/** Collects `input.cwd` plus any `cd <dir>` targets in a compound shell command. */
-function shellEffectiveCwds(cmd: string, baseCwd?: string): string[] {
-  const cwds: string[] = [];
-  // Two chains: `kernel` stays unnormalised (`cd -P`, resolved by
-  // `canonicalPath`); `logical` drops `..` textually at each step, as zsh and
-  // bash `cd` do. Each file arg is then checked against both.
-  let kernel = baseCwd;
-  let logical = baseCwd === undefined ? undefined : resolve(baseCwd);
-  if (baseCwd) cwds.push(baseCwd);
-  const cdRe = /(?:^|[;&|]\s*)cd\s+(?:"([^"]+)"|'([^']+)'|([^\s;&|]+))/g;
-  for (const m of cmd.matchAll(cdRe)) {
-    const raw = m[1] ?? m[2] ?? m[3];
-    if (!raw) continue;
-    kernel = resolveMaybeRelative(raw, kernel);
-    logical = resolve(resolveMaybeRelative(raw, logical));
-    cwds.push(kernel, logical);
+const escapeRe = (s: string): string => s.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
+
+/**
+ * True when a path segment of `text` could be a protected basename. Plain
+ * segments must equal one; with `partial`, a segment that is part literal,
+ * part unresolved expansion (`${X}.env`) is matched as a wildcard.
+ */
+function nameHit(text: string, ns: NameSet, partial: boolean): boolean {
+  for (const seg of text.split('/')) {
+    if (seg === '' || seg === '.' || seg === '..') continue;
+    if (!seg.includes(UNRESOLVED)) {
+      const f = fold(seg);
+      if (ns.names.has(f) || ns.bak.some((b) => f.startsWith(`${b}.bak-`))) return true;
+      continue;
+    }
+    if (!partial) continue;
+    const lits = seg.split(UNRESOLVED);
+    if (lits.every((l) => l === '')) continue;
+    const re = new RegExp(`^${lits.map(escapeRe).join('.*')}$`, CASE_FOLD ? 'i' : '');
+    for (const n of ns.names) if (re.test(n)) return true;
   }
-  return [...new Set(cwds)];
+  return false;
+}
+
+/** Regex source for a shell / rg glob. `*` matches dotfiles too, so it never under-matches. */
+function globSource(g: string): string {
+  let re = '';
+  for (let i = 0; i < g.length; i++) {
+    const c = g[i];
+    if (c === '*') {
+      if (g[i + 1] === '*') {
+        i++;
+        if (g[i + 1] === '/') {
+          i++;
+          re += '(?:.*/)?';
+        } else re += '.*';
+      } else re += '[^/]*';
+    } else if (c === '?') re += '[^/]';
+    else if (c === '[') {
+      const j = g.indexOf(']', i + 2);
+      if (j < 0) {
+        re += '\\[';
+        continue;
+      }
+      const body = g.slice(i + 1, j);
+      re += `[${/^[!^]/.test(body) ? `^${body.slice(1)}` : body}]`;
+      i = j;
+    } else if (c === '{') {
+      let d = 0;
+      let j = i;
+      const alts: string[] = [];
+      let from = i + 1;
+      for (; j < g.length; j++) {
+        if (g[j] === '{') d++;
+        else if (g[j] === '}' && --d === 0) break;
+        else if (g[j] === ',' && d === 1) {
+          alts.push(g.slice(from, j));
+          from = j + 1;
+        }
+      }
+      if (j >= g.length) {
+        re += '\\{';
+        continue;
+      }
+      alts.push(g.slice(from, j));
+      re += `(?:${alts.map(globSource).join('|')})`;
+      i = j;
+    } else if (c === '\\' && i + 1 < g.length) re += escapeRe(g[++i]);
+    else re += escapeRe(c);
+  }
+  return re;
+}
+
+/** An anchored, case-folding (on darwin) regex for a glob; a malformed one matches everything. */
+function globRegExp(g: string): RegExp {
+  try {
+    return new RegExp(`^${globSource(g)}$`, CASE_FOLD ? 'is' : 's');
+  } catch {
+    return /^/;
+  }
+}
+
+const GLOB_CHAR_RE = /[*?[{]/;
+
+/**
+ * True when a shell glob (absolute, or relative to one of `cwds`) could expand
+ * to a protected file or to a path inside a protected dir.
+ */
+function globHit(t: string, cwds: string[], exact: Iterable<string>, dirs: string[]): boolean {
+  for (const abs of isAbsolute(t) ? [t] : cwds.map((c) => `${c}/${t}`)) {
+    const segs = abs.split('/');
+    const k = segs.findIndex((s) => GLOB_CHAR_RE.test(s));
+    if (k < 0) continue;
+    const prefix = canonicalPath(segs.slice(0, k).join('/') || '/');
+    const rest = segs.slice(k);
+    const under = (p: string): string | undefined =>
+      prefix === '/'
+        ? p.slice(1)
+        : p.startsWith(`${prefix}/`)
+          ? p.slice(prefix.length + 1)
+          : undefined;
+    for (const e of exact) {
+      const rel = under(e);
+      if (rel !== undefined && globRegExp(rest.join('/')).test(rel)) return true;
+    }
+    for (const d of dirs) {
+      const rel = under(d);
+      if (rel === undefined) continue;
+      for (let n = 1; n <= rest.length; n++) {
+        if (globRegExp(rest.slice(0, n).join('/')).test(rel)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+// grep and friends take exclusions as option values; naming the dir to skip is not reading it.
+const FILTER_OPT_RE = /^--(?:exclude|include)(?:-dir)?=/;
+
+/**
+ * True when one expanded shell word could name a protected path: directly,
+ * through a glob, or (when its directory is unknown) by a protected basename.
+ */
+function shellWordHits(
+  w: ShellWord,
+  c: ShellCommand,
+  cwds: string[],
+  ns: NameSet,
+  hitPath: (p: string) => boolean,
+  globTargets: { exact: Iterable<string>; dirs: string[] },
+): boolean {
+  let t = w.text;
+  if (t.startsWith('-')) {
+    const eq = t.indexOf('=');
+    if (FILTER_OPT_RE.test(t) || eq < 0) return false;
+    t = t.slice(eq + 1);
+  }
+  if (t === '') return false;
+  if (!w.resolved) {
+    if (nameHit(t, ns, c.unknownCwd)) return true;
+    if (t.startsWith(UNRESOLVED)) return false;
+    t = t.replaceAll(UNRESOLVED, '\u0001');
+  } else if (c.unknownCwd && !isAbsolute(t) && nameHit(t, ns, false)) return true;
+  if (w.glob && globHit(t, cwds, globTargets.exact, globTargets.dirs)) return true;
+  if (isAbsolute(t)) return hitPath(t);
+  return cwds.some((d) => hitPath(`${d}/${t}`));
 }
 
 /**
@@ -645,12 +803,23 @@ function lockedWrite(
   if ([...(paths.locked ?? []), ...locked].some((d) => mentionsPath(cmd, d))) {
     return SCRIPTS_WRITE_REASON;
   }
-  const cwds = shellEffectiveCwds(cmd, input.cwd);
+  const sh = analyzeShell(cmd, input.cwd ?? process.cwd());
+  const cwds = sh.allCwds;
+  const sets = canonicalSets(paths);
+  const inLocked = (p: string): boolean => pathForms(p).some((f) => isUnder(f, locked));
   for (const tok of shellPathTokens(cmd)) {
     const exp = expandHome(tok);
-    const bases = isAbsolute(exp) || cwds.length === 0 ? [exp] : cwds.map((c) => `${c}/${exp}`);
-    if (bases.some((b) => pathForms(b).some((f) => isUnder(f, locked)))) {
+    const bases = isAbsolute(exp) ? [exp] : cwds.map((c) => `${c}/${exp}`);
+    if (bases.some(inLocked)) return SCRIPTS_WRITE_REASON;
+    if (sh.unknownCwd && !isAbsolute(exp) && nameHit(exp, sets.lockedNames, false)) {
       return SCRIPTS_WRITE_REASON;
+    }
+  }
+  for (const c of sh.commands) {
+    for (const w of c.words) {
+      if (shellWordHits(w, c, cwds, sets.lockedNames, inLocked, { exact: [], dirs: locked })) {
+        return SCRIPTS_WRITE_REASON;
+      }
     }
   }
   return null;
@@ -704,15 +873,25 @@ export function isProtectedAccess(
     const execMatch = ROBIN_SECRET_EXEC_RE.exec(trimmed);
     if (execMatch && EXEC_ENV_DUMP_RE.test(execMatch[1])) return PROTECTED_READ_REASON;
     if (SHELL_PRINT_READER_RE.test(cmd)) {
-      const cwds = shellEffectiveCwds(cmd, input.cwd);
+      const sh = analyzeShell(cmd, input.cwd ?? process.cwd());
+      const cwds = sh.allCwds;
+      const sets = canonicalSets(paths);
       for (const tok of shellPathTokens(cmd)) {
         const expanded = expandHome(tok);
-        if (isAbsolute(expanded) || cwds.length === 0) {
+        if (isAbsolute(expanded)) {
           if (isProtectedPath(expanded, paths)) return PROTECTED_READ_REASON;
         } else {
           for (const c of cwds) {
             if (isProtectedPath(`${c}/${expanded}`, paths)) return PROTECTED_READ_REASON;
           }
+          if (sh.unknownCwd && nameHit(expanded, sets.names, false)) return PROTECTED_READ_REASON;
+        }
+      }
+      const isProt = (p: string): boolean => isProtectedPath(p, paths);
+      const targets = { exact: sets.exact, dirs: sets.dirs };
+      for (const c of sh.commands) {
+        for (const w of c.words) {
+          if (shellWordHits(w, c, cwds, sets.names, isProt, targets)) return PROTECTED_READ_REASON;
         }
       }
       // Catch substring references to protected absolute paths inside inline scripts (e.g. `node -e "...vault.env..."`)
