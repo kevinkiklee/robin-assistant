@@ -582,9 +582,11 @@ export function sandboxDesired(
     if (GLOB_CHARS.test(p)) out.flagged.push(p);
     else out.deny.push(isDir ? `Read(/${p}/**)` : `Read(/${p})`);
   }
-  // Project env files: Read() rules only, so Claude's own Read/Grep/Glob skip
-  // them. Never denyRead: dev tools in sandboxed Bash must still load them.
-  out.deny.push(...PROJECT_ENV_READ_DENY);
+  // Project env files get NO Read() rule: Claude Code merges Read deny rules into
+  // the sandbox's read-deny, which would stop dev tools (next, prisma) in
+  // sandboxed Bash from loading them. The guard hook blocks the file tools
+  // instead. PROJECT_ENV_READ_DENY stays Robin-shaped so a re-install removes
+  // the rules an earlier version wrote.
   // Readable but never writable from a sandboxed command (it could empty it).
   out.denyWrite.push(...writeOnly);
   if (open) out.denyWrite.push(...OPEN_DENY_WRITE);
