@@ -53,7 +53,10 @@ test('daemon: start writes the private-scan host cache (hosts only)', async () =
   await startPromise.catch(() => {});
   delete process.env.ROBIN_FAKE_TUNNEL_URL; // loadEnvFile copied it in
   const cache = JSON.parse(
-    readFileSync(join(userData, 'state', 'runtime', 'private-scan-terms.json'), 'utf8'),
+    readFileSync(
+      join(userData, 'state', 'runtime', 'scan-terms', 'private-scan-terms.json'),
+      'utf8',
+    ),
   );
   assert.deepEqual(cache.hosts, ['relay.quillsite.test']);
 });

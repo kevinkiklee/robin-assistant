@@ -17,10 +17,12 @@ export function secretsPaths(userData: string): {
   /** Ownership record for `install --sandbox`; it drives settings rewrites, so it is protected. */
   sandboxRecord: string;
   /**
-   * private-scan's host cache (no values). Written only outside the sandbox;
-   * write-protected but readable, so a sandboxed scan can use it.
+   * private-scan's host cache (no values), inside `scanTermsDir`. Written only
+   * outside the sandbox; readable, so a sandboxed scan can use it.
    */
   scanTerms: string;
+  /** Holds the cache and its temp files: write-protected (guard + sandbox), readable. */
+  scanTermsDir: string;
 } {
   const secrets = join(userData, 'config', 'secrets');
   const runtime = join(userData, 'state', 'runtime');
@@ -36,7 +38,8 @@ export function secretsPaths(userData: string): {
     deliveries: join(runtime, 'secret-deliveries.json'),
     log: join(runtime, 'secret-log.jsonl'),
     sandboxRecord: join(runtime, 'secret-sandbox.json'),
-    scanTerms: join(runtime, 'private-scan-terms.json'),
+    scanTerms: join(runtime, 'scan-terms', 'private-scan-terms.json'),
+    scanTermsDir: join(runtime, 'scan-terms'),
   };
 }
 

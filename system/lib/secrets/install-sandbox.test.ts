@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { secretsHygieneInvariant } from '../../kernel/invariants/builtins/secrets-hygiene.ts';
 import { runSecretCommand } from '../../surfaces/cli/secret.ts';
@@ -367,17 +367,21 @@ test('doctor (secrets.hygiene) flags sandbox drift and repair fixes it', async (
 test('the private-scan host cache is write-protected but stays readable', () => {
   const f = fixture();
   const sp = secretsPaths(f.userData);
-  mkdirSync(join(f.userData, 'state', 'runtime'), { recursive: true });
+  mkdirSync(sp.scanTermsDir, { recursive: true });
   writeFileSync(sp.scanTerms, '{"version":1,"hosts":[]}\n');
   const pp = loadProtectedPaths(sp);
+  const dir = resolve(sp.scanTermsDir);
   const cache = resolve(sp.scanTerms);
-  assert.ok(pp.locked?.has(cache), 'locked');
-  assert.ok(pp.lockedReadable?.has(cache), 'marked readable');
-  assert.ok(!pp.exact.has(cache), 'not a read-protected file');
-  // Guard: every write tool and a shell write are refused; the Read tool is not.
+  assert.equal(dirname(cache), dir, 'the cache lives in its own dir');
+  assert.ok(pp.locked?.has(dir), 'locked');
+  assert.ok(pp.lockedReadable?.has(dir), 'marked readable');
+  assert.ok(!pp.exact.has(cache) && !pp.dirs.has(dir), 'not read-protected');
+  // Guard: every write tool and a shell write into the dir (the cache, or a
+  // planted temp file or symlink) are refused; the Read tool is not.
   for (const tool_input of [
     { file_path: sp.scanTerms, content: '{}' },
     { file_path: sp.scanTerms, old_string: '[]', new_string: '["x"]' },
+    { file_path: join(dir, '.private-scan-terms.json.tmp-1'), content: '' },
   ]) {
     for (const tool_name of ['Write', 'Edit']) {
       assert.equal(
@@ -387,16 +391,19 @@ test('the private-scan host cache is write-protected but stays readable', () => 
       );
     }
   }
-  const bash = { session_id: 's1', tool_name: 'Bash', tool_input: { command: `: > ${cache}` } };
-  assert.equal(isProtectedAccess(bash, pp), SCRIPTS_WRITE_REASON);
+  for (const command of [`: > ${cache}`, `ln -s /etc/hosts ${dir}/.x.tmp-1`]) {
+    const bash = { session_id: 's1', tool_name: 'Bash', tool_input: { command } };
+    assert.equal(isProtectedAccess(bash, pp), SCRIPTS_WRITE_REASON, command);
+  }
   const readCall = { session_id: 's1', tool_name: 'Read', tool_input: { file_path: cache } };
   assert.equal(isProtectedAccess(readCall, pp), null);
 
-  // Sandbox: denyWrite only — no denyRead entry and no Read() rule.
+  // Sandbox: the dir (cache and temp files) gets denyWrite only — no denyRead
+  // entry and no Read() rule.
   installSecretSandbox(opts(f));
   const s = read(f);
-  assert.ok(s.sandbox.filesystem.denyWrite.includes(cache));
-  assert.ok(!s.sandbox.filesystem.denyRead.includes(cache));
+  assert.ok(s.sandbox.filesystem.denyWrite.includes(dir));
+  assert.ok(!s.sandbox.filesystem.denyRead.some((p: string) => p.includes('scan-terms')));
   assert.ok(!s.permissions.deny.some((r: string) => r.includes('private-scan-terms')));
   // And it never counts as drift.
   assert.deepEqual(secretSandboxProblems({ home: f.home, userData: f.userData }), []);
@@ -438,7 +445,7 @@ test('the sidecar is protected: guard (exact + locked), denyRead, denyWrite, Rea
   // set; the write-only host cache is the one entry with no denyRead twin.
   assert.deepEqual(
     denyWrite
-      .filter((p) => !OPEN_DENY_WRITE.includes(p) && !p.endsWith('/private-scan-terms.json'))
+      .filter((p) => !OPEN_DENY_WRITE.includes(p) && !p.endsWith('/state/runtime/scan-terms'))
       .sort(),
     robinDenyRead.sort(),
   );

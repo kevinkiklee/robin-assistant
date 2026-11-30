@@ -5,11 +5,13 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { secretsPaths } from '../lib/secrets/store.ts';
@@ -221,7 +223,7 @@ test('private-scan: an unreadable secrets file falls back to the host cache', {
 }, () => {
   const { repo, ud, g } = fixture();
   unreadableEnv(ud);
-  mkdirSync(join(ud, 'state', 'runtime'), { recursive: true });
+  mkdirSync(dirname(scanTermsCachePath(ud)), { recursive: true });
   writeFileSync(
     scanTermsCachePath(ud),
     JSON.stringify({
@@ -248,7 +250,7 @@ test('private-scan: unreadable secrets file and no cache fails closed with the f
   assert.equal(r.code, 3);
   assert.match(r.out, /robin secret restart/);
   // A corrupt cache counts as missing.
-  mkdirSync(join(ud, 'state', 'runtime'), { recursive: true });
+  mkdirSync(dirname(scanTermsCachePath(ud)), { recursive: true });
   writeFileSync(scanTermsCachePath(ud), '{not json');
   assert.equal(scan(repo, ud, '--staged').code, 3);
 });
@@ -280,12 +282,71 @@ test('private-scan-terms: a sandboxed writer never replaces the cache with an em
   skip: !CAN_DENY,
 }, () => {
   const ud = mkdtempSync(join(tmpdir(), 'robin-pscan-cache-'));
-  mkdirSync(join(ud, 'state', 'runtime'), { recursive: true });
+  mkdirSync(dirname(scanTermsCachePath(ud)), { recursive: true });
   const good = JSON.stringify({ version: 1, hosts: ['relay.quillsite.test'] });
   writeFileSync(scanTermsCachePath(ud), good);
   unreadableEnv(ud);
   assert.throws(() => writeScanTermsCache(ud), /EACCES|EPERM/);
   assert.equal(readFileSync(scanTermsCachePath(ud), 'utf8'), good);
+});
+
+const CACHE_BODY = JSON.stringify({ version: 1, hosts: ['relay.quillsite.test'] });
+
+test('private-scan-terms: the cache and its temp files live in their own dir', () => {
+  const ud = mkdtempSync(join(tmpdir(), 'robin-pscan-cache-'));
+  const r = writeScanTermsCache(ud);
+  assert.equal(dirname(r.path), join(ud, 'state', 'runtime', 'scan-terms'));
+  assert.equal(dirname(r.path), secretsPaths(ud).scanTermsDir);
+  // The temp file was renamed away; nothing else is left behind.
+  assert.deepEqual(readdirSync(dirname(r.path)), ['private-scan-terms.json']);
+});
+
+test('private-scan-terms: the writer never follows a symlink', () => {
+  // The destination is a symlink: refused, and its target is untouched.
+  const ud = mkdtempSync(join(tmpdir(), 'robin-pscan-cache-'));
+  const victim = join(ud, 'victim.txt');
+  writeFileSync(victim, 'keep me\n');
+  mkdirSync(dirname(scanTermsCachePath(ud)), { recursive: true });
+  symlinkSync(victim, scanTermsCachePath(ud));
+  assert.throws(() => writeScanTermsCache(ud), /not a regular file/);
+  assert.equal(readFileSync(victim, 'utf8'), 'keep me\n');
+  assert.deepEqual(readdirSync(dirname(scanTermsCachePath(ud))), ['private-scan-terms.json']);
+  // The cache dir is a symlink to somewhere else: refused, nothing written there.
+  const ud2 = mkdtempSync(join(tmpdir(), 'robin-pscan-cache-'));
+  const elsewhere = mkdtempSync(join(tmpdir(), 'robin-pscan-elsewhere-'));
+  mkdirSync(join(ud2, 'state', 'runtime'), { recursive: true });
+  symlinkSync(elsewhere, dirname(scanTermsCachePath(ud2)));
+  assert.throws(() => writeScanTermsCache(ud2), /not a directory/);
+  assert.deepEqual(readdirSync(elsewhere), []);
+});
+
+test('private-scan-terms: the reader refuses a symlinked cache or cache dir', () => {
+  const ud = mkdtempSync(join(tmpdir(), 'robin-pscan-cache-'));
+  const real = join(ud, 'real.json');
+  writeFileSync(real, CACHE_BODY);
+  mkdirSync(dirname(scanTermsCachePath(ud)), { recursive: true });
+  symlinkSync(real, scanTermsCachePath(ud));
+  assert.equal(readScanTermsCache(ud), null);
+  const ud2 = mkdtempSync(join(tmpdir(), 'robin-pscan-cache-'));
+  const elsewhere = mkdtempSync(join(tmpdir(), 'robin-pscan-elsewhere-'));
+  writeFileSync(join(elsewhere, 'private-scan-terms.json'), CACHE_BODY);
+  mkdirSync(join(ud2, 'state', 'runtime'), { recursive: true });
+  symlinkSync(elsewhere, dirname(scanTermsCachePath(ud2)));
+  assert.equal(readScanTermsCache(ud2), null);
+});
+
+test('private-scan: a symlinked cache fails closed (exit 3)', { skip: !CAN_DENY }, () => {
+  const { repo, ud, g } = fixture();
+  unreadableEnv(ud);
+  const real = join(ud, 'real.json');
+  writeFileSync(real, CACHE_BODY);
+  mkdirSync(dirname(scanTermsCachePath(ud)), { recursive: true });
+  symlinkSync(real, scanTermsCachePath(ud));
+  writeFileSync(join(repo, 'f.ts'), 'clean\n');
+  g('add', 'f.ts');
+  const r = scan(repo, ud, '--staged');
+  assert.equal(r.code, 3, r.out);
+  assert.match(r.out, /robin secret restart/);
 });
 
 test('private-scan: citations of rewritten-away commits are refused; other hex passes', () => {
