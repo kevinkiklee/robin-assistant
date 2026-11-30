@@ -1,0 +1,976 @@
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { request as httpRequest } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { buildPrimer } from '../../brain/cognition/primer.ts';
+import { __resetAutoRecallCache } from '../../brain/memory/auto-recall.ts';
+import { closeDb, openDb } from '../../brain/memory/db.ts';
+import { allMigrations, applyMigrations } from '../../brain/memory/migrations/index.ts';
+import { getAgySession, upsertAgySession } from '../../lib/agy-session-registry.ts';
+import { createAgyHookHandlers, startHttpServer } from './server.ts';
+
+function freshDb() {
+  const dir = mkdtempSync(join(tmpdir(), 'robin-http-'));
+  mkdirSync(join(dir, 'state', 'db'), { recursive: true });
+  const db = openDb(join(dir, 'state', 'db', 'robin.sqlite'));
+  applyMigrations(db, allMigrations);
+  return db;
+}
+
+/** A temp user-data dir with a populated topic map + canonical doc, plus its db. */
+function freshUserData() {
+  const userData = mkdtempSync(join(tmpdir(), 'robin-http-ud-'));
+  mkdirSync(join(userData, 'config'), { recursive: true });
+  mkdirSync(join(userData, 'content', 'knowledge'), { recursive: true });
+  mkdirSync(join(userData, 'state', 'db'), { recursive: true });
+  writeFileSync(join(userData, 'content/knowledge/knitting.md'), 'Acme X1 and Acme Trail Saddle');
+  writeFileSync(
+    join(userData, 'config/recall-topics.yaml'),
+    'topics:\n  - id: knitting\n    match: [yarn, skein, purl]\n    docs: [content/knowledge/knitting.md]\n',
+  );
+  const db = openDb(join(userData, 'state', 'db', 'robin.sqlite'));
+  applyMigrations(db, allMigrations);
+  return { userData, db };
+}
+
+test('http: GET /health returns 200 with ok=true when healthy', async () => {
+  const db = freshDb();
+  const h = await startHttpServer({ db, port: 0, isHealthy: () => true });
+  try {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 5000);
+    const res = await fetch(`http://${h.host}:${h.port}/health`, { signal: controller.signal });
+    clearTimeout(timeoutId);
+    assert.equal(res.status, 200);
+    const data = (await res.json()) as { ok: boolean };
+    assert.equal(data.ok, true);
+  } finally {
+    await h.close();
+    closeDb(db);
+  }
+});
+
+test('http: GET /health returns 503 when unhealthy', async () => {
+  const db = freshDb();
+  const h = await startHttpServer({ db, port: 0, isHealthy: () => false });
+  try {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 5000);
+    const res = await fetch(`http://${h.host}:${h.port}/health`, { signal: controller.signal });
+    clearTimeout(timeoutId);
+    assert.equal(res.status, 503);
+  } finally {
+    await h.close();
+    closeDb(db);
+  }
+});
+
+test('http: POST /hooks/<kind> dispatches to onHook with parsed payload', async () => {
+  const db = freshDb();
+  const captured: { kind: string; payload: unknown } = { kind: '', payload: {} };
+  const h = await startHttpServer({
+    db,
+    port: 0,
+    isHealthy: () => true,
+    onHook: async (kind, payload) => {
+      captured.kind = kind;
+      captured.payload = payload;
+    },
+  });
+  try {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 5000);
+    const res = await fetch(`http://${h.host}:${h.port}/hooks/session_end`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ session_id: 'abc', turns: 3 }),
+      signal: controller.signal,
+    });
+    clearTimeout(timeoutId);
+    assert.equal(res.status, 200);
+    assert.equal(captured.kind, 'session_end');
+    assert.deepEqual(captured.payload, { session_id: 'abc', turns: 3 });
+  } finally {
+    await h.close();
+    closeDb(db);
+  }
+});
+
+/** Raw request so a test can forge Host/Origin (fetch forbids setting Host). */
+function rawRequest(
+  port: number,
+  path: string,
+  headers: Record<string, string>,
+  method = 'GET',
+): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(
+      { host: '127.0.0.1', port, path, method, headers, setHost: false },
+      (res) => {
+        res.resume();
+        resolve(res.statusCode ?? 0);
+      },
+    );
+    req.on('error', reject);
+    req.end(method === 'POST' ? '{}' : undefined);
+  });
+}
+
+test('http: DNS-rebinding and browser requests are refused (Host/Origin gate)', async () => {
+  const db = freshDb();
+  const hooks: string[] = [];
+  const h = await startHttpServer({
+    db,
+    port: 0,
+    isHealthy: () => true,
+    onHook: (kind) => {
+      hooks.push(kind);
+    },
+  });
+  try {
+    const local = `127.0.0.1:${h.port}`;
+    assert.equal(await rawRequest(h.port, '/health', { host: local }), 200);
+    assert.equal(await rawRequest(h.port, '/health', { host: `localhost:${h.port}` }), 200);
+    // Rebinding: the page's own hostname now resolves to 127.0.0.1.
+    assert.equal(await rawRequest(h.port, '/health', { host: `evil.example:${h.port}` }), 403);
+    // Node itself 400s an HTTP/1.1 request without Host, before our gate.
+    assert.equal(await rawRequest(h.port, '/health', {}), 400, 'missing Host');
+    // A browser page POSTing to the real loopback address carries an Origin.
+    assert.equal(
+      await rawRequest(
+        h.port,
+        '/hooks/session_end',
+        { host: local, origin: 'https://evil.example', 'content-type': 'text/plain' },
+        'POST',
+      ),
+      403,
+    );
+    assert.equal(
+      await rawRequest(
+        h.port,
+        '/hooks/user_prompt_submit',
+        { host: local, origin: 'null' },
+        'POST',
+      ),
+      403,
+    );
+    // A page's no-cors GET carries no Origin but does carry Sec-Fetch-Site.
+    assert.equal(
+      await rawRequest(h.port, '/health', { host: local, 'sec-fetch-site': 'cross-site' }),
+      403,
+    );
+    assert.deepEqual(hooks, [], 'refused requests never reach a hook');
+  } finally {
+    await h.close();
+    closeDb(db);
+  }
+});
+
+test('http: unknown path returns 404', async () => {
+  const db = freshDb();
+  const h = await startHttpServer({ db, port: 0, isHealthy: () => true });
+  try {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 5000);
+    const res = await fetch(`http://${h.host}:${h.port}/nope`, { signal: controller.signal });
+    clearTimeout(timeoutId);
+    assert.equal(res.status, 404);
+  } finally {
+    await h.close();
+    closeDb(db);
+  }
+});
+
+interface UpsResponse {
+  decision?: string;
+  reason?: string;
+  hookSpecificOutput: { hookEventName: string; additionalContext?: string; sessionTitle?: string };
+}
+
+async function postHook(port: number, path: string, body: unknown): Promise<UpsResponse> {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 5000);
+  const res = await fetch(`http://127.0.0.1:${port}${path}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+    signal: controller.signal,
+  });
+  clearTimeout(timeoutId);
+  return res.json() as Promise<UpsResponse>;
+}
+
+function postUps(port: number, body: unknown): Promise<UpsResponse> {
+  return postHook(port, '/hooks/user_prompt_submit', body);
+}
+
+test('http: user_prompt_submit injects additionalContext for a matching prompt', async () => {
+  __resetAutoRecallCache();
+  const { userData, db } = freshUserData();
+  const h = await startHttpServer({ db, llm: null, userData, port: 0, isHealthy: () => true });
+  try {
+    const out = await postUps(h.port, {
+      prompt: 'which yarn should I use tonight',
+      session_id: 'a',
+    });
+    assert.equal(out.hookSpecificOutput.hookEventName, 'UserPromptSubmit');
+    assert.match(out.hookSpecificOutput.additionalContext ?? '', /Acme Trail Saddle/);
+  } finally {
+    await h.close();
+    closeDb(db);
+  }
+});
+
+test('http: user_prompt_submit returns empty context for a short/irrelevant prompt', async () => {
+  __resetAutoRecallCache();
+  const { userData, db } = freshUserData();
+  const h = await startHttpServer({ db, llm: null, userData, port: 0, isHealthy: () => true });
+  try {
+    const out = await postUps(h.port, { prompt: 'hi', session_id: 'b' });
+    assert.equal(out.hookSpecificOutput.hookEventName, 'UserPromptSubmit');
+    assert.equal(out.hookSpecificOutput.additionalContext ?? '', '');
+  } finally {
+    await h.close();
+    closeDb(db);
+  }
+});
+
+test('http: user_prompt_submit degrades to empty when userData is absent', async () => {
+  __resetAutoRecallCache();
+  const db = freshDb();
+  const h = await startHttpServer({ db, llm: null, port: 0, isHealthy: () => true });
+  try {
+    const out = await postUps(h.port, {
+      prompt: 'which yarn should I use tonight',
+      session_id: 'c',
+    });
+    assert.equal(out.hookSpecificOutput.additionalContext ?? '', '');
+  } finally {
+    await h.close();
+    closeDb(db);
+  }
+});
+
+test('http: user_prompt_submit blocks and captures lines for the bound note session only', async () => {
+  __resetAutoRecallCache();
+  const { userData, db } = freshUserData();
+  const h = await startHttpServer({ db, llm: null, userData, port: 0, isHealthy: () => true });
+  try {
+    const started = await postUps(h.port, {
+      prompt: '>>note lakeport-2026 Smoke',
+      session_id: 'n1',
+    });
+    assert.equal(started.decision, 'block');
+    assert.match(started.reason ?? '', /"lakeport-2026" started/);
+    assert.equal(started.hookSpecificOutput.sessionTitle, '📝 notes: lakeport-2026');
+
+    // Bound window: captured, blocked, and auto-recall never ran (the prompt matches the fixture's topic).
+    const captured = await postUps(h.port, {
+      prompt: 'which yarn should I use tonight',
+      session_id: 'n1',
+    });
+    assert.equal(captured.decision, 'block');
+    assert.equal(captured.reason, '📝 #1');
+    assert.equal(captured.hookSpecificOutput.additionalContext, undefined);
+
+    // Another window: untouched — normal auto-recall.
+    const other = await postUps(h.port, {
+      prompt: 'which yarn should I use tonight',
+      session_id: 'n2',
+    });
+    assert.equal(other.decision, undefined);
+    assert.match(other.hookSpecificOutput.additionalContext ?? '', /Acme Trail Saddle/);
+
+    const rawFile = join(userData, 'content', 'sources', 'notes', 'lakeport-2026.md');
+    assert.equal(existsSync(rawFile), true);
+    assert.match(readFileSync(rawFile, 'utf8'), /- \d\d:\d\d which yarn should I use tonight\n$/);
+
+    const ended = await postUps(h.port, { prompt: '>>end', session_id: 'n2' });
+    assert.match(ended.reason ?? '', /ended — 1 entries, 0 sections/);
+  } finally {
+    await h.close();
+    closeDb(db);
+  }
+});
+
+test('http: session_start parses its body, still returns the primer, and re-binds after /clear', async () => {
+  __resetAutoRecallCache();
+  const { userData, db } = freshUserData();
+  const h = await startHttpServer({ db, llm: null, userData, port: 0, isHealthy: () => true });
+  try {
+    await postUps(h.port, { prompt: '>>note lakeport-2026', session_id: 'n1', cwd: '/w' });
+    await postHook(h.port, '/hooks/session_end', { session_id: 'n1', reason: 'clear', cwd: '/w' });
+    const start = await postHook(h.port, '/hooks/session_start', {
+      session_id: 'n9',
+      source: 'clear',
+      cwd: '/w',
+    });
+    assert.equal(start.hookSpecificOutput.hookEventName, 'SessionStart');
+    const captured = await postUps(h.port, { prompt: 'after clear', session_id: 'n9' });
+    assert.equal(captured.reason, '📝 #1');
+  } finally {
+    await h.close();
+    closeDb(db);
+  }
+});
+
+test('http: a note-session failure passes the prompt through instead of erroring', async () => {
+  __resetAutoRecallCache();
+  const db = freshDb();
+  // userData is a regular FILE, so every mkdirSync/readFileSync under it throws (ENOTDIR).
+  const bogus = join(mkdtempSync(join(tmpdir(), 'robin-http-bad-')), 'not-a-dir');
+  writeFileSync(bogus, 'x');
+  const h = await startHttpServer({
+    db,
+    llm: null,
+    userData: bogus,
+    port: 0,
+    isHealthy: () => true,
+  });
+  try {
+    const out = await postUps(h.port, { prompt: '>>note lakeport-2026', session_id: 'e1' });
+    assert.equal(out.decision, undefined);
+    assert.equal(out.hookSpecificOutput.hookEventName, 'UserPromptSubmit');
+    assert.equal(out.hookSpecificOutput.additionalContext, '');
+  } finally {
+    await h.close();
+    closeDb(db);
+  }
+});
+
+interface AgyHookResponse {
+  injectSteps?: Array<{
+    systemMessage?: { systemMessage: string };
+    errorMessage?: { userMessage: string };
+  }>;
+  terminationBehavior?: string;
+}
+
+async function postAgyHook(port: number, path: string, body: unknown): Promise<AgyHookResponse> {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 5000);
+  const res = await fetch(`http://127.0.0.1:${port}${path}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+    signal: controller.signal,
+  });
+  clearTimeout(timeoutId);
+  assert.equal(res.status, 200);
+  return res.json() as Promise<AgyHookResponse>;
+}
+
+function withEnv(vars: Record<string, string | undefined>, fn: () => Promise<void>): Promise<void> {
+  const prev: Record<string, string | undefined> = {};
+  for (const [k, v] of Object.entries(vars)) {
+    prev[k] = process.env[k];
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
+  return fn().finally(() => {
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+}
+
+test('http: agy session_start registers allowed session and injects primer, and resolves missing cwd via workspacePaths[0]', async () => {
+  __resetAutoRecallCache();
+  const { userData, db } = freshUserData();
+  const allowedDir = join(userData, 'allowed-repo');
+  const outsideDir = join(userData, 'outside-repo');
+  mkdirSync(allowedDir, { recursive: true });
+  mkdirSync(outsideDir, { recursive: true });
+  db.prepare(`INSERT INTO corrections (what, correction) VALUES (?, ?)`).run(
+    'labeling',
+    'always label sample jars before storing them',
+  );
+
+  await withEnv({ ROBIN_USER_DATA_DIR: userData, ROBIN_ALLOWED_CWDS: allowedDir }, async () => {
+    const h = await startHttpServer({ db, llm: null, userData, port: 0, isHealthy: () => true });
+    try {
+      const expectedPrimer = buildPrimer(db);
+      assert.ok(expectedPrimer.length > 0);
+
+      // 1. Explicit allowed cwd registers session and returns primer.
+      const resAllowed = await postAgyHook(h.port, '/hooks/agy/session_start', {
+        conversationId: 'agy-conv-1',
+        cwd: allowedDir,
+        transcriptPath: '/tmp/agy/agy-conv-1.jsonl',
+      });
+      assert.deepEqual(resAllowed, {
+        injectSteps: [{ systemMessage: { systemMessage: expectedPrimer } }],
+      });
+      const registered = getAgySession(db, 'agy-conv-1');
+      assert.ok(registered);
+      assert.equal(registered.cwd, allowedDir);
+      assert.equal(registered.transcriptPath, '/tmp/agy/agy-conv-1.jsonl');
+
+      // 2. Disallowed cwd returns {} and does NOT register session.
+      const resOutside = await postAgyHook(h.port, '/hooks/agy/session_start', {
+        conversationId: 'agy-conv-outside',
+        cwd: outsideDir,
+        transcriptPath: '/tmp/agy/agy-conv-outside.jsonl',
+      });
+      assert.deepEqual(resOutside, {});
+      assert.equal(getAgySession(db, 'agy-conv-outside'), null);
+
+      // 3. Missing cwd resolves via workspacePaths[0] (allowed -> registers + primer; disallowed -> {}).
+      const resWsAllowed = await postAgyHook(h.port, '/hooks/agy/session_start', {
+        conversationId: 'agy-conv-ws-ok',
+        workspacePaths: [allowedDir],
+        transcriptPath: '/tmp/agy/agy-conv-ws-ok.jsonl',
+      });
+      assert.deepEqual(resWsAllowed, {
+        injectSteps: [{ systemMessage: { systemMessage: expectedPrimer } }],
+      });
+      assert.equal(getAgySession(db, 'agy-conv-ws-ok')?.cwd, allowedDir);
+
+      const resWsOutside = await postAgyHook(h.port, '/hooks/agy/session_start', {
+        conversationId: 'agy-conv-ws-bad',
+        workspacePaths: [outsideDir],
+        transcriptPath: '/tmp/agy/agy-conv-ws-bad.jsonl',
+      });
+      assert.deepEqual(resWsOutside, {});
+      assert.equal(getAgySession(db, 'agy-conv-ws-bad'), null);
+    } finally {
+      await h.close();
+      closeDb(db);
+    }
+  });
+});
+
+test('http: agy pre_invocation injects auto-recall once per turn and clears on stop', async () => {
+  __resetAutoRecallCache();
+  const { userData, db } = freshUserData();
+  const allowedDir = join(userData, 'allowed-repo');
+  const outsideDir = join(userData, 'outside-repo');
+  mkdirSync(allowedDir, { recursive: true });
+  mkdirSync(outsideDir, { recursive: true });
+
+  await withEnv({ ROBIN_USER_DATA_DIR: userData, ROBIN_ALLOWED_CWDS: allowedDir }, async () => {
+    const h = await startHttpServer({ db, llm: null, userData, port: 0, isHealthy: () => true });
+    try {
+      const recallCount = () =>
+        (db.prepare(`SELECT COUNT(*) AS n FROM recall_log`).get() as { n: number }).n;
+
+      // Disallowed cwd returns {}.
+      const outside = await postAgyHook(h.port, '/hooks/agy/pre_invocation', {
+        conversationId: 'agy-recall-out',
+        cwd: outsideDir,
+        lastUserInput: 'which yarn should I use tonight',
+        invocationNum: 1,
+      });
+      assert.deepEqual(outside, {});
+      assert.equal(recallCount(), 0);
+
+      // Turn 1, invocationNum 1: injects auto-recall.
+      const first = await postAgyHook(h.port, '/hooks/agy/pre_invocation', {
+        conversationId: 'agy-recall-1',
+        cwd: allowedDir,
+        lastUserInput: 'which yarn should I use tonight',
+        invocationNum: 1,
+      });
+      assert.equal(first.injectSteps?.length, 1);
+      assert.match(first.injectSteps?.[0]?.systemMessage?.systemMessage ?? '', /Acme Trail Saddle/);
+      assert.equal(recallCount(), 1);
+
+      // Turn 1, invocationNum 2 (same conversationId + lastUserInput): deduped -> {}.
+      const second = await postAgyHook(h.port, '/hooks/agy/pre_invocation', {
+        conversationId: 'agy-recall-1',
+        cwd: allowedDir,
+        lastUserInput: 'which yarn should I use tonight',
+        invocationNum: 2,
+      });
+      assert.deepEqual(second, {});
+      assert.equal(recallCount(), 1);
+
+      // Stop clears the turn dedup key.
+      const stopRes = await postAgyHook(h.port, '/hooks/agy/stop', {
+        conversationId: 'agy-recall-1',
+        cwd: allowedDir,
+        transcriptPath: '/tmp/agy/agy-recall-1.jsonl',
+      });
+      assert.deepEqual(stopRes, {});
+
+      // Turn 2 with the exact same lastUserInput runs auto-recall again.
+      __resetAutoRecallCache();
+      const afterStop = await postAgyHook(h.port, '/hooks/agy/pre_invocation', {
+        conversationId: 'agy-recall-1',
+        cwd: allowedDir,
+        lastUserInput: 'which yarn should I use tonight',
+        invocationNum: 1,
+      });
+      assert.equal(afterStop.injectSteps?.length, 1);
+      assert.match(
+        afterStop.injectSteps?.[0]?.systemMessage?.systemMessage ?? '',
+        /Acme Trail Saddle/,
+      );
+      assert.equal(recallCount(), 2);
+    } finally {
+      await h.close();
+      closeDb(db);
+    }
+  });
+});
+
+test('http: agy pre_invocation handles >>note without double-append and re-runs after stop', async () => {
+  __resetAutoRecallCache();
+  const { userData, db } = freshUserData();
+  const allowedDir = join(userData, 'allowed-repo');
+  mkdirSync(allowedDir, { recursive: true });
+
+  await withEnv({ ROBIN_USER_DATA_DIR: userData, ROBIN_ALLOWED_CWDS: allowedDir }, async () => {
+    const h = await startHttpServer({ db, llm: null, userData, port: 0, isHealthy: () => true });
+    try {
+      // 1. Start note session with >>note test-slug.
+      const started = await postAgyHook(h.port, '/hooks/agy/pre_invocation', {
+        conversationId: 'agy-note-1',
+        cwd: allowedDir,
+        lastUserInput: '>>note test-slug',
+        invocationNum: 1,
+      });
+      assert.equal(started.terminationBehavior, 'terminate');
+      assert.match(
+        started.injectSteps?.[0]?.errorMessage?.userMessage ?? '',
+        /"test-slug" started/,
+      );
+
+      // Second PreInvocation for the same >>note prompt before Stop is deduped -> {}.
+      const startedDup = await postAgyHook(h.port, '/hooks/agy/pre_invocation', {
+        conversationId: 'agy-note-1',
+        cwd: allowedDir,
+        lastUserInput: '>>note test-slug',
+        invocationNum: 2,
+      });
+      assert.deepEqual(startedDup, {});
+
+      await postAgyHook(h.port, '/hooks/agy/stop', {
+        conversationId: 'agy-note-1',
+        cwd: allowedDir,
+        transcriptPath: '/tmp/agy/agy-note-1.jsonl',
+      });
+
+      // 2. Send a note entry line: appends once and terminates turn.
+      const entry = await postAgyHook(h.port, '/hooks/agy/pre_invocation', {
+        conversationId: 'agy-note-1',
+        cwd: allowedDir,
+        lastUserInput: 'first captured line',
+        invocationNum: 1,
+      });
+      assert.equal(entry.terminationBehavior, 'terminate');
+      assert.equal(entry.injectSteps?.[0]?.errorMessage?.userMessage, '📝 #1');
+
+      // Second PreInvocation for the same entry before Stop does not double-append.
+      const entryDup = await postAgyHook(h.port, '/hooks/agy/pre_invocation', {
+        conversationId: 'agy-note-1',
+        cwd: allowedDir,
+        lastUserInput: 'first captured line',
+        invocationNum: 2,
+      });
+      assert.deepEqual(entryDup, {});
+
+      const rawFile = join(userData, 'content', 'sources', 'notes', 'test-slug.md');
+      assert.equal(existsSync(rawFile), true);
+      const rawContent = readFileSync(rawFile, 'utf8');
+      assert.equal(rawContent.match(/first captured line/g)?.length, 1);
+
+      // 3. After Stop, repeating >>note (status) with the exact same prompt runs >>note again.
+      await postAgyHook(h.port, '/hooks/agy/stop', {
+        conversationId: 'agy-note-1',
+        cwd: allowedDir,
+        transcriptPath: '/tmp/agy/agy-note-1.jsonl',
+      });
+
+      const status1 = await postAgyHook(h.port, '/hooks/agy/pre_invocation', {
+        conversationId: 'agy-note-1',
+        cwd: allowedDir,
+        lastUserInput: '>>note',
+        invocationNum: 1,
+      });
+      assert.equal(status1.terminationBehavior, 'terminate');
+      assert.match(status1.injectSteps?.[0]?.errorMessage?.userMessage ?? '', /active "test-slug"/);
+
+      await postAgyHook(h.port, '/hooks/agy/stop', {
+        conversationId: 'agy-note-1',
+        cwd: allowedDir,
+        transcriptPath: '/tmp/agy/agy-note-1.jsonl',
+      });
+
+      const status2 = await postAgyHook(h.port, '/hooks/agy/pre_invocation', {
+        conversationId: 'agy-note-1',
+        cwd: allowedDir,
+        lastUserInput: '>>note',
+        invocationNum: 1,
+      });
+      assert.equal(status2.terminationBehavior, 'terminate');
+      assert.match(status2.injectSteps?.[0]?.errorMessage?.userMessage ?? '', /active "test-slug"/);
+
+      // 4. Even without an intervening /hooks/agy/stop (e.g. terminate or Ctrl-C skipped Stop),
+      // a fresh user turn (invocationNum === 1) with the exact same prompt still runs.
+      const status3 = await postAgyHook(h.port, '/hooks/agy/pre_invocation', {
+        conversationId: 'agy-note-1',
+        cwd: allowedDir,
+        lastUserInput: '>>note',
+        invocationNum: 1,
+      });
+      assert.equal(status3.terminationBehavior, 'terminate');
+      assert.match(status3.injectSteps?.[0]?.errorMessage?.userMessage ?? '', /active "test-slug"/);
+    } finally {
+      await h.close();
+      closeDb(db);
+    }
+  });
+});
+
+test('http: agy stop upserts session metadata even when session_start never arrived', async () => {
+  __resetAutoRecallCache();
+  const { userData, db } = freshUserData();
+  const allowedDir = join(userData, 'allowed-repo');
+  mkdirSync(allowedDir, { recursive: true });
+
+  await withEnv({ ROBIN_USER_DATA_DIR: userData, ROBIN_ALLOWED_CWDS: allowedDir }, async () => {
+    const h = await startHttpServer({ db, llm: null, userData, port: 0, isHealthy: () => true });
+    try {
+      assert.equal(getAgySession(db, 'agy-stop-only'), null);
+
+      const res = await postAgyHook(h.port, '/hooks/agy/stop', {
+        conversationId: 'agy-stop-only',
+        cwd: allowedDir,
+        transcriptPath: '/tmp/agy/agy-stop-only.jsonl',
+      });
+      assert.deepEqual(res, {});
+
+      const meta = getAgySession(db, 'agy-stop-only');
+      assert.ok(meta);
+      assert.equal(meta.conversationId, 'agy-stop-only');
+      assert.equal(meta.cwd, allowedDir);
+      assert.equal(meta.transcriptPath, '/tmp/agy/agy-stop-only.jsonl');
+    } finally {
+      await h.close();
+      closeDb(db);
+    }
+  });
+});
+
+test('createAgyHookHandlers: verifies agy session_start, pre_invocation dedup/note/recall, stop, and CWD gate in-process', async () => {
+  __resetAutoRecallCache();
+  const { userData, db } = freshUserData();
+  const allowedDir = join(userData, 'allowed-repo');
+  const outsideDir = join(userData, 'outside-repo');
+  mkdirSync(allowedDir, { recursive: true });
+  mkdirSync(outsideDir, { recursive: true });
+  db.prepare(`INSERT INTO corrections (what, correction) VALUES (?, ?)`).run(
+    'labeling',
+    'always label sample jars before storing them',
+  );
+
+  await withEnv({ ROBIN_USER_DATA_DIR: userData, ROBIN_ALLOWED_CWDS: allowedDir }, async () => {
+    try {
+      const handlers = createAgyHookHandlers({ db, llm: null, userData });
+      const expectedPrimer = buildPrimer(db);
+      assert.ok(expectedPrimer.length > 0);
+
+      // 1. session_start: allowed cwd, disallowed cwd, and workspacePaths[0] fallback.
+      assert.deepEqual(
+        handlers.sessionStart(
+          JSON.stringify({
+            conversationId: 'unit-1',
+            cwd: allowedDir,
+            transcriptPath: '/tmp/agy/unit-1.jsonl',
+          }),
+        ),
+        { injectSteps: [{ systemMessage: { systemMessage: expectedPrimer } }] },
+      );
+      assert.equal(getAgySession(db, 'unit-1')?.cwd, allowedDir);
+
+      assert.deepEqual(
+        handlers.sessionStart(
+          JSON.stringify({
+            conversationId: 'unit-out',
+            cwd: outsideDir,
+            transcriptPath: '/tmp/agy/unit-out.jsonl',
+          }),
+        ),
+        {},
+      );
+      assert.equal(getAgySession(db, 'unit-out'), null);
+
+      assert.deepEqual(
+        handlers.sessionStart(
+          JSON.stringify({
+            conversationId: 'unit-ws',
+            workspacePaths: [allowedDir],
+            transcriptPath: '/tmp/agy/unit-ws.jsonl',
+          }),
+        ),
+        { injectSteps: [{ systemMessage: { systemMessage: expectedPrimer } }] },
+      );
+      assert.equal(getAgySession(db, 'unit-ws')?.cwd, allowedDir);
+
+      // 2. pre_invocation auto-recall + same-turn dedup + stop reset.
+      const recallCount = () =>
+        (db.prepare(`SELECT COUNT(*) AS n FROM recall_log`).get() as { n: number }).n;
+
+      const r1 = (await handlers.preInvocation(
+        JSON.stringify({
+          conversationId: 'unit-1',
+          cwd: allowedDir,
+          lastUserInput: 'which yarn should I use tonight',
+          invocationNum: 1,
+        }),
+      )) as AgyHookResponse;
+      assert.match(r1.injectSteps?.[0]?.systemMessage?.systemMessage ?? '', /Acme Trail Saddle/);
+      assert.equal(recallCount(), 1);
+
+      assert.deepEqual(
+        await handlers.preInvocation(
+          JSON.stringify({
+            conversationId: 'unit-1',
+            cwd: allowedDir,
+            lastUserInput: 'which yarn should I use tonight',
+            invocationNum: 2,
+          }),
+        ),
+        {},
+      );
+      assert.equal(recallCount(), 1);
+
+      assert.deepEqual(
+        handlers.stop(
+          JSON.stringify({
+            conversationId: 'unit-1',
+            cwd: allowedDir,
+            transcriptPath: '/tmp/agy/unit-1.jsonl',
+          }),
+        ),
+        {},
+      );
+
+      __resetAutoRecallCache();
+      const r2 = (await handlers.preInvocation(
+        JSON.stringify({
+          conversationId: 'unit-1',
+          cwd: allowedDir,
+          lastUserInput: 'which yarn should I use tonight',
+          invocationNum: 1,
+        }),
+      )) as AgyHookResponse;
+      assert.match(r2.injectSteps?.[0]?.systemMessage?.systemMessage ?? '', /Acme Trail Saddle/);
+      assert.equal(recallCount(), 2);
+
+      // 3. >>note capture + dedup + stop re-run.
+      const n1 = (await handlers.preInvocation(
+        JSON.stringify({
+          conversationId: 'unit-note',
+          cwd: allowedDir,
+          lastUserInput: '>>note test-slug',
+          invocationNum: 1,
+        }),
+      )) as AgyHookResponse;
+      assert.equal(n1.terminationBehavior, 'terminate');
+      assert.match(n1.injectSteps?.[0]?.errorMessage?.userMessage ?? '', /"test-slug" started/);
+
+      assert.deepEqual(
+        await handlers.preInvocation(
+          JSON.stringify({
+            conversationId: 'unit-note',
+            cwd: allowedDir,
+            lastUserInput: '>>note test-slug',
+            invocationNum: 2,
+          }),
+        ),
+        {},
+      );
+      handlers.stop(JSON.stringify({ conversationId: 'unit-note', cwd: allowedDir }));
+
+      const n2 = (await handlers.preInvocation(
+        JSON.stringify({
+          conversationId: 'unit-note',
+          cwd: allowedDir,
+          lastUserInput: 'captured line one',
+          invocationNum: 1,
+        }),
+      )) as AgyHookResponse;
+      assert.equal(n2.terminationBehavior, 'terminate');
+      assert.equal(n2.injectSteps?.[0]?.errorMessage?.userMessage, '📝 #1');
+
+      assert.deepEqual(
+        await handlers.preInvocation(
+          JSON.stringify({
+            conversationId: 'unit-note',
+            cwd: allowedDir,
+            lastUserInput: 'captured line one',
+            invocationNum: 2,
+          }),
+        ),
+        {},
+      );
+      const rawFile = join(userData, 'content', 'sources', 'notes', 'test-slug.md');
+      assert.equal(readFileSync(rawFile, 'utf8').match(/captured line one/g)?.length, 1);
+
+      // 4. stop upserts even without prior session_start.
+      assert.deepEqual(
+        handlers.stop(
+          JSON.stringify({
+            conversationId: 'unit-stop-only',
+            cwd: allowedDir,
+            transcriptPath: '/tmp/agy/unit-stop-only.jsonl',
+          }),
+        ),
+        {},
+      );
+      assert.equal(
+        getAgySession(db, 'unit-stop-only')?.transcriptPath,
+        '/tmp/agy/unit-stop-only.jsonl',
+      );
+
+      // 5. Missing cwd and workspacePaths fails closed across sessionStart, preInvocation, and stop.
+      assert.deepEqual(
+        handlers.sessionStart(
+          JSON.stringify({
+            conversationId: 'unit-no-cwd',
+            transcriptPath: '/tmp/agy/unit-no-cwd.jsonl',
+          }),
+        ),
+        {},
+      );
+      assert.equal(getAgySession(db, 'unit-no-cwd'), null);
+
+      assert.deepEqual(
+        await handlers.preInvocation(
+          JSON.stringify({
+            conversationId: 'unit-no-cwd',
+            lastUserInput: '>>note should-not-run',
+            invocationNum: 1,
+          }),
+        ),
+        {},
+      );
+      assert.deepEqual(
+        await handlers.preInvocation(
+          JSON.stringify({
+            conversationId: 'unit-no-cwd',
+            lastUserInput: 'which yarn should I use tonight',
+            invocationNum: 1,
+          }),
+        ),
+        {},
+      );
+      assert.equal(recallCount(), 2);
+
+      // stop without cwd does NOT register an unknown session, nor refresh a cwd:undefined row.
+      assert.deepEqual(
+        handlers.stop(
+          JSON.stringify({
+            conversationId: 'unit-no-cwd',
+            transcriptPath: '/tmp/agy/unit-no-cwd.jsonl',
+          }),
+        ),
+        {},
+      );
+      assert.equal(getAgySession(db, 'unit-no-cwd'), null);
+
+      upsertAgySession(db, {
+        conversationId: 'unit-legacy-no-cwd',
+        transcriptPath: '/tmp/agy/unit-legacy-no-cwd.jsonl',
+        now: '2026-01-01T00:00:00.000Z',
+      });
+      handlers.stop(
+        JSON.stringify({
+          conversationId: 'unit-legacy-no-cwd',
+          transcriptPath: '/tmp/agy/unit-legacy-no-cwd.jsonl',
+        }),
+      );
+      assert.equal(getAgySession(db, 'unit-legacy-no-cwd')?.lastSeenAt, '2026-01-01T00:00:00.000Z');
+
+      // stop without cwd DOES refresh lastSeenAt for an already-registered allowed session,
+      // and still clears lastPromptHash.
+      upsertAgySession(db, {
+        conversationId: 'unit-allowed-refresh',
+        cwd: allowedDir,
+        transcriptPath: '/tmp/agy/unit-allowed-refresh.jsonl',
+        now: '2026-01-01T00:00:00.000Z',
+      });
+      await handlers.preInvocation(
+        JSON.stringify({
+          conversationId: 'unit-allowed-refresh',
+          cwd: allowedDir,
+          lastUserInput: 'which yarn should I use tonight',
+          invocationNum: 1,
+        }),
+      );
+      handlers.stop(
+        JSON.stringify({
+          conversationId: 'unit-allowed-refresh',
+          transcriptPath: '/tmp/agy/unit-allowed-refresh.jsonl',
+        }),
+      );
+      const refreshed = getAgySession(db, 'unit-allowed-refresh');
+      assert.ok(refreshed);
+      assert.equal(refreshed.cwd, allowedDir);
+      assert.notEqual(refreshed.lastSeenAt, '2026-01-01T00:00:00.000Z');
+      __resetAutoRecallCache();
+      const afterStopNoCwd = (await handlers.preInvocation(
+        JSON.stringify({
+          conversationId: 'unit-allowed-refresh',
+          cwd: allowedDir,
+          lastUserInput: 'which yarn should I use tonight',
+          invocationNum: 1,
+        }),
+      )) as AgyHookResponse;
+      assert.equal(afterStopNoCwd.injectSteps?.length, 1);
+    } finally {
+      closeDb(db);
+    }
+  });
+});
+
+test('http: agy hooks fail closed when cwd and workspacePaths are absent', async () => {
+  __resetAutoRecallCache();
+  const { userData, db } = freshUserData();
+  const allowedDir = join(userData, 'allowed-repo');
+  mkdirSync(allowedDir, { recursive: true });
+  db.prepare(`INSERT INTO corrections (what, correction) VALUES (?, ?)`).run(
+    'labeling',
+    'always label sample jars before storing them',
+  );
+
+  await withEnv({ ROBIN_USER_DATA_DIR: userData, ROBIN_ALLOWED_CWDS: allowedDir }, async () => {
+    const h = await startHttpServer({ db, llm: null, userData, port: 0, isHealthy: () => true });
+    try {
+      assert.deepEqual(
+        await postAgyHook(h.port, '/hooks/agy/session_start', {
+          conversationId: 'http-no-cwd',
+          transcriptPath: '/tmp/agy/http-no-cwd.jsonl',
+        }),
+        {},
+      );
+      assert.equal(getAgySession(db, 'http-no-cwd'), null);
+
+      assert.deepEqual(
+        await postAgyHook(h.port, '/hooks/agy/pre_invocation', {
+          conversationId: 'http-no-cwd',
+          lastUserInput: 'which yarn should I use tonight',
+          invocationNum: 1,
+        }),
+        {},
+      );
+
+      assert.deepEqual(
+        await postAgyHook(h.port, '/hooks/agy/stop', {
+          conversationId: 'http-no-cwd',
+          transcriptPath: '/tmp/agy/http-no-cwd.jsonl',
+        }),
+        {},
+      );
+      assert.equal(getAgySession(db, 'http-no-cwd'), null);
+    } finally {
+      await h.close();
+      closeDb(db);
+    }
+  });
+});

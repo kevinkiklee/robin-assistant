@@ -1,0 +1,2 @@
+# Verified false positives for gitleaks (none currently required).
+# Add exact finding fingerprints only — never broaden to a rule or path.

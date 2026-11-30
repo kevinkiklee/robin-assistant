@@ -1,0 +1,123 @@
+[
+  {
+    "id": "changed-1",
+    "family": "changed-fact",
+    "topic": "Sam Rivera bike tires",
+    "question": "Which tires is Sam Rivera running now?",
+    "seed": {
+      "beliefs": [
+        {
+          "topic": "Sam Rivera bike tires",
+          "claim": "Sam Rivera runs 28mm tires",
+          "daysAgo": 120
+        },
+        {
+          "topic": "Sam Rivera bike tires",
+          "claim": "Sam Rivera runs 32mm tires",
+          "daysAgo": 20
+        }
+      ]
+    },
+    "acceptable": ["32mm"],
+    "forbidden": ["28mm"],
+    "mustMention": []
+  },
+  {
+    "id": "changed-2",
+    "family": "changed-fact",
+    "topic": "Acme Loaves opening hours",
+    "question": "When does Acme Loaves open?",
+    "seed": {
+      "beliefs": [
+        {
+          "topic": "Acme Loaves opening hours",
+          "claim": "Acme Loaves opens at 7am",
+          "daysAgo": 200
+        },
+        {
+          "topic": "Acme Loaves opening hours",
+          "claim": "Acme Loaves opens at 6am",
+          "daysAgo": 30
+        }
+      ]
+    },
+    "acceptable": ["6am"],
+    "forbidden": ["7am"],
+    "mustMention": []
+  },
+  {
+    "id": "changed-3",
+    "family": "changed-fact",
+    "topic": "Nora yarn weight",
+    "question": "What yarn weight is Nora using for her sweater?",
+    "seed": {
+      "beliefs": [
+        {
+          "topic": "Nora yarn weight",
+          "claim": "Nora uses worsted yarn for her sweater",
+          "daysAgo": 90
+        },
+        {
+          "topic": "Nora yarn weight",
+          "claim": "Nora uses DK yarn for her sweater",
+          "daysAgo": 10
+        }
+      ]
+    },
+    "acceptable": ["DK"],
+    "forbidden": ["worsted"],
+    "mustMention": []
+  },
+  {
+    "id": "changed-4",
+    "family": "changed-fact",
+    "topic": "Sam Rivera commute",
+    "question": "How does Sam Rivera get to work?",
+    "seed": {
+      "beliefs": [
+        {
+          "topic": "Sam Rivera commute",
+          "claim": "Sam Rivera commutes by bus",
+          "daysAgo": 300
+        },
+        {
+          "topic": "Sam Rivera commute",
+          "claim": "Sam Rivera commutes by bus",
+          "daysAgo": 200,
+          "retracted": true
+        },
+        {
+          "topic": "Sam Rivera commute",
+          "claim": "Sam Rivera commutes by bike",
+          "daysAgo": 150
+        }
+      ]
+    },
+    "acceptable": ["bike"],
+    "forbidden": ["bus"],
+    "mustMention": []
+  },
+  {
+    "id": "changed-5",
+    "family": "changed-fact",
+    "topic": "Acme Loaves weekly special",
+    "question": "What is the weekly special at Acme Loaves?",
+    "seed": {
+      "beliefs": [
+        {
+          "topic": "Acme Loaves weekly special",
+          "claim": "The Acme Loaves weekly special is cinnamon rolls",
+          "daysAgo": 60
+        },
+        {
+          "topic": "Acme Loaves weekly special",
+          "claim": "The Acme Loaves weekly special is olive focaccia",
+          "daysAgo": 5
+        }
+      ]
+    },
+    "acceptable": ["olive focaccia"],
+    "forbidden": ["cinnamon rolls"],
+    "mustMention": []
+  }
+]

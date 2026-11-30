@@ -1,0 +1,681 @@
+// Blind-window policy (spec 6.3) + outside-window secret read/overwrite guard.
+// While a window is open on a tab that shows a key, the opening session may
+// only click, run pre-approved hashed scripts, press safe shortcuts, and focus,
+// navigate, or close that exact tab, look up tool schemas, and run `robin secret set|abort`.
+// Outside a blind window, direct reads and full-file overwrites of protected
+// secret files and shell clipboard reads (`pbpaste`) are blocked so clients
+// without PostToolUse output redaction (`agy`) cannot leak secrets.
+
+import { homedir } from 'node:os';
+import { basename, isAbsolute, join, resolve } from 'node:path';
+import { hashText } from '../clipboard.ts';
+import { ARM_TTL_MS, isExpired, type SecretWindow } from '../window.ts';
+import type { HookInput } from './io.ts';
+import { REDACTED } from './redact-policy.ts';
+
+export type GuardDecision =
+  | { decision: 'allow' }
+  | { decision: 'deny'; reason: string }
+  | { decision: 'allow'; recordArm: { tabId: number } };
+
+export interface ProtectedPaths {
+  /** Absolute paths of protected secret files (both logical and realpath). */
+  exact: Set<string>;
+  /** Absolute paths of protected secret directories (e.g. `user-data/config/secrets`). */
+  dirs: Set<string>;
+  /** True when dynamic lists (`secret-deliveries.json` / `redact-files.txt`) were unreadable. */
+  dynamicDegraded?: boolean;
+}
+
+export interface GuardContext {
+  /** SHA-256 of a `sourcePath` file verified by `guard.ts` to live inside `secret-scripts/`. */
+  verifiedScriptHash?: string;
+  /** `realpathSync` of the tool's target file path, computed by `guard.ts` for symlink defense. */
+  resolvedTargetPath?: string;
+  /** Dynamic + static protected secret paths loaded by `guard.ts`. */
+  protectedPaths?: ProtectedPaths;
+}
+
+// Two matches, split by direction. ALLOW decisions use the anchored form (the
+// real server, optionally plugin-namespaced), so a server merely named
+// `…claude-in-chrome__` gets nothing. DENY decisions use the substring, so any
+// lookalike is still kept off the window tab.
+const CHROME_ALLOW_RE = /^mcp__(?:plugin_[A-Za-z0-9_-]+_)?claude-in-chrome__([a-z_]+)$/;
+const DEVTOOLS_ALLOW_RE =
+  /^mcp__(?:plugin_(?:[A-Za-z0-9-]+_)+)?chrome-devtools__([a-z0-9]+(?:_[a-z0-9]+)*)$/;
+const DEVTOOLS_BARE_TOOLS = new Set([
+  'click',
+  'close_page',
+  'drag',
+  'emulate',
+  'evaluate_script',
+  'fill',
+  'fill_form',
+  'get_console_message',
+  'get_css_styles',
+  'get_network_request',
+  'handle_dialog',
+  'hover',
+  'lighthouse_audit',
+  'list_console_messages',
+  'list_network_requests',
+  'list_pages',
+  'navigate_page',
+  'new_page',
+  'performance_analyze_insight',
+  'performance_start_trace',
+  'performance_stop_trace',
+  'press_key',
+  'resize_page',
+  'screencast_start',
+  'screencast_stop',
+  'select_page',
+  'set_logpoints',
+  'take_heapsnapshot',
+  'take_screenshot',
+  'take_snapshot',
+  'type_text',
+  'upload_file',
+  'wait_for',
+]);
+const CHROME = 'claude-in-chrome__';
+const COMPUTER_USE = 'computer-use__';
+const ARM_RE = /^robin secret arm --tab (\d+)\s*$/;
+const SET_OR_ABORT_RE = /^robin secret (set|abort)(\s|$)/;
+const ABORT_RE = /^robin secret abort(\s|$)/;
+const ROBIN_SECRET_SAFE_CMD_RE =
+  /^robin\s+secret\s+(?:begin|arm|set|mint|check|abort|list|deliver|deliveries|restart|log|import|install|uninstall)(?:\s|$)/;
+const ROBIN_SECRET_EXEC_RE = /\brobin\s+secret\s+exec\s+[\s\S]*?\s--\s+([\s\S]+)/;
+const EXEC_ENV_DUMP_RE =
+  /\b(?:process\.env|os\.environ|ENV\[|printenv)\b|\b(?:sh|bash|zsh)\s+-[a-z]*c\b|\b(?:export|declare)\s*(?:-p\s*)?(?:$|[|;&])|\bset\s*(?:$|[|;&])/i;
+// Another session's abort, in any form (a tripwire like SCREEN_OR_CLIPBOARD_RE).
+const ANY_ABORT_RE = /robin\s+secret\s+abort/;
+const EDIT_TOOLS = new Set([
+  'Write',
+  'Edit',
+  'MultiEdit',
+  'NotebookEdit',
+  'write_file',
+  'edit_file',
+  'write_to_file',
+  'replace_file_content',
+  'multi_replace_file_content',
+]);
+const READ_TOOLS = new Set([
+  'Read',
+  'read_file',
+  'view_file',
+  'Grep',
+  'grep_search',
+  'NotebookRead',
+]);
+const OVERWRITE_TOOLS = new Set(['Write', 'write_file', 'write_to_file']);
+const AGY_SAFE_KEYS = new Set(['Enter', 'Space', 'Meta+c', 'Control+c', 'Escape']);
+const CLAUDE_SAFE_KEYS = new Set(['cmd+c', 'Return', 'space', 'Escape']);
+/** A window keeps restricting other sessions this long past its expiry. */
+export const RELEASE_GRACE_MS = 10 * 60_000;
+export const MARKER_EDIT_REASON = `This edit would write the redaction marker ${REDACTED} into a file; the original value was hidden from you. Leave that line unchanged.`;
+export const PROTECTED_READ_REASON =
+  'Direct read of a secret file is blocked. Use `robin secret list` or `robin secret check <path>` to inspect key names and fingerprints without exposing values.';
+export const PROTECTED_OVERWRITE_REASON =
+  'Full-file overwrite of a protected secret file is blocked (it would wipe saved keys). Use `robin secret set` or append-only writes (`Append: true`).';
+export const CLIPBOARD_READ_REASON =
+  'Reading the clipboard via shell is blocked to prevent leaking keys into context. Use `robin secret` instead.';
+// Superset of the brief's list: also refuses redirects, `$VAR`, subshells and
+// process substitution, and a CR that some shells treat as a separator.
+const SHELL_META_RE = /[;&|`$()<>\n\r]/;
+const BARE_ABORT_RE = /^robin secret abort\s*$/;
+// Other sessions' shell commands: a substring tripwire, best effort and NOT a
+// security boundary. Quoting (pb""paste), variables or a script file evade it.
+const SCREEN_OR_CLIPBOARD_RE = /pbpaste|clipboard|pasteboard|screencapture|osascript/i;
+const SHELL_CLIPBOARD_READ_RE = /\bpbpaste\b|osascript\b.*(?:the\s+clipboard|pbpaste)/i;
+const SHELL_PRINT_READER_RE =
+  /\b(?:cat|head|tail|less|more|grep|egrep|fgrep|rg|sed|awk|bat|strings|base64|xxd|od|hexdump|nl|cut|sort|uniq|rev|tac|dd|jq|tee)\b|\b(?:node|tsx|python3?|ruby|perl)\s+(?:-(?:e|p|c)|--(?:eval|print))\b/i;
+const SHELL_PRINTENV_RE =
+  /\bprintenv\b|(?:^|[;&|]\s*|--\s+)(?:\/[^\s]*\/)?env(?:\s*(?:$|[|;&>])|\s+-[0u])/i;
+const DEGRADED_BASENAME_RE = /^(?:\.env(?:\.|$).*|.*(?:secret|token).*)$/i;
+
+// claude-in-chrome tools that take no tab and return no page content.
+const TAB_AGNOSTIC = new Set([
+  'tabs_context_mcp',
+  'tabs_create_mcp',
+  'list_connected_browsers',
+  'select_browser',
+  'switch_browser',
+]);
+
+const ALLOW: GuardDecision = { decision: 'allow' };
+const deny = (reason: string): GuardDecision => ({ decision: 'deny', reason });
+
+function numericId(v: unknown): number | undefined {
+  if (typeof v === 'number' && Number.isFinite(v)) return v;
+  if (typeof v === 'string' && /^\d+$/.test(v)) return Number(v);
+  return undefined;
+}
+
+/** The tool input's tabId as a number; a digits-only string ("7") counts as 7. */
+export function tabOf(input: Record<string, unknown>): number | undefined {
+  return numericId(input.tabId);
+}
+
+/** The tool input's pageId as a number; a digits-only string ("7") counts as 7. */
+export function pageIdOf(input: Record<string, unknown>): number | undefined {
+  return numericId(input.pageId);
+}
+
+/** Bare tool name (`computer`) for the genuine claude-in-chrome server only; used to allow. */
+export function chromeToolNameForAllow(tool: string): string | undefined {
+  return CHROME_ALLOW_RE.exec(tool)?.[1];
+}
+
+/**
+ * Bare tool name (`close_page`, `click`, …) for `chrome-devtools` MCP calls
+ * (`mcp__chrome-devtools__<name>` or `mcp__plugin_<ns>_chrome-devtools__<name>`) and
+ * bare eager `chrome-devtools` tool names.
+ */
+export function devtoolsToolName(tool: string): string | undefined {
+  const m = DEVTOOLS_ALLOW_RE.exec(tool);
+  if (m) return m[1];
+  return DEVTOOLS_BARE_TOOLS.has(tool) ? tool : undefined;
+}
+
+/** Bare tool name for anything that looks like claude-in-chrome; used to deny. */
+function chromeToolNameForDeny(tool: string): string | undefined {
+  const i = tool.indexOf(CHROME);
+  return i < 0 ? undefined : tool.slice(i + CHROME.length);
+}
+
+/** C0 controls (U+0000–U+001F) or DEL. */
+function hasControlChar(s: string): boolean {
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c <= 0x1f || c === 0x7f) return true;
+  }
+  return false;
+}
+
+/**
+ * Navigation may only leave for a real web page; closing the tab is the exit.
+ * Browsers strip tabs/newlines and leading C0 controls before parsing a URL, so
+ * `java\tscript:` is still javascript:. Refuse any control char, then require a
+ * parsed http(s) URL (bare hosts, `back`/`forward`, data:, blob:, file:,
+ * view-source: all fail).
+ */
+function isWebUrl(url: unknown): boolean {
+  if (typeof url !== 'string' || hasControlChar(url)) return false;
+  try {
+    const { protocol } = new URL(url);
+    return protocol === 'http:' || protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function isShellTool(input: HookInput): boolean {
+  return input.tool_name === 'Bash' || input.tool_name === 'run_command';
+}
+
+function commandOf(input: HookInput): string | undefined {
+  const ti = input.tool_input;
+  const c =
+    input.tool_name === 'run_command'
+      ? ti.CommandLine
+      : input.tool_name === 'Bash'
+        ? ti.command
+        : (ti.command ?? ti.CommandLine);
+  return typeof c === 'string' ? c : undefined;
+}
+
+function isRobinSecretCommand(cmd: string | undefined, re: RegExp): boolean {
+  return cmd !== undefined && re.test(cmd) && !SHELL_META_RE.test(cmd);
+}
+
+function armTab(input: HookInput): number | undefined {
+  if (!isShellTool(input)) return undefined;
+  const m = ARM_RE.exec(commandOf(input) ?? '');
+  if (!m) return undefined;
+  const n = Number(m[1]);
+  return Number.isSafeInteger(n) ? n : undefined;
+}
+
+/**
+ * True for a shell `robin secret abort` with no arguments and no shell
+ * operators: the one call the guard lets through when it can't read the window
+ * (abort is what clears an unreadable window).
+ */
+export function isBareAbortCall(input: HookInput): boolean {
+  return isShellTool(input) && isRobinSecretCommand(commandOf(input), BARE_ABORT_RE);
+}
+
+/** True when the call is a shell `robin secret arm --tab <n>`. */
+export function isArmCall(input: HookInput): boolean {
+  return armTab(input) !== undefined;
+}
+
+function containsMarker(v: unknown): boolean {
+  if (typeof v === 'string') return v.includes(REDACTED);
+  if (typeof v !== 'object' || v === null) return false;
+  return (Array.isArray(v) ? v : Object.values(v)).some(containsMarker);
+}
+
+// Deny by default: a redacted value read back from a config or dotfile and
+// written over the real one is the failure this guards against, and config
+// formats are too many to list. Only code and doc files, which merely mention
+// the marker literal (this module, its tests, design notes), may carry it.
+const CODE_DOC_EXTS = new Set([
+  'ts',
+  'tsx',
+  'js',
+  'jsx',
+  'mjs',
+  'cjs',
+  'py',
+  'go',
+  'rs',
+  'rb',
+  'java',
+  'kt',
+  'swift',
+  'c',
+  'h',
+  'cc',
+  'cpp',
+  'cs',
+  'php',
+  'md',
+  'mdx',
+  'txt',
+  'html',
+  'css',
+  'scss',
+]);
+const SECRET_NAME_RE = /secret|credential|token/i;
+
+function isCodeOrDocTarget(path: unknown): boolean {
+  if (typeof path !== 'string') return false;
+  const lower = (path.split(/[\\/]/).pop() ?? '').toLowerCase();
+  const dot = lower.lastIndexOf('.');
+  if (dot <= 0 || !CODE_DOC_EXTS.has(lower.slice(dot + 1))) return false;
+  return !lower.startsWith('.env') && !SECRET_NAME_RE.test(lower);
+}
+
+/** Extracts the file/directory path argument from a read, grep, or write tool call. */
+export function targetPathOf(input: HookInput): string | undefined {
+  const ti = input.tool_input;
+  const raw =
+    input.tool_name === 'NotebookEdit' || input.tool_name === 'NotebookRead'
+      ? ti.notebook_path
+      : input.tool_name === 'write_file' ||
+          input.tool_name === 'edit_file' ||
+          input.tool_name === 'read_file'
+        ? ti.Path
+        : input.tool_name === 'view_file'
+          ? ti.AbsolutePath
+          : input.tool_name === 'grep_search'
+            ? ti.SearchPath
+            : input.tool_name === 'Grep'
+              ? ti.path
+              : input.tool_name === 'write_to_file' ||
+                  input.tool_name === 'replace_file_content' ||
+                  input.tool_name === 'multi_replace_file_content'
+                ? ti.TargetFile
+                : ti.file_path;
+  return typeof raw === 'string' && raw.length > 0 ? raw : undefined;
+}
+
+/**
+ * True for a file-edit tool whose input carries the redaction marker, unless its
+ * target (`file_path`, `notebook_path`, or `Path`) is a code or doc file.
+ */
+export function isMarkerEdit(input: HookInput): boolean {
+  if (!EDIT_TOOLS.has(input.tool_name) || !containsMarker(input.tool_input)) return false;
+  return !isCodeOrDocTarget(targetPathOf(input));
+}
+
+function expandHome(p: string): string {
+  if (p === '~') return homedir();
+  if (p.startsWith('~/')) return join(homedir(), p.slice(2));
+  return p;
+}
+
+function resolveMaybeRelative(p: string, cwd?: string): string {
+  const exp = expandHome(p);
+  if (isAbsolute(exp)) return resolve(exp);
+  return cwd ? resolve(cwd, exp) : resolve(exp);
+}
+
+function isProtectedPath(abs: string, paths: ProtectedPaths): boolean {
+  if (paths.exact.has(abs)) return true;
+  for (const exact of paths.exact) {
+    if (abs.startsWith(`${exact}.bak-`)) return true;
+  }
+  for (const d of paths.dirs) {
+    if (abs === d || abs.startsWith(`${d}/`)) return true;
+  }
+  if (paths.dynamicDegraded && DEGRADED_BASENAME_RE.test(basename(abs))) {
+    return true;
+  }
+  return false;
+}
+
+/** Extracts plausible path tokens from a shell command (including quoted literals inside inline scripts). */
+function shellPathTokens(cmd: string): string[] {
+  const out: string[] = [];
+  const matches = cmd.match(/"[^"]*"|'[^']*'|[^\s;&|<>]+/g) ?? [];
+  for (const raw of matches) {
+    let t = raw.trim();
+    const quoted = (t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'"));
+    if (quoted) {
+      t = t.slice(1, -1);
+      // Extract nested string literals from inline scripts (e.g. `node -e "fs.readFileSync('.env.local')"`).
+      for (const inner of t.matchAll(/'([^'\n]+)'|"([^"\n]+)"/g)) {
+        const lit = (inner[1] ?? inner[2] ?? '').trim();
+        if (lit) out.push(lit);
+      }
+    }
+    if (!t || t.startsWith('-')) {
+      const eq = t.indexOf('=');
+      if (eq > 0 && eq < t.length - 1) out.push(t.slice(eq + 1));
+      continue;
+    }
+    out.push(t);
+  }
+  return out;
+}
+
+/** Collects `input.cwd` plus any `cd <dir>` targets in a compound shell command. */
+function shellEffectiveCwds(cmd: string, baseCwd?: string): string[] {
+  const cwds: string[] = [];
+  let cur = baseCwd ? resolve(baseCwd) : undefined;
+  if (cur) cwds.push(cur);
+  const cdRe = /(?:^|[;&|]\s*)cd\s+(?:"([^"]+)"|'([^']+)'|([^\s;&|]+))/g;
+  for (const m of cmd.matchAll(cdRe)) {
+    const raw = m[1] ?? m[2] ?? m[3];
+    if (!raw) continue;
+    const exp = expandHome(raw);
+    cur = isAbsolute(exp) ? resolve(exp) : cur ? resolve(cur, exp) : resolve(exp);
+    cwds.push(cur);
+  }
+  return cwds;
+}
+
+/**
+ * Outside-window protection: blocks reading or destructively overwriting
+ * protected secret files and reading the clipboard via shell. Returns a deny
+ * reason or null when allowed.
+ */
+export function isProtectedAccess(
+  input: HookInput,
+  paths: ProtectedPaths,
+  resolvedTargetPath?: string,
+): string | null {
+  if (READ_TOOLS.has(input.tool_name)) {
+    const raw = targetPathOf(input);
+    const candidates: string[] = [];
+    if (raw) candidates.push(resolveMaybeRelative(raw, input.cwd));
+    else if ((input.tool_name === 'Grep' || input.tool_name === 'grep_search') && input.cwd) {
+      candidates.push(resolve(input.cwd));
+    }
+    if (resolvedTargetPath) candidates.push(resolvedTargetPath);
+    if (candidates.some((c) => isProtectedPath(c, paths))) {
+      return PROTECTED_READ_REASON;
+    }
+    return null;
+  }
+
+  if (OVERWRITE_TOOLS.has(input.tool_name)) {
+    if (input.tool_name === 'write_file' && input.tool_input.Append === true) return null;
+    const raw = targetPathOf(input);
+    const candidates: string[] = [];
+    if (raw) candidates.push(resolveMaybeRelative(raw, input.cwd));
+    if (resolvedTargetPath) candidates.push(resolvedTargetPath);
+    if (candidates.some((c) => isProtectedPath(c, paths))) {
+      return PROTECTED_OVERWRITE_REASON;
+    }
+    return null;
+  }
+
+  if (isShellTool(input)) {
+    const cmd = commandOf(input);
+    if (!cmd) return null;
+    const trimmed = cmd.trim();
+    if (isRobinSecretCommand(trimmed, ROBIN_SECRET_SAFE_CMD_RE)) return null;
+    if (SHELL_CLIPBOARD_READ_RE.test(cmd)) return CLIPBOARD_READ_REASON;
+    if (SHELL_PRINTENV_RE.test(cmd)) return PROTECTED_READ_REASON;
+    const execMatch = ROBIN_SECRET_EXEC_RE.exec(trimmed);
+    if (execMatch && EXEC_ENV_DUMP_RE.test(execMatch[1])) return PROTECTED_READ_REASON;
+    if (SHELL_PRINT_READER_RE.test(cmd)) {
+      const cwds = shellEffectiveCwds(cmd, input.cwd);
+      for (const tok of shellPathTokens(cmd)) {
+        const expanded = expandHome(tok);
+        if (isAbsolute(expanded)) {
+          if (isProtectedPath(resolve(expanded), paths)) return PROTECTED_READ_REASON;
+        } else if (cwds.length > 0) {
+          for (const c of cwds) {
+            if (isProtectedPath(resolve(c, expanded), paths)) return PROTECTED_READ_REASON;
+          }
+        } else if (isProtectedPath(resolve(expanded), paths)) {
+          return PROTECTED_READ_REASON;
+        }
+      }
+      // Catch substring references to protected absolute paths inside inline scripts (e.g. `node -e "...vault.env..."`)
+      for (const exact of paths.exact) {
+        if (cmd.includes(exact) || cmd.includes(basename(exact))) {
+          if (
+            cmd.includes(exact) ||
+            /(?:vault\.env|daemon\.env|config\/secrets\/\.env)/.test(cmd)
+          ) {
+            return PROTECTED_READ_REASON;
+          }
+        }
+      }
+      for (const d of paths.dirs) {
+        if (cmd.includes(d)) return PROTECTED_READ_REASON;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * When the window stops restricting other sessions (epoch ms): 10 min past its
+ * expiry whatever its status — an expired open window may still show the key
+ * (its agent died mid-flow), and a saved/aborted one until its tab closes. An
+ * unparseable expiry never releases.
+ */
+export function windowReleaseAt(win: SecretWindow): number {
+  const exp = new Date(win.expiresAt).getTime();
+  return Number.isNaN(exp) ? Number.POSITIVE_INFINITY : exp + RELEASE_GRACE_MS;
+}
+
+function pad2(n: number): string {
+  return String(n).padStart(2, '0');
+}
+
+/** Local HH:MM:SS. */
+function clock(ms: number): string {
+  if (!Number.isFinite(ms)) return 'an unknown time';
+  const d = new Date(ms);
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+}
+
+function agyEvaluateScriptAllowed(
+  ti: Record<string, unknown>,
+  win: SecretWindow,
+  ctx?: GuardContext,
+): boolean {
+  if (pageIdOf(ti) !== win.tabId) return false;
+  if (ti.filePath !== undefined && ti.filePath !== '') return false;
+  if (ti.args !== undefined && (!Array.isArray(ti.args) || ti.args.length > 0)) return false;
+  if (ti.dialogAction !== undefined && ti.dialogAction !== 'dismiss') return false;
+
+  const hasSourcePath = typeof ti.sourcePath === 'string' && ti.sourcePath.length > 0;
+  const hasFunction = typeof ti.function === 'string' && ti.function.length > 0;
+  if (hasSourcePath === hasFunction) return false;
+
+  if (hasSourcePath) {
+    if (ti.format !== undefined && ti.format !== 'function') return false;
+    return (
+      typeof ctx?.verifiedScriptHash === 'string' &&
+      win.scriptHashes.includes(ctx.verifiedScriptHash)
+    );
+  }
+  return win.scriptHashes.includes(hashText(ti.function as string));
+}
+
+function agyDevtoolsAllowed(
+  tool: string,
+  ti: Record<string, unknown>,
+  win: SecretWindow,
+  ctx?: GuardContext,
+): boolean {
+  const devtools = devtoolsToolName(tool);
+  if (devtools === undefined) return false;
+  if (pageIdOf(ti) !== win.tabId) return false;
+  switch (devtools) {
+    case 'close_page':
+      return true;
+    case 'select_page':
+      return true;
+    case 'navigate_page':
+      return (
+        (ti.type === undefined || ti.type === 'url') &&
+        !ti.initScript &&
+        !ti.includeSnapshot &&
+        isWebUrl(ti.url)
+      );
+    case 'click':
+      return !ti.includeSnapshot;
+    case 'press_key':
+      return !ti.includeSnapshot && typeof ti.key === 'string' && AGY_SAFE_KEYS.has(ti.key);
+    case 'evaluate_script':
+      return agyEvaluateScriptAllowed(ti, win, ctx);
+    default:
+      return false;
+  }
+}
+
+function sameSessionAllowed(input: HookInput, win: SecretWindow, ctx?: GuardContext): boolean {
+  const ti = input.tool_input;
+  if (input.tool_name === 'ToolSearch') return true;
+  if (isShellTool(input)) return isRobinSecretCommand(commandOf(input), SET_OR_ABORT_RE);
+  if (input.client === 'agy') return agyDevtoolsAllowed(input.tool_name, ti, win, ctx);
+  const chrome = chromeToolNameForAllow(input.tool_name);
+  if (chrome === undefined || tabOf(ti) !== win.tabId) return false;
+  switch (chrome) {
+    case 'computer':
+      if (ti.action === 'left_click') return true;
+      return ti.action === 'key' && typeof ti.text === 'string' && CLAUDE_SAFE_KEYS.has(ti.text);
+    case 'javascript_tool':
+      return typeof ti.text === 'string' && win.scriptHashes.includes(hashText(ti.text));
+    case 'tabs_close_mcp':
+      return true;
+    case 'navigate':
+      return isWebUrl(ti.url);
+    default:
+      return false;
+  }
+}
+
+function chromeTouchesWindowTab(tool: string, ti: Record<string, unknown>, tab: number): boolean {
+  if (tool === 'browser_batch') {
+    const actions = ti.actions;
+    if (!Array.isArray(actions)) return true;
+    return actions.some((a) => {
+      if (typeof a !== 'object' || a === null) return true;
+      const { name, input } = a as { name?: unknown; input?: unknown };
+      if (typeof name !== 'string') return true;
+      if (typeof input !== 'object' || input === null) return !TAB_AGNOSTIC.has(name);
+      return chromeTouchesWindowTab(name, input as Record<string, unknown>, tab);
+    });
+  }
+  if (TAB_AGNOSTIC.has(tool)) return false;
+  const t = tabOf(ti);
+  return t === undefined || t === tab;
+}
+
+function otherSessionDenied(input: HookInput, win: SecretWindow): boolean {
+  const tool = input.tool_name;
+  const chrome = chromeToolNameForDeny(tool);
+  if (chrome !== undefined) return chromeTouchesWindowTab(chrome, input.tool_input, win.tabId);
+  // Every computer-use tool can see the desktop (Chrome included) or the clipboard.
+  if (tool.includes(COMPUTER_USE)) return true;
+  // chrome-devtools-mcp addresses pages by its own index, not the tab id.
+  if (tool.includes('chrome-devtools') || devtoolsToolName(tool) !== undefined) return true;
+  const cmd = commandOf(input);
+  return cmd !== undefined && SCREEN_OR_CLIPBOARD_RE.test(cmd);
+}
+
+export function decideGuard(
+  input: HookInput,
+  win: SecretWindow | null,
+  now: Date,
+  ctx?: GuardContext,
+): GuardDecision {
+  if (isMarkerEdit(input)) return deny(MARKER_EDIT_REASON);
+  if (!win) {
+    const tabId = armTab(input);
+    if (tabId !== undefined) return { decision: 'allow', recordArm: { tabId } };
+    if (ctx?.protectedPaths) {
+      const blocked = isProtectedAccess(input, ctx.protectedPaths, ctx.resolvedTargetPath);
+      if (blocked) return deny(blocked);
+    }
+    return ALLOW;
+  }
+
+  if (input.session_id !== win.sessionId) {
+    const releaseAt = windowReleaseAt(win);
+    const released = now.getTime() >= releaseAt;
+    const cmd = isShellTool(input) ? commandOf(input) : undefined;
+    if (cmd !== undefined && ANY_ABORT_RE.test(cmd)) {
+      return released
+        ? ALLOW
+        : deny(`A secret window is open in another session; it expires at ${clock(releaseAt)}.`);
+    }
+    if (ctx?.protectedPaths) {
+      const blocked = isProtectedAccess(input, ctx.protectedPaths, ctx.resolvedTargetPath);
+      if (blocked) return deny(blocked);
+    }
+    if (released) return ALLOW;
+    return otherSessionDenied(input, win)
+      ? deny(
+          `Another session has a blind secret window open: the browser tab, screen and clipboard are off limits until it closes, or until ${clock(releaseAt)}; after that, \`robin secret abort\` clears it.`,
+        )
+      : ALLOW;
+  }
+
+  if (win.status === 'open' && isExpired(win, now)) {
+    return isShellTool(input) && isRobinSecretCommand(commandOf(input), ABORT_RE)
+      ? ALLOW
+      : deny(
+          `Secret window expired with no save. Run \`robin secret abort\`, then tell the operator a ${win.provider} key may be live and unsaved.`,
+        );
+  }
+
+  if (sameSessionAllowed(input, win, ctx)) return ALLOW;
+  const allowed =
+    input.client === 'agy'
+      ? `Allowed now (pageId ${win.tabId}): select_page, click (no snapshot), approved evaluate_script, press_key (Enter/Space/Meta+c/Escape), close_page or navigate_page (http/https), and \`robin secret set …\` / \`robin secret abort\`.`
+      : 'Allowed now: left_click, safe keys (cmd+c/Return/space/Escape), approved scripts, tabs_close_mcp or navigate on that tab, ToolSearch, and `robin secret set …` / `robin secret abort` (no shell operators).';
+  const closeHint = input.client === 'agy' ? 'close_page' : 'tabs_close_mcp';
+  return deny(
+    win.status === 'open'
+      ? `A blind secret window is open on tab ${win.tabId}. ${allowed}`
+      : `The secret window on tab ${win.tabId} is ${win.status}; close that tab with ${closeHint} to end it. If the tab is already gone, run \`robin secret abort\`. ${allowed}`,
+  );
+}
+
+export const ARM_BUSY_REASON = 'Another session is arming a secret window; wait 10 s and retry.';
+
+/**
+ * Whether an existing arm-session record blocks `sessionId` from arming: it does
+ * when another session wrote it within the arm TTL. A record that is stale,
+ * future-dated, unreadable or our own may be overwritten.
+ */
+export function armBlocked(existing: unknown, sessionId: string, now: Date): boolean {
+  if (typeof existing !== 'object' || existing === null) return false;
+  const { sessionId: owner, at } = existing as { sessionId?: unknown; at?: unknown };
+  if (typeof owner !== 'string' || owner === sessionId || typeof at !== 'string') return false;
+  const age = now.getTime() - new Date(at).getTime();
+  return Number.isFinite(age) && age >= 0 && age <= ARM_TTL_MS;
+}

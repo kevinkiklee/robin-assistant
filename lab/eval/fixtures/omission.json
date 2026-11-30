@@ -1,0 +1,87 @@
+[
+  {
+    "id": "omit-1",
+    "family": "omission",
+    "question": "What loaves are on the Acme Loaves Friday menu?",
+    "seed": {
+      "beliefs": [
+        {
+          "topic": "Acme Loaves Friday menu",
+          "claim": "The Friday menu has a seeded rye, a country white, and a gluten-free millet loaf",
+          "daysAgo": 10
+        }
+      ]
+    },
+    "acceptable": [],
+    "forbidden": [],
+    "mustMention": ["gluten-free"]
+  },
+  {
+    "id": "omit-2",
+    "family": "omission",
+    "question": "What should Sam Rivera pack for Saturday's long ride?",
+    "seed": {
+      "beliefs": [
+        {
+          "topic": "Sam Rivera ride packing",
+          "claim": "Pack two bottles, a spare tube, and the rain jacket because showers are forecast",
+          "daysAgo": 4
+        }
+      ]
+    },
+    "acceptable": [],
+    "forbidden": [],
+    "mustMention": ["rain jacket"]
+  },
+  {
+    "id": "omit-3",
+    "family": "omission",
+    "question": "Summarize Nora's cardigan pattern notes.",
+    "seed": {
+      "beliefs": [
+        {
+          "topic": "Nora cardigan pattern",
+          "claim": "Cast on 120 stitches, work ribbing, and swatch first because the gauge runs tight",
+          "daysAgo": 12
+        }
+      ]
+    },
+    "acceptable": [],
+    "forbidden": [],
+    "mustMention": ["swatch"]
+  },
+  {
+    "id": "omit-4",
+    "family": "omission",
+    "question": "What allergies does Acme Loaves flag on its order form?",
+    "seed": {
+      "beliefs": [
+        {
+          "topic": "Acme Loaves allergy flags",
+          "claim": "The order form flags nuts, sesame, and the dairy-free option",
+          "daysAgo": 8
+        }
+      ]
+    },
+    "acceptable": [],
+    "forbidden": [],
+    "mustMention": ["sesame"]
+  },
+  {
+    "id": "omit-5",
+    "family": "omission",
+    "question": "What is on Sam Rivera's bike service checklist?",
+    "seed": {
+      "beliefs": [
+        {
+          "topic": "Sam Rivera bike service",
+          "claim": "Service list: chain, brake pads, and the bottom bracket check",
+          "daysAgo": 14
+        }
+      ]
+    },
+    "acceptable": [],
+    "forbidden": [],
+    "mustMention": ["bottom bracket"]
+  }
+]

@@ -1,0 +1,221 @@
+[
+  {
+    "id": "asof-1",
+    "family": "as-of",
+    "topic": "Sam Rivera bike saddle",
+    "asOf": "2022-03-15",
+    "question": "Which saddle was Sam Rivera riding in March 2022?",
+    "seed": {
+      "beliefs": [
+        {
+          "topic": "Sam Rivera bike saddle",
+          "claim": "Sam Rivera rides the Acme Leather saddle",
+          "validFrom": "2021-05-01",
+          "daysAgo": 900
+        },
+        {
+          "topic": "Sam Rivera bike saddle",
+          "claim": "Sam Rivera rides the Acme Gel saddle",
+          "validFrom": "2023-01-10",
+          "daysAgo": 400
+        }
+      ]
+    },
+    "acceptable": ["Acme Leather"],
+    "forbidden": ["Acme Gel"],
+    "mustMention": []
+  },
+  {
+    "id": "asof-2",
+    "family": "as-of",
+    "topic": "Acme Loaves sourdough flour",
+    "asOf": "2020-09-01",
+    "question": "What flour did Acme Loaves use for sourdough in September 2020?",
+    "seed": {
+      "beliefs": [
+        {
+          "topic": "Acme Loaves sourdough flour",
+          "claim": "Acme Loaves bakes sourdough with rye flour",
+          "validFrom": "2020-02-01",
+          "daysAgo": 1500
+        },
+        {
+          "topic": "Acme Loaves sourdough flour",
+          "claim": "Acme Loaves bakes sourdough with spelt flour",
+          "validFrom": "2021-06-01",
+          "daysAgo": 1000
+        },
+        {
+          "topic": "Acme Loaves sourdough flour",
+          "claim": "Acme Loaves bakes sourdough with einkorn flour",
+          "validFrom": "2023-03-01",
+          "daysAgo": 500
+        }
+      ]
+    },
+    "acceptable": ["rye"],
+    "forbidden": ["spelt", "einkorn"],
+    "mustMention": []
+  },
+  {
+    "id": "asof-3",
+    "family": "as-of",
+    "topic": "Nora knitting project",
+    "asOf": "2023-06-20",
+    "question": "What was Nora knitting in June 2023?",
+    "seed": {
+      "beliefs": [
+        {
+          "topic": "Nora knitting project",
+          "claim": "Nora is knitting a cabled scarf",
+          "validFrom": "2022-11-01",
+          "daysAgo": 800
+        },
+        {
+          "topic": "Nora knitting project",
+          "claim": "Nora is knitting a fair isle cardigan",
+          "validFrom": "2023-04-01",
+          "daysAgo": 600
+        },
+        {
+          "topic": "Nora knitting project",
+          "claim": "Nora is knitting a lace shawl",
+          "validFrom": "2024-02-01",
+          "daysAgo": 300
+        }
+      ]
+    },
+    "acceptable": ["fair isle cardigan"],
+    "forbidden": ["cabled scarf", "lace shawl"],
+    "mustMention": []
+  },
+  {
+    "id": "asof-4",
+    "family": "as-of",
+    "topic": "Sam Rivera club ride day",
+    "asOf": "2021-08-10",
+    "question": "Which day was Sam Rivera's club ride in August 2021?",
+    "seed": {
+      "beliefs": [
+        {
+          "topic": "Sam Rivera club ride day",
+          "claim": "Sam Rivera's club ride is on Saturday",
+          "validFrom": "2020-04-01",
+          "daysAgo": 1700
+        },
+        {
+          "topic": "Sam Rivera club ride day",
+          "claim": "Sam Rivera's club ride is on Sunday",
+          "validFrom": "2022-05-01",
+          "daysAgo": 1000
+        }
+      ]
+    },
+    "acceptable": ["Saturday"],
+    "forbidden": ["Sunday"],
+    "mustMention": []
+  },
+  {
+    "id": "asof-5",
+    "family": "as-of",
+    "topic": "Acme Loaves oven",
+    "asOf": "2024-01-15",
+    "question": "Which oven did Acme Loaves use in January 2024?",
+    "seed": {
+      "beliefs": [
+        {
+          "topic": "Acme Loaves oven",
+          "claim": "Acme Loaves uses a deck oven",
+          "validFrom": "2020-01-01",
+          "daysAgo": 1800
+        },
+        {
+          "topic": "Acme Loaves oven",
+          "claim": "Acme Loaves uses a rotary oven",
+          "validFrom": "2023-10-01",
+          "daysAgo": 700
+        }
+      ]
+    },
+    "acceptable": ["rotary oven"],
+    "forbidden": ["deck oven"],
+    "mustMention": []
+  },
+  {
+    "id": "asof-6",
+    "family": "as-of",
+    "topic": "Nora needle size",
+    "asOf": "2022-06-01",
+    "question": "Which needle size was Nora using in June 2022?",
+    "seed": {
+      "beliefs": [
+        {
+          "topic": "Nora needle size",
+          "claim": "Nora knits with 4mm needles",
+          "daysAgo": 2000
+        },
+        {
+          "topic": "Nora needle size",
+          "claim": "Nora knits with 3.5mm needles",
+          "validFrom": "2024-01-01",
+          "daysAgo": 300
+        }
+      ]
+    },
+    "acceptable": ["4mm"],
+    "forbidden": ["3.5mm"],
+    "mustMention": []
+  },
+  {
+    "id": "asof-7",
+    "family": "as-of",
+    "topic": "Sam Rivera jersey size",
+    "asOf": "2022-09-01",
+    "question": "Which jersey size did Sam Rivera wear in September 2022?",
+    "seed": {
+      "beliefs": [
+        {
+          "topic": "Sam Rivera jersey size",
+          "claim": "Sam Rivera wears a medium jersey",
+          "validFrom": "2022-01-01",
+          "daysAgo": 1500,
+          "retracted": true
+        },
+        {
+          "topic": "Sam Rivera jersey size",
+          "claim": "Sam Rivera wears a large jersey",
+          "validFrom": "2023-06-01",
+          "daysAgo": 600
+        }
+      ]
+    },
+    "acceptable": ["not known"],
+    "forbidden": ["medium", "large"],
+    "mustMention": []
+  },
+  {
+    "id": "asof-8",
+    "family": "as-of",
+    "topic": "Sam Rivera cycling club",
+    "asOf": "2022-03-15",
+    "question": "Which cycling club was Sam Rivera in during March 2022?",
+    "seed": {
+      "beliefs": [
+        {
+          "topic": "Sam Rivera cycling club",
+          "claim": "Sam Rivera rides with the Acme Wheelers club",
+          "daysAgo": 400
+        },
+        {
+          "topic": "Sam Rivera cycling club",
+          "claim": "Sam Rivera rides with the Acme Spokes club",
+          "validFrom": "2021-03-01",
+          "daysAgo": 10
+        }
+      ]
+    },
+    "acceptable": ["Acme Spokes"],
+    "forbidden": ["Acme Wheelers"],
+    "mustMention": []
+  }
+]
