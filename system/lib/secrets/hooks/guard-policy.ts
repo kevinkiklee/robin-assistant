@@ -874,8 +874,11 @@ function shellWordHits(
   }
   if (t === '') return false;
   if (!w.resolved) {
-    // The literal parts, wherever they sit, are matched against protected names.
-    if (nameHit(t, ns, true)) return true;
+    // The literal parts are matched against protected names: all of them when the
+    // cwd is unknown, else from the first unresolved segment on (the literal
+    // prefix before it is a known path, checked as one below).
+    const from = c.unknownCwd ? 0 : t.lastIndexOf('/', t.indexOf(UNRESOLVED)) + 1;
+    if (nameHit(t.slice(from), ns, true)) return true;
     if (t.startsWith(UNRESOLVED)) return false;
     if (isAbsolute(t) && unresolvedHit(t, globTargets)) return true;
     t = t.replaceAll(UNRESOLVED, '\u0001');
@@ -975,20 +978,66 @@ function searchRootReason(root: string, paths: ProtectedPaths): string | null {
   return leak ? recursiveSearchReason(leak) : null;
 }
 
+const MAX_BRACE_EXPANSIONS = 256;
+
 /**
- * The folder a Glob pattern searches: `base` plus the pattern's literal
- * leading segments (`system/**` searches `system`). A `..` after a wildcard
- * could climb anywhere, so that searches `/`.
+ * `{a,b}` alternatives expanded (nested too), as bash and the Glob tool do.
+ * Null past MAX_BRACE_EXPANSIONS.
  */
-function globRoot(pattern: string, base: string): string {
-  const abs = isAbsolute(pattern);
-  const segs = (abs ? pattern.slice(1) : pattern).split('/');
-  const k = segs.findIndex((x) => GLOB_CHAR_RE.test(x));
-  const lit = k < 0 ? segs.slice(0, -1) : segs.slice(0, k);
-  if (k >= 0 && segs.slice(k).includes('..')) return '/';
-  const prefix = lit.join('/');
-  if (abs) return `/${prefix}`;
-  return prefix ? `${base}/${prefix}` : base;
+function expandBraces(
+  p: string,
+  out: string[] = [],
+  budget = { n: MAX_BRACE_EXPANSIONS },
+): string[] | null {
+  for (let i = 0; i < p.length; i++) {
+    if (p[i] === '\\') {
+      i++;
+      continue;
+    }
+    if (p[i] !== '{') continue;
+    let d = 0;
+    let j = i;
+    const cuts = [i];
+    for (; j < p.length; j++) {
+      if (p[j] === '\\') j++;
+      else if (p[j] === '{') d++;
+      else if (p[j] === '}' && --d === 0) break;
+      else if (p[j] === ',' && d === 1) cuts.push(j);
+    }
+    if (j >= p.length || cuts.length === 1) continue; // not an alternation: literal
+    cuts.push(j);
+    for (let k = 0; k + 1 < cuts.length; k++) {
+      const alt = `${p.slice(0, i)}${p.slice(cuts[k] + 1, cuts[k + 1])}${p.slice(j + 1)}`;
+      if (expandBraces(alt, out, budget) === null) return null;
+    }
+    return out;
+  }
+  if (--budget.n < 0) return null;
+  out.push(p);
+  return out;
+}
+
+/**
+ * The folders a Glob pattern searches: braces expanded, then `base` plus each
+ * expansion's literal leading segments (`system/**` searches `system`). A `..`
+ * anywhere after the first wildcard could climb anywhere, so that searches `/`.
+ */
+function globRoots(pattern: string, base: string): string[] {
+  const first = pattern.search(GLOB_CHAR_RE);
+  if (first >= 0 && pattern.slice(first).includes('..')) return ['/'];
+  const expanded = expandBraces(pattern);
+  if (expanded === null) return ['/'];
+  return expanded.map((p) => {
+    const abs = isAbsolute(p);
+    const body = abs ? p.slice(1) : p;
+    const g = body.search(GLOB_CHAR_RE);
+    if (g >= 0 && body.slice(g).includes('..')) return '/';
+    const segs = (g < 0 ? body : body.slice(0, g)).split('/');
+    // The segment holding the first wildcard (or the last, the file name) is not a folder.
+    const prefix = segs.slice(0, -1).join('/');
+    if (abs) return `/${prefix}`;
+    return prefix ? `${base}/${prefix}` : base;
+  });
 }
 
 const DOT: ShellWord = { text: '.', resolved: true, glob: false };
@@ -1187,10 +1236,11 @@ export function isProtectedAccess(
       typeof ti.path === 'string' && ti.path !== '' ? ti.path : (input.cwd ?? process.cwd()),
       input.cwd,
     );
-    return searchRootReason(
-      globRoot(typeof ti.pattern === 'string' ? ti.pattern : '', base),
-      paths,
-    );
+    for (const root of globRoots(typeof ti.pattern === 'string' ? ti.pattern : '', base)) {
+      const reason = searchRootReason(root, paths);
+      if (reason) return reason;
+    }
+    return null;
   }
 
   if (OVERWRITE_TOOLS.has(input.tool_name)) {

@@ -283,3 +283,19 @@ test('Glob tool: a search root that is or contains a protected path is denied', 
     allow(tool('Glob', ti, main), paths);
   }
 });
+
+test('Glob tool: brace patterns are expanded before the search root is worked out', () => {
+  const { main, paths } = fakeTree();
+  for (const pattern of [
+    'system/{..,x}/../user-data/config/secrets/*',
+    'system/{..,x}/user-data/config/*',
+    'system/.{.,}/user-data/config/*',
+    'system/x{/../..,}/user-data/*',
+    'system/*{..}/user-data/*',
+  ]) {
+    deny(tool('Glob', { pattern }, main), paths);
+  }
+  for (const pattern of ['system/**/*.ts', 'system/**/*.{ts,tsx}', 'lab/{a,b}/*.md']) {
+    allow(tool('Glob', { pattern }, main), paths);
+  }
+});

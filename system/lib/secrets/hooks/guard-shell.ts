@@ -55,6 +55,9 @@ const KEYWORDS = new Set([
   '}',
 ]);
 const NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const ARRAY_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=$/;
+// A zsh glob group body that runs code: a substitution, an `e` qualifier, a `+fn` qualifier.
+const GROUP_RUNS_CODE_RE = /\$\(|`|[<>]\(|e[:'"]|\+/;
 const MAX_DEPTH = 8;
 
 /** Lexes `src` into commands, pushing the commands of nested substitutions too (before their parent). */
@@ -265,7 +268,6 @@ function lexInto(
         endCmd('pipe');
       }
     } else if (c === '(' && inWord) {
-      // zsh glob group / qualifier mid-word (`.e(nv|x)`): part of the word, a wildcard.
       let d = 0;
       let j = i;
       for (; j < src.length; j++) {
@@ -273,8 +275,19 @@ function lexInto(
         else if (src[j] === ')' && --d === 0) break;
       }
       if (j >= src.length) bad.v = true;
-      lit += src.slice(i, j + 1);
-      glob = true;
+      const body = src.slice(i + 1, j);
+      if (parts.length === 0 && bare === lit.length && ARRAY_ASSIGN_RE.test(lit)) {
+        // `a=( … )`, `a+=( … )`, `a[i]=( … )`: an array value; its words are
+        // ordinary shell text, so substitutions inside are followed.
+        push({ t: 'dyn' });
+        nested(body);
+      } else {
+        // zsh glob group / qualifier mid-word (`.e(nv|x)`): part of the word, a
+        // wildcard. One that can run code (`e:…:`, `+fn`, a substitution) fails closed.
+        if (GROUP_RUNS_CODE_RE.test(body)) bad.v = true;
+        lit += src.slice(i, j + 1);
+        glob = true;
+      }
       i = j;
     } else if (c === '(') {
       parens++;
@@ -389,23 +402,48 @@ interface Unwrapped {
   /** `env -C` / `sudo -D` (or `--chdir`) was given; `dir` is its value. */
   chdir: boolean;
   dir?: ShellWord;
+  /** A wrapper long option the guard doesn't know (or `sudo --chroot`): the cwd is unknown. */
+  unknownOpt: boolean;
+}
+
+interface Wrapper {
+  /** Short option letter that takes the new cwd (`C` for env, `D` for sudo). */
+  short: string;
+  long: OptTable;
+  /** Long options whose value is the new cwd. */
+  dirs: Set<string>;
+  /** Long options that move the command somewhere the guard can't follow. */
+  opaque: Set<string>;
 }
 
 /** Strips command wrappers (`sudo`, `env`, `nice`, `xargs`, …) and notes a `--chdir` they apply. */
 function unwrap(w: ShellWord[], from: number): Unwrapped {
-  const r: Unwrapped = { idx: from, viaXargs: false, chdir: false };
+  const r: Unwrapped = { idx: from, viaXargs: false, chdir: false, unknownOpt: false };
   let i = from;
-  const skipOpts = (valued: string, chdirShort?: string): void => {
+  const skipOpts = (valued: string, wrap?: Wrapper): void => {
     while (i < w.length && w[i].text.startsWith('-') && w[i].text.length > 1) {
       const word = w[i];
       const t = word.text;
       i++;
       if (t === '--') return;
-      if (chdirShort && (t === '--chdir' || t.startsWith('--chdir='))) {
-        r.chdir = true;
-        r.dir = t === '--chdir' ? w[i++] : { ...word, text: t.slice(8) };
+      if (wrap && t.startsWith('--')) {
+        // getopt-style: an exact name or a unique prefix; anything else fails closed.
+        const eq = t.indexOf('=');
+        const o = longOpt(eq < 0 ? t.slice(2) : t.slice(2, eq), wrap.long);
+        if (!o) {
+          r.unknownOpt = true;
+          continue;
+        }
+        let value: ShellWord | undefined;
+        if (eq >= 0) value = { ...word, text: t.slice(eq + 1) };
+        else if (o.valued) value = w[i++];
+        if (wrap.dirs.has(o.name)) {
+          r.chdir = true;
+          r.dir = value;
+        } else if (wrap.opaque.has(o.name)) r.unknownOpt = true;
         continue;
       }
+      const chdirShort = wrap?.short;
       const k = chdirShort && !t.startsWith('--') ? t.indexOf(chdirShort, 1) : -1;
       if (k > 0) {
         r.chdir = true;
@@ -425,10 +463,10 @@ function unwrap(w: ShellWord[], from: number): Unwrapped {
       skipOpts('n');
     } else if (n === 'sudo' || n === 'doas') {
       i++;
-      skipOpts('ugChprtTU', 'D');
+      skipOpts('ugChprtTU', SUDO_WRAP);
     } else if (n === 'env') {
       i++;
-      skipOpts('uPS', 'C');
+      skipOpts('uPS', ENV_WRAP);
       while (i < w.length && ASSIGN_RE.test(w[i].text)) i++;
     } else if (n === 'timeout' || n === 'gtimeout') {
       i++;
@@ -443,8 +481,6 @@ function unwrap(w: ShellWord[], from: number): Unwrapped {
   r.idx = i;
   return r;
 }
-
-const DIR_OPTION_TOOLS = new Set(['git', 'make', 'gmake', 'tar', 'gtar', 'bsdtar']);
 
 interface State {
   vars: Map<string, string>;
@@ -623,15 +659,40 @@ function run(cmds: Cmd[], st: State): void {
       return [];
     };
     if (u.chdir) cmdCwds = otherDir(u.dir);
-    if (DIR_OPTION_TOOLS.has(name)) {
-      // `-C dir` / `--directory=dir` (git also `--git-dir`, `--work-tree`): its paths resolve there.
+    if (u.unknownOpt) {
+      chdir = true;
+      cmdUnknown = true;
+    }
+    const dirTool = DIR_TOOLS[name];
+    if (dirTool) {
+      // `-C dir`, `--directory=dir`, bsdtar `--cd`, git `--git-dir`/`--work-tree`, by
+      // unique prefix: the paths resolve there. An unknown long option fails closed.
+      const missing: ShellWord = { text: '', resolved: false, glob: false };
       for (let k = 0; k < args.length; k++) {
         const t = args[k].text;
+        if (t === '--') break;
+        if (!t.startsWith('-') || t === '-') {
+          if (dirTool.beforeSubcommand) break;
+          continue;
+        }
         let d: ShellWord | undefined;
-        if (t === '-C' || t === '--directory' || t === '--git-dir' || t === '--work-tree') {
-          d = args[k + 1] ?? { text: '', resolved: false, glob: false };
-        } else if (/^--(?:directory|git-dir|work-tree)=/.test(t)) {
-          d = { ...args[k], text: t.slice(t.indexOf('=') + 1) };
+        if (t.startsWith('--')) {
+          const eq = t.indexOf('=');
+          const o = longOpt(eq < 0 ? t.slice(2) : t.slice(2, eq), dirTool.opts);
+          if (!o) {
+            chdir = true;
+            cmdUnknown = true;
+            continue;
+          }
+          let value: ShellWord | undefined;
+          if (eq >= 0) value = { ...args[k], text: t.slice(eq + 1) };
+          else if (o.valued) value = args[++k] ?? missing;
+          if (dirTool.dirs.has(o.name)) d = value ?? missing;
+          else if (o.name === 'config-env') cmdUnknown = true;
+        } else if (t === '-C') d = args[++k] ?? missing;
+        else if (name === 'git' && t === '-c') {
+          // `-c core.worktree=…` moves git's work tree.
+          if (/worktree|gitdir|core\.bare/i.test(args[++k]?.text ?? '')) cmdUnknown = true;
         } else if (name !== 'git' && /^-C./.test(t)) d = { ...args[k], text: t.slice(2) };
         if (d === undefined) continue;
         cmdCwds.push(...otherDir(d));
@@ -1020,6 +1081,285 @@ const FD_OPTS = table(
   'HIusiglLpaq01hV',
   'dtecjSEo',
 );
+
+const ENV_WRAP: Wrapper = {
+  short: 'C',
+  long: table(
+    ['ignore-environment', 'null', 'debug', 'help', 'version', 'list-signal-handling'],
+    ['unset', 'chdir', 'split-string', 'default-signal', 'ignore-signal', 'block-signal'],
+    '',
+    '',
+  ),
+  dirs: new Set(['chdir']),
+  opaque: new Set(['split-string']),
+};
+const SUDO_WRAP: Wrapper = {
+  short: 'D',
+  long: table(
+    [
+      'askpass',
+      'background',
+      'bell',
+      'edit',
+      'help',
+      'login',
+      'list',
+      'non-interactive',
+      'preserve-groups',
+      'preserve-env',
+      'remove-timestamp',
+      'reset-timestamp',
+      'shell',
+      'stdin',
+      'validate',
+      'version',
+    ],
+    [
+      'close-from',
+      'chdir',
+      'chroot',
+      'group',
+      'host',
+      'prompt',
+      'role',
+      'type',
+      'command-timeout',
+      'other-user',
+      'user',
+    ],
+    '',
+    '',
+  ),
+  dirs: new Set(['chdir']),
+  opaque: new Set(['chroot']),
+};
+
+interface DirTool {
+  opts: OptTable;
+  /** Long options whose value is a directory the command works in. */
+  dirs: Set<string>;
+  /** Options end at the first word that isn't one (git's subcommand). */
+  beforeSubcommand: boolean;
+}
+
+const GIT_DIR_TOOL: DirTool = {
+  opts: table(
+    [
+      'paginate',
+      'no-pager',
+      'no-replace-objects',
+      'no-lazy-fetch',
+      'no-optional-locks',
+      'no-advice',
+      'bare',
+      'literal-pathspecs',
+      'glob-pathspecs',
+      'noglob-pathspecs',
+      'icase-pathspecs',
+      'html-path',
+      'man-path',
+      'info-path',
+      'version',
+      'help',
+      'exec-path',
+      'list-cmds',
+    ],
+    ['git-dir', 'work-tree', 'namespace', 'config-env', 'super-prefix', 'attr-source'],
+    '',
+    '',
+  ),
+  dirs: new Set(['git-dir', 'work-tree']),
+  beforeSubcommand: true,
+};
+const TAR_DIR_TOOL: DirTool = {
+  opts: table(
+    [
+      'create',
+      'extract',
+      'get',
+      'list',
+      'append',
+      'update',
+      'concatenate',
+      'catenate',
+      'delete',
+      'diff',
+      'compare',
+      'test-label',
+      'gzip',
+      'gunzip',
+      'ungzip',
+      'bzip2',
+      'xz',
+      'lzip',
+      'lzma',
+      'lzop',
+      'zstd',
+      'compress',
+      'uncompress',
+      'auto-compress',
+      'verbose',
+      'to-stdout',
+      'keep-old-files',
+      'keep-newer-files',
+      'overwrite',
+      'unlink-first',
+      'recursive-unlink',
+      'preserve-permissions',
+      'same-permissions',
+      'preserve-order',
+      'same-order',
+      'preserve',
+      'no-same-owner',
+      'same-owner',
+      'no-same-permissions',
+      'numeric-owner',
+      'dereference',
+      'hard-dereference',
+      'one-file-system',
+      'absolute-names',
+      'sparse',
+      'totals',
+      'wildcards',
+      'no-wildcards',
+      'anchored',
+      'no-anchored',
+      'ignore-case',
+      'no-ignore-case',
+      'recursion',
+      'no-recursion',
+      'null',
+      'no-null',
+      'exclude-vcs',
+      'exclude-vcs-ignores',
+      'exclude-backups',
+      'exclude-caches',
+      'show-transformed-names',
+      'check-links',
+      'interactive',
+      'confirmation',
+      'ignore-zeros',
+      'ignore-failed-read',
+      'verify',
+      'remove-files',
+      'help',
+      'version',
+      'usage',
+      'utc',
+      'full-time',
+      'posix',
+      'fast-read',
+      'xattrs',
+      'no-xattrs',
+      'acls',
+      'no-acls',
+      'checkpoint',
+      'backup',
+    ],
+    [
+      'directory',
+      'cd',
+      'file',
+      'exclude',
+      'exclude-from',
+      'files-from',
+      'transform',
+      'xform',
+      'owner',
+      'group',
+      'mode',
+      'mtime',
+      'newer',
+      'newer-mtime',
+      'after-date',
+      'label',
+      'format',
+      'blocking-factor',
+      'record-size',
+      'tape-length',
+      'strip-components',
+      'use-compress-program',
+      'checkpoint-action',
+      'warning',
+      'suffix',
+      'index-file',
+      'volno-file',
+      'rsh-command',
+      'sort',
+      'quoting-style',
+      'options',
+      'include',
+      'exclude-tag',
+      'level',
+      'listed-incremental',
+      'starting-file',
+    ],
+    '',
+    '',
+  ),
+  dirs: new Set(['directory', 'cd']),
+  beforeSubcommand: false,
+};
+const MAKE_DIR_TOOL: DirTool = {
+  opts: table(
+    [
+      'always-make',
+      'environment-overrides',
+      'ignore-errors',
+      'keep-going',
+      'just-print',
+      'dry-run',
+      'recon',
+      'print-data-base',
+      'question',
+      'no-builtin-rules',
+      'no-builtin-variables',
+      'silent',
+      'quiet',
+      'no-silent',
+      'no-keep-going',
+      'stop',
+      'touch',
+      'trace',
+      'version',
+      'print-directory',
+      'no-print-directory',
+      'warn-undefined-variables',
+      'check-symlink-times',
+      'help',
+      'jobs',
+      'load-average',
+      'max-load',
+      'debug',
+      'output-sync',
+      'shuffle',
+    ],
+    [
+      'directory',
+      'file',
+      'makefile',
+      'include-dir',
+      'old-file',
+      'assume-old',
+      'what-if',
+      'new-file',
+      'assume-new',
+      'eval',
+    ],
+    '',
+    '',
+  ),
+  dirs: new Set(['directory']),
+  beforeSubcommand: false,
+};
+const DIR_TOOLS: Record<string, DirTool | undefined> = {
+  git: GIT_DIR_TOOL,
+  tar: TAR_DIR_TOOL,
+  gtar: TAR_DIR_TOOL,
+  bsdtar: TAR_DIR_TOOL,
+  make: MAKE_DIR_TOOL,
+  gmake: MAKE_DIR_TOOL,
+};
 
 /** Resolves a long option the way getopt does: an exact name, or a unique prefix. */
 function longOpt(name: string, t: OptTable): { name: string; valued: boolean } | undefined {

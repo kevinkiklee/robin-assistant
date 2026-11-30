@@ -137,6 +137,14 @@ test('unresolved expansions: the literal parts are matched against protected nam
     paths,
   );
   expectAllowed(['cat "$X.md"', 'cat "$X"'], repo, paths);
+  // With a known cwd, the literal prefix before the unresolved part is a real
+  // path (checked as one); only the part after it is matched by name.
+  expectAllowed(
+    ['cat lib/secrets/x-$f.ts', 'for f in a b; do cat lib/secrets/$f.md; done'],
+    repo,
+    paths,
+  );
+  expectDenied(['cd "$UNK" && cat lib/secrets/x-$f.ts'], repo, paths);
 });
 
 test('append and subscript assignments make a variable unresolved', () => {
@@ -207,4 +215,65 @@ test('lexer: comments, unterminated quotes, bracket bodies and zsh glob groups',
     paths,
   );
   expectAllowed(['cat README.md # a comment', 'echo "#" && cat README.md'], repo, paths);
+});
+
+test('array assignments are lexed; other glob groups that run code fail closed', () => {
+  const { P, repo, paths } = fakeTree();
+  const g = 's*/.e*';
+  expectDenied(
+    [
+      `a=( $(cat ${P}/secrets/.env) )`,
+      `ls *(e:'cat ${P}/secrets/.env':)`,
+      // No protected name in the text: only the parse can catch these.
+      `a=( $(cat ${P}/${g}) )`,
+      `a+=( \`cat ${P}/${g}\` )`,
+      `a[1]=( $(head ${P}/${g}) )`,
+      `a=( <(cat ${P}/${g}) )`,
+      `ls *(e:'true':); cat ${g}`,
+      `ls *(+f); cat ${g}`,
+      `ls *($(true)); cat ${g}`,
+    ],
+    repo,
+    paths,
+  );
+  expectAllowed(['a=(one two) && cat README.md', 'cat *.md(.)'], repo, paths);
+});
+
+test('cwd-changing long options resolve by unique prefix; unknown ones leave the cwd unknown', () => {
+  const { P, repo, paths } = fakeTree();
+  const g = 's*/.e*';
+  expectDenied(
+    [
+      `git --work-t=${P} show HEAD:secrets/.env`,
+      `tar --cd ${P} -cf - secrets`,
+      // Parse-only twins.
+      `git --work-t=${P} diff --no-index ${g} /dev/null`,
+      `git --git-d ${P}/.git diff --no-index ${g} /dev/null`,
+      `git --frobnicate diff --no-index ${g} /dev/null`,
+      `tar --cd ${P} -cf - s*`,
+      `tar --direc=${P} -cf - s*`,
+      `tar --frobnicate -cf - s*`,
+      `make --dir=${P} -f ${g}`,
+      `make --frobnicate -f ${g}`,
+      `env --ch=${P} cat ${g}`,
+      `env --frobnicate cat ${g}`,
+      `sudo --chd=${P} cat ${g}`,
+      `sudo --chr=${P} cat ${g}`,
+      `sudo --ch=${P} cat ${g}`, // ambiguous: chdir or chroot
+    ],
+    repo,
+    paths,
+  );
+  expectAllowed(
+    [
+      'git --no-pager log --oneline',
+      'git log --stat --format=%H',
+      'tar --create --gzip --file=out.tgz lib',
+      'make --jobs=4 test',
+      'env --unset=FOO cat README.md',
+      'sudo --user=root cat README.md',
+    ],
+    repo,
+    paths,
+  );
 });
