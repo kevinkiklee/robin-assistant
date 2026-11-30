@@ -353,7 +353,8 @@ test('guard (agy): evaluate_script verifies sourcePath inside secret-scripts and
   const scriptText = 'async () => ({ found: false })';
   mkdirSync(sp.scriptsDir, { recursive: true, mode: 0o700 });
   const okFile = join(sp.scriptsDir, 'copy-now.js');
-  writeFileSync(okFile, scriptText, { mode: 0o600 });
+  // 0400, as `robin secret arm` writes it; the guard refuses a writable script.
+  writeFileSync(okFile, scriptText, { mode: 0o400 });
   const outsideFile = join(u, 'evil.js');
   writeFileSync(outsideFile, scriptText);
   const symInDir = join(sp.scriptsDir, 'sym.js');

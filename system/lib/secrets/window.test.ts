@@ -66,7 +66,12 @@ test('window round-trip, update, scripts, close', () => {
   assert.equal(readWindow(u), null);
   writeWindow(u, win);
   const scripts = writeWindowScripts(u, { 'copy-now.js': 'async () => ({ found: false })' });
-  assert.equal(statSync(scripts['copy-now.js']).mode & 0o777, 0o600);
+  // Read-only: the guard hashes the file and the MCP server reads it later.
+  assert.equal(statSync(scripts['copy-now.js']).mode & 0o777, 0o400);
+  assert.equal(statSync(secretsPaths(u).scriptsDir).mode & 0o777, 0o700);
+  // A second arm replaces read-only files without error.
+  const again = writeWindowScripts(u, { 'copy-now.js': 'async () => ({ found: true })' });
+  assert.equal(statSync(again['copy-now.js']).mode & 0o777, 0o400);
   assert.equal(existsSync(secretsPaths(u).scriptsDir), true);
   assert.deepEqual(readWindow(u), win);
   assert.equal(statSync(secretsPaths(u).window).mode & 0o777, 0o600);

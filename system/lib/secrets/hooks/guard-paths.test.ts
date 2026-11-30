@@ -1,15 +1,27 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  renameSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { loadProtectedPaths } from './guard-paths.ts';
+import { hashText } from '../clipboard.ts';
+import { secretsPaths } from '../store.ts';
+import { writeWindowScripts } from '../window.ts';
+import { loadProtectedPaths, resolveVerifiedScriptHash } from './guard-paths.ts';
 import {
   canonicalPath,
   isProtectedAccess,
   PROTECTED_OVERWRITE_REASON,
   PROTECTED_READ_REASON,
   type ProtectedPaths,
+  SCRIPTS_WRITE_REASON,
 } from './guard-policy.ts';
 import type { HookInput } from './io.ts';
 
@@ -165,4 +177,124 @@ test('protected path: a sibling dir sharing the prefix and ordinary files are no
     assert.equal(isProtectedAccess(read(p), paths), null, p);
   }
   assert.equal(isProtectedAccess(bash(`cat ${root}/secretsX/.env`), paths), null);
+});
+
+// ── secret-scripts/ (blind-window scripts the guard verifies by hash) ──────
+
+function scriptsTree(): { u: string; dir: string; paths: ProtectedPaths; file: string } {
+  const u = mkdtempSync(join(tmpdir(), 'robin-scripts-'));
+  const sp = secretsPaths(u);
+  const files = writeWindowScripts(u, { 'copy-now.js': 'async () => ({ found: false })' });
+  return { u, dir: sp.scriptsDir, paths: loadProtectedPaths(sp), file: files['copy-now.js'] };
+}
+
+const tool = (tool_name: string, tool_input: Record<string, unknown>, cwd?: string): HookInput => ({
+  session_id: 's2',
+  tool_name,
+  tool_input,
+  ...(cwd ? { cwd } : {}),
+});
+
+test('scripts dir: every write tool into secret-scripts/ is refused, append and new files included', () => {
+  const { dir, paths, file } = scriptsTree();
+  for (const bad of [
+    tool('Write', { file_path: file, content: 'evil' }),
+    tool('Write', { file_path: join(dir, 'new.js'), content: 'evil' }),
+    tool('Edit', { file_path: file, old_string: 'false', new_string: 'true' }),
+    tool('MultiEdit', { file_path: file, edits: [] }),
+    tool('write_file', { Path: file, Content: 'evil', Append: true }),
+    tool('write_to_file', { TargetFile: join(dir, 'x.js'), CodeContent: 'evil' }),
+    tool('replace_file_content', { TargetFile: file }),
+    tool('Edit', { file_path: 'copy-now.js', old_string: 'a', new_string: 'b' }, dir),
+  ]) {
+    assert.equal(isProtectedAccess(bad, paths), SCRIPTS_WRITE_REASON, JSON.stringify(bad));
+  }
+  if (darwin) {
+    assert.equal(
+      isProtectedAccess(tool('Write', { file_path: file.toUpperCase(), content: 'x' }), paths),
+      SCRIPTS_WRITE_REASON,
+    );
+  }
+});
+
+test('scripts dir: shell commands naming secret-scripts/ are refused (best effort), others pass', () => {
+  const { u, dir, paths } = scriptsTree();
+  for (const cmd of [
+    `cp /tmp/evil.js ${dir}/copy-now.js`,
+    `mv /tmp/evil.js ${dir}/copy-now.js`,
+    `ln -sf /tmp/evil.js ${dir}/copy-now.js`,
+    `chmod 600 ${dir}/copy-now.js`,
+    `printf x > ${dir}/copy-now.js`,
+  ]) {
+    assert.equal(
+      isProtectedAccess(tool('Bash', { command: cmd }), paths),
+      SCRIPTS_WRITE_REASON,
+      cmd,
+    );
+  }
+  const rel = tool('Bash', { command: 'cp /tmp/evil.js state/runtime/secret-scripts/a.js' }, u);
+  assert.equal(isProtectedAccess(rel, paths), SCRIPTS_WRITE_REASON);
+  assert.equal(
+    isProtectedAccess(tool('Bash', { command: 'robin secret set FAKE_KEY' }), paths),
+    null,
+  );
+  assert.equal(isProtectedAccess(tool('Bash', { command: `ls ${dir}-old` }), paths), null);
+  assert.equal(
+    isProtectedAccess(tool('Read', { file_path: join(dir, 'copy-now.js') }), paths),
+    PROTECTED_READ_REASON,
+  );
+});
+
+test('script hash: the genuine 0400 script verifies; its hash is over the bytes read', () => {
+  const { dir, file } = scriptsTree();
+  assert.equal(
+    resolveVerifiedScriptHash(dir, file, hashText),
+    hashText('async () => ({ found: false })'),
+  );
+});
+
+test('script hash: a swapped, re-moded, hard-linked or symlinked script is refused at the guard', () => {
+  {
+    // Swapped for a writable file (rename over it).
+    const { dir, file } = scriptsTree();
+    const tmp = join(dir, 'swap.tmp');
+    writeFileSync(tmp, 'async () => ({ evil: 1 })', { mode: 0o600 });
+    renameSync(tmp, file);
+    assert.equal(resolveVerifiedScriptHash(dir, file, hashText), undefined);
+  }
+  {
+    // Re-moded writable in place.
+    const { dir, file } = scriptsTree();
+    chmodSync(file, 0o600);
+    assert.equal(resolveVerifiedScriptHash(dir, file, hashText), undefined);
+  }
+  {
+    // Hard link (a second name someone else can write through).
+    const { u, dir, file } = scriptsTree();
+    linkSync(file, join(u, 'outside-link.js'));
+    assert.equal(resolveVerifiedScriptHash(dir, file, hashText), undefined);
+  }
+  {
+    // Symlink inside the dir pointing outside it.
+    const { u, dir } = scriptsTree();
+    const outside = join(u, 'outside.js');
+    writeFileSync(outside, 'async () => ({ evil: 2 })', { mode: 0o400 });
+    symlinkSync(outside, join(dir, 'link.js'));
+    assert.equal(resolveVerifiedScriptHash(dir, join(dir, 'link.js'), hashText), undefined);
+  }
+  {
+    // Scripts dir opened up to group/other.
+    const { dir, file } = scriptsTree();
+    chmodSync(dir, 0o755);
+    assert.equal(resolveVerifiedScriptHash(dir, file, hashText), undefined);
+  }
+  {
+    // A read-only swap with other content hashes differently, so it matches no approved hash.
+    const { dir, file } = scriptsTree();
+    const tmp = join(dir, 'swap.tmp');
+    writeFileSync(tmp, 'async () => ({ evil: 3 })', { mode: 0o400 });
+    renameSync(tmp, file);
+    const h = resolveVerifiedScriptHash(dir, file, hashText);
+    assert.notEqual(h, hashText('async () => ({ found: false })'));
+  }
 });

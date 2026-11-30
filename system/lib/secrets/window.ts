@@ -123,7 +123,11 @@ export function updateWindow(userData: string, patch: Partial<SecretWindow>): vo
   writeWindow(userData, { ...cur, ...patch });
 }
 
-/** Writes materialized blind scripts (0600) into `secret-scripts/` and returns filename → absPath. */
+/**
+ * Writes materialized blind scripts into `secret-scripts/` (dir 0700, files
+ * 0400: the guard hashes a file and the MCP server reads it later, so nothing
+ * should be able to rewrite it in place) and returns filename → absPath.
+ */
 export function writeWindowScripts(
   userData: string,
   files: Record<string, string>,
@@ -140,8 +144,8 @@ export function writeWindowScripts(
     const dest = join(dir, name);
     const tmp = `${dest}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`;
     try {
-      writeFileSync(tmp, content, { mode: 0o600 });
-      chmodSync(tmp, 0o600);
+      writeFileSync(tmp, content, { mode: 0o400 });
+      chmodSync(tmp, 0o400);
       renameSync(tmp, dest);
     } catch (e) {
       rmSync(tmp, { force: true });

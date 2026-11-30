@@ -1,7 +1,17 @@
 // Filesystem side of the PreToolUse guard: builds the protected-path set.
 // Kept out of `guard.ts` (which runs the hook on import) so it can be tested.
 
-import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { canonicalPath, type ProtectedPaths } from './guard-policy.ts';
@@ -49,10 +59,18 @@ export function loadProtectedPaths(paths: {
   daemonEnv: string;
   redactFiles: string;
   deliveries: string;
+  /** `secret-scripts/`: read-, overwrite- and write-locked. */
+  scriptsDir?: string;
 }): ProtectedPaths {
   const exact = new Set<string>();
   const dirs = new Set<string>();
+  const locked = new Set<string>();
   let dynamicDegraded = false;
+
+  if (paths.scriptsDir) {
+    addResolved(dirs, paths.scriptsDir);
+    addResolved(locked, paths.scriptsDir);
+  }
 
   addResolved(exact, paths.vault);
   addResolved(exact, paths.robinEnv);
@@ -108,12 +126,25 @@ export function loadProtectedPaths(paths: {
     if ((e as NodeJS.ErrnoException).code !== 'ENOENT') dynamicDegraded = true;
   }
 
-  return { exact, dirs, ...(dynamicDegraded ? { dynamicDegraded: true } : {}) };
+  return {
+    exact,
+    dirs,
+    ...(locked.size ? { locked } : {}),
+    ...(dynamicDegraded ? { dynamicDegraded: true } : {}),
+  };
 }
 
 /**
- * Verifies that `sourcePath` resolves (via `realpathSync`, no traversal or
- * symlinks outside) strictly inside `scriptsDir`, then returns its SHA-256.
+ * Hash of a blind-window script for `evaluate_script({ sourcePath })`, or
+ * undefined when it can't be trusted. `sourcePath` must realpath to a direct
+ * child of `scriptsDir` (0700, ours) that is a regular 0400 file, ours, with
+ * one link. The bytes hashed are read once from the fd that was fstat'ed, and
+ * the path must still name that inode afterwards.
+ *
+ * Limit: the chrome-devtools MCP server reads `sourcePath` itself after the
+ * guard returns, so a swap in that gap is not visible here. The 0400 files,
+ * the 0700 dir and the write lock on `secret-scripts/` narrow it to a
+ * same-user process acting outside any guarded tool call.
  */
 export function resolveVerifiedScriptHash(
   scriptsDir: string,
@@ -121,16 +152,28 @@ export function resolveVerifiedScriptHash(
   hashText: (s: string) => string,
 ): string | undefined {
   if (typeof sourcePath !== 'string' || sourcePath.length === 0) return undefined;
+  const uid = process.getuid?.();
+  const ours = (st: { uid: number }) => uid === undefined || st.uid === uid;
   const realDir = tryRealpath(scriptsDir);
   if (!realDir) return undefined;
   const realFile = tryRealpath(sourcePath);
-  if (!realFile) return undefined;
-  if (!realFile.startsWith(`${realDir}/`)) return undefined;
+  if (!realFile || dirname(realFile) !== realDir) return undefined;
+  let fd: number | undefined;
   try {
-    const st = statSync(realFile);
-    if (!st.isFile()) return undefined;
-    return hashText(readFileSync(realFile, 'utf8'));
+    const dirSt = lstatSync(realDir);
+    if (!dirSt.isDirectory() || (dirSt.mode & 0o077) !== 0 || !ours(dirSt)) return undefined;
+    fd = openSync(realFile, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const st = fstatSync(fd);
+    if (!st.isFile() || (st.mode & 0o777) !== 0o400 || st.nlink !== 1 || !ours(st)) {
+      return undefined;
+    }
+    const bytes = readFileSync(fd);
+    const now = lstatSync(realFile);
+    if (now.ino !== st.ino || now.dev !== st.dev) return undefined;
+    return hashText(bytes.toString('utf8'));
   } catch {
     return undefined;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
   }
 }

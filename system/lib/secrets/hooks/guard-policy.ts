@@ -26,6 +26,12 @@ export interface ProtectedPaths {
   dirs: Set<string>;
   /** True when dynamic lists (`secret-deliveries.json` / `redact-files.txt`) were unreadable. */
   dynamicDegraded?: boolean;
+  /**
+   * Directories nothing may write into (`secret-scripts/`): every edit tool,
+   * append included, and any shell command naming a path inside them. Also
+   * list them in `dirs` so reads and overwrites are blocked too.
+   */
+  locked?: Set<string>;
 }
 
 export interface GuardContext {
@@ -123,6 +129,8 @@ export const PROTECTED_READ_REASON =
   'Direct read of a secret file is blocked. Use `robin secret list` or `robin secret check <path>` to inspect key names and fingerprints without exposing values.';
 export const PROTECTED_OVERWRITE_REASON =
   'Full-file overwrite of a protected secret file is blocked (it would wipe saved keys). Use `robin secret set` or append-only writes (`Append: true`).';
+export const SCRIPTS_WRITE_REASON =
+  'Writing into `secret-scripts/` is blocked: those files are the hashed scripts a blind secret window runs. `robin secret arm` writes them.';
 export const CLIPBOARD_READ_REASON =
   'Reading the clipboard via shell is blocked to prevent leaking keys into context. Use `robin secret` instead.';
 // Superset of the brief's list: also refuses redirects, `$VAR`, subshells and
@@ -420,6 +428,7 @@ export function canonicalPath(p: string, cwd?: string): string {
 interface CanonicalSets {
   exact: Set<string>;
   dirs: string[];
+  locked: string[];
 }
 const canonicalCache = new WeakMap<ProtectedPaths, CanonicalSets>();
 
@@ -430,10 +439,15 @@ function canonicalSets(paths: ProtectedPaths): CanonicalSets {
     c = {
       exact: new Set([...paths.exact].map((p) => canonicalPath(p))),
       dirs: [...paths.dirs].map((p) => canonicalPath(p)),
+      locked: [...(paths.locked ?? [])].map((p) => canonicalPath(p)),
     };
     canonicalCache.set(paths, c);
   }
   return c;
+}
+
+function isUnder(abs: string, dirs: string[]): boolean {
+  return dirs.some((d) => abs === d || abs.startsWith(d === '/' ? '/' : `${d}/`));
 }
 
 function isProtectedPath(raw: string, paths: ProtectedPaths): boolean {
@@ -443,9 +457,7 @@ function isProtectedPath(raw: string, paths: ProtectedPaths): boolean {
   for (const exact of sets.exact) {
     if (abs.startsWith(`${exact}.bak-`)) return true;
   }
-  for (const d of sets.dirs) {
-    if (abs === d || abs.startsWith(d === '/' ? '/' : `${d}/`)) return true;
-  }
+  if (isUnder(abs, sets.dirs)) return true;
   if (
     paths.dynamicDegraded &&
     (DEGRADED_BASENAME_RE.test(basename(abs)) || DEGRADED_BASENAME_RE.test(basename(raw)))
@@ -508,6 +520,42 @@ function shellEffectiveCwds(cmd: string, baseCwd?: string): string[] {
 }
 
 /**
+ * A write into a locked dir (`secret-scripts/`): any edit tool, or a shell
+ * command naming a path inside it. The shell half is a best-effort tripwire
+ * (a variable or script file evades it); the 0400 files and the guard's own
+ * mode/inode checks on the hashed script are the backstop.
+ */
+function lockedWrite(
+  input: HookInput,
+  paths: ProtectedPaths,
+  resolvedTargetPath?: string,
+): string | null {
+  const locked = canonicalSets(paths).locked;
+  if (locked.length === 0) return null;
+  if (EDIT_TOOLS.has(input.tool_name)) {
+    const raw = targetPathOf(input);
+    const candidates = [
+      ...(raw ? [resolveMaybeRelative(raw, input.cwd)] : []),
+      ...(resolvedTargetPath ? [resolvedTargetPath] : []),
+    ];
+    return candidates.some((c) => isUnder(canonicalPath(c), locked)) ? SCRIPTS_WRITE_REASON : null;
+  }
+  if (!isShellTool(input)) return null;
+  const cmd = commandOf(input);
+  if (!cmd || isRobinSecretCommand(cmd.trim(), ROBIN_SECRET_SAFE_CMD_RE)) return null;
+  if ([...(paths.locked ?? []), ...locked].some((d) => mentionsPath(cmd, d))) {
+    return SCRIPTS_WRITE_REASON;
+  }
+  const cwds = shellEffectiveCwds(cmd, input.cwd);
+  for (const tok of shellPathTokens(cmd)) {
+    const exp = expandHome(tok);
+    const bases = isAbsolute(exp) || cwds.length === 0 ? [exp] : cwds.map((c) => `${c}/${exp}`);
+    if (bases.some((b) => isUnder(canonicalPath(b), locked))) return SCRIPTS_WRITE_REASON;
+  }
+  return null;
+}
+
+/**
  * Outside-window protection: blocks reading or destructively overwriting
  * protected secret files and reading the clipboard via shell. Returns a deny
  * reason or null when allowed.
@@ -517,6 +565,8 @@ export function isProtectedAccess(
   paths: ProtectedPaths,
   resolvedTargetPath?: string,
 ): string | null {
+  const locked = lockedWrite(input, paths, resolvedTargetPath);
+  if (locked) return locked;
   if (READ_TOOLS.has(input.tool_name)) {
     const raw = targetPathOf(input);
     const candidates: string[] = [];
