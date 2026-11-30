@@ -934,3 +934,26 @@ export function armBlocked(existing: unknown, sessionId: string, now: Date): boo
   const age = now.getTime() - new Date(at).getTime();
   return Number.isFinite(age) && age >= 0 && age <= ARM_TTL_MS;
 }
+
+/** The step the guard was on when it failed closed. */
+export type GuardStage = 'input' | 'check' | 'window' | 'arm';
+
+const ABORT_HINT = 'Run `robin secret abort` (as a bare command) to clear it.';
+
+/** The deny reason when the guard hits an internal error: says what actually failed. */
+export function failClosedReason(hasWindow: boolean, stage: GuardStage): string {
+  if (hasWindow) {
+    switch (stage) {
+      case 'input':
+        return `Secret guard couldn't parse this tool call while a secret window is open, so it is blocked. ${ABORT_HINT}`;
+      case 'window':
+        return `Secret guard can't read the secret window, so this call is blocked. ${ABORT_HINT}`;
+      default:
+        return `Secret guard hit an error checking this call while a secret window is open, so it is blocked. ${ABORT_HINT}`;
+    }
+  }
+  if (stage === 'arm') {
+    return 'Secret guard could not record the arming session, so `robin secret arm` is blocked.';
+  }
+  return 'Secret guard hit an error checking this call for secret-file access (no secret window is open), so it is blocked. Retry it; if this keeps happening, run `robin doctor`.';
+}

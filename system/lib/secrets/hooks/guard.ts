@@ -102,6 +102,7 @@ export async function main(): Promise<void> {
 
   let policy: typeof import('./guard-policy.ts') | undefined;
   let input: HookInput | undefined;
+  let stage: import('./guard-policy.ts').GuardStage = 'input';
   try {
     const io = await import('./io.ts');
     client = io.detectRawClient(raw);
@@ -123,6 +124,7 @@ export async function main(): Promise<void> {
       throw new Error('unreadable hook input');
     }
 
+    stage = 'check';
     const { expandHome, loadProtectedPaths, tryRealpathOrParent } = await import(
       './guard-paths.ts'
     );
@@ -153,6 +155,7 @@ export async function main(): Promise<void> {
       return;
     }
 
+    stage = 'window';
     const { readWindow, writeArmSession } = await import('../window.ts');
     const now = new Date();
     const decision = policy.decideGuard(input, hasWindow ? readWindow(userData) : null, now, ctx);
@@ -161,6 +164,7 @@ export async function main(): Promise<void> {
       return;
     }
     if ('recordArm' in decision) {
+      stage = 'arm';
       const record = {
         sessionId: input.session_id,
         tabId: decision.recordArm.tabId,
@@ -186,9 +190,8 @@ export async function main(): Promise<void> {
       return;
     }
     denyOut(
-      hasWindow
-        ? "Secret guard can't read the secret window, so this call is blocked. Run `robin secret abort` (as a bare command) to clear it."
-        : 'Secret guard could not record the arming session, so `robin secret arm` is blocked.',
+      policy?.failClosedReason(hasWindow, stage) ??
+        'Secret guard failed to load its policy, so this call is blocked.',
       client,
     );
   }
