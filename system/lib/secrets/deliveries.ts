@@ -11,7 +11,7 @@ import {
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { writeEnvKey, writeSecretFile } from './env-file.ts';
-import { StreamRedactor } from './exec-redact.ts';
+import { SHORT_VALUE_LENGTH, StreamRedactor } from './exec-redact.ts';
 import { getMaster, secretsPaths } from './store.ts';
 
 export type DeliveryTarget =
@@ -220,6 +220,10 @@ export interface ExecIO {
 
 /** A quiet stream's held tail is released (minus any secret prefix) after this. */
 const EXEC_IDLE_FLUSH_MS = 50;
+/** After the child exits, output still arriving this recently keeps exec waiting. */
+const EXEC_EXIT_DRAIN_MS = 200;
+/** Hard cap after the child exits: a grandchild still writing can't hold exec open. */
+const EXEC_EXIT_MAX_WAIT_MS = 5_000;
 
 function writeAndWait(sink: NodeJS.WritableStream, buf: Buffer): Promise<void> {
   return new Promise((done) => {
@@ -229,10 +233,14 @@ function writeAndWait(sink: NodeJS.WritableStream, buf: Buffer): Promise<void> {
 
 /**
  * Runs `argv` with the named vault values in its env. The child's stdout and
- * stderr are piped through a `StreamRedactor` (raw, base64, URL, hex and
- * reversed copies of each value → the marker; best-effort, other transforms
- * pass) before reaching the terminal; stdin stays inherited. Resolves with the child's exit code (1 if it could not start or
- * was killed) once all output is written.
+ * stderr are piped through a `StreamRedactor` (raw, base64, URL, hex,
+ * reversed and upper-case copies of each value, and any 12+ character run of
+ * one → the marker; best-effort, other transforms pass) before reaching the
+ * terminal; stdin stays inherited. A slow sink pauses the child's pipe
+ * (back-pressure). Resolves with the child's exit code (1 if it could not
+ * start or was killed) once the child has exited and its output has gone
+ * quiet for EXEC_EXIT_DRAIN_MS (or the pipes closed), so a detached
+ * grandchild holding the pipes can't hang exec.
  */
 export async function runExec(
   names: string[],
@@ -242,34 +250,58 @@ export async function runExec(
 ): Promise<number> {
   const env: Record<string, string | undefined> = { ...process.env };
   const values: string[] = [];
+  const short: string[] = [];
   for (const n of names) {
     const v = getMaster(userData, n);
     if (v === undefined) throw new Error(`${n} is not in the vault`);
     env[n] = v;
     values.push(v);
+    if (v.length < SHORT_VALUE_LENGTH) short.push(n);
   }
   const spawn = io.spawn ?? spawnStream;
   const sinks = { stdout: io.stdout ?? process.stdout, stderr: io.stderr ?? process.stderr };
+  if (short.length) {
+    sinks.stderr.write(
+      `robin secret exec: ${short.join(', ')} ${short.length > 1 ? 'are' : 'is'} shorter than ${SHORT_VALUE_LENGTH} characters; output redaction can't hide a value that short reliably.\n`,
+    );
+  }
   const [cmd, ...args] = argv;
 
   return new Promise<number>((resolveExit) => {
     const child = spawn(cmd, args, { env, stdio: ['inherit', 'pipe', 'pipe'] });
+    let lastData = Date.now();
     const streams = (['stdout', 'stderr'] as const).map((k) => {
+      const src = child[k];
+      const sink: NodeJS.WritableStream = sinks[k];
       const r = new StreamRedactor(values);
+      const st = { ended: src === null, paused: false };
       let timer: NodeJS.Timeout | undefined;
-      child[k]?.on('data', (chunk: Buffer) => {
-        sinks[k].write(r.push(chunk));
+      src?.on('data', (chunk: Buffer) => {
+        lastData = Date.now();
+        if (!sink.write(r.push(chunk)) && !st.paused) {
+          st.paused = true;
+          src.pause();
+          sink.once('drain', () => {
+            st.paused = false;
+            src.resume();
+          });
+        }
         clearTimeout(timer);
         timer = setTimeout(() => {
           const out = r.drainIdle();
-          if (out.length) sinks[k].write(out);
+          if (out.length) sink.write(out);
         }, EXEC_IDLE_FLUSH_MS);
         timer.unref();
       });
+      src?.on('end', () => {
+        st.ended = true;
+      });
       return {
+        st,
         finish: () => {
           clearTimeout(timer);
-          return writeAndWait(sinks[k], r.flush());
+          src?.destroy();
+          return writeAndWait(sink, r.flush());
         },
       };
     });
@@ -281,5 +313,20 @@ export async function runExec(
     };
     child.on('error', () => settle(1));
     child.on('close', (code) => settle(code ?? 1));
+    child.on('exit', (code) => {
+      const exitAt = Date.now();
+      const check = (): void => {
+        if (settled) return;
+        const now = Date.now();
+        const allEnded = streams.every((s) => s.st.ended);
+        const quiet = now - lastData >= EXEC_EXIT_DRAIN_MS && streams.every((s) => !s.st.paused);
+        if (allEnded || quiet || now - exitAt >= EXEC_EXIT_MAX_WAIT_MS) {
+          settle(code ?? 1);
+          return;
+        }
+        setTimeout(check, 50).unref();
+      };
+      setTimeout(check, 50).unref();
+    });
   });
 }

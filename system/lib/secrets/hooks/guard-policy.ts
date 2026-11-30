@@ -92,7 +92,8 @@ const ROBIN_SECRET_SAFE_CMD_RE =
   /^robin\s+secret\s+(?:begin|arm|set|mint|check|abort|list|deliver|deliveries|restart|log|import|install|uninstall)(?:\s|$)/;
 const ROBIN_SECRET_EXEC_RE = /\brobin\s+secret\s+exec\s+[\s\S]*?\s--\s+([\s\S]+)/;
 // A denylist cannot list every way to print an env var. Behind it, `runExec`
-// redacts raw, base64, URL, hex and reversed copies of the injected values from
+// redacts raw, base64, URL, hex, reversed and upper-case copies (and 12+ char
+// runs) of the injected values from
 // the child's output (`lib/secrets/exec-redact.ts`): best-effort defence in
 // depth, not a guarantee that exec output is secret-free.
 const EXEC_ENV_DUMP_RE =

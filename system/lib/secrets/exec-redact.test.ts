@@ -178,3 +178,117 @@ test('exec: lowercase hex, uppercase hex and reversed copies are redacted', asyn
   }
   assert.equal(r.out, `lo ${REDACTED}\nup ${REDACTED}\nrev ${REDACTED}\nrev2 ${REDACTED}\n`);
 });
+
+// ── fix round: partial runs, short values, back-pressure, exit-based completion ──
+
+test('exec: any run of 12+ consecutive characters of a value, and its upper-case, is redacted', async () => {
+  const r = await execNode(
+    'const v = process.env.FAKE_TEST_KEY;' +
+      'console.log("a " + v.slice(0, 12) + " b");' + // exactly 12
+      'console.log("c " + v.slice(3, 20) + " d");' + // 17, mid-value
+      'console.log("e " + v.slice(5) + " f");' + // the tail
+      'console.log("g " + v.toUpperCase() + " h");' +
+      'console.log("i " + v.slice(2, 13) + " j");', // 11: below the run length, kept
+  );
+  assert.equal(
+    r.out,
+    `a ${REDACTED} b\nc ${REDACTED} d\ne ${REDACTED} f\ng ${REDACTED} h\ni ${FAKE.slice(2, 13)} j\n`,
+  );
+});
+
+test('exec: a value shorter than 8 characters is redacted whole, its substrings are not, and stderr warns once', async () => {
+  const ud = mkdtempSync(join(tmpdir(), 'robin-exec-redact-'));
+  setMaster(ud, 'FAKE_SHORT_KEY', 'fk-0001');
+  setMaster(ud, 'FAKE_TEST_KEY', FAKE);
+  const stdout = new Sink();
+  const stderr = new Sink();
+  const code = await runExec(
+    ['FAKE_SHORT_KEY', 'FAKE_TEST_KEY'],
+    [
+      process.execPath,
+      '-e',
+      'const v = process.env.FAKE_SHORT_KEY; console.log(v); console.log(v.slice(0, 5));',
+    ],
+    ud,
+    { stdout, stderr },
+  );
+  assert.equal(code, 0);
+  assert.equal(stdout.text(), `${REDACTED}\nfk-00\n`);
+  const warns = stderr
+    .text()
+    .split('\n')
+    .filter((l) => /shorter than 8/.test(l));
+  assert.equal(warns.length, 1, stderr.text());
+  assert.match(warns[0], /FAKE_SHORT_KEY/);
+  assert.ok(!warns[0].includes('fk-0001'));
+  assert.ok(!warns[0].includes('FAKE_TEST_KEY'));
+});
+
+class SlowSink extends Writable {
+  bytes = 0;
+  maxBuffered = 0;
+  constructor() {
+    super({ highWaterMark: 16 * 1024 });
+  }
+  override _write(chunk: Buffer, _enc: BufferEncoding, cb: () => void): void {
+    this.bytes += chunk.length;
+    this.maxBuffered = Math.max(this.maxBuffered, this.writableLength);
+    setTimeout(cb, 1);
+  }
+}
+
+test('exec: a slow sink applies back-pressure, so buffered output stays bounded', async () => {
+  const ud = mkdtempSync(join(tmpdir(), 'robin-exec-redact-'));
+  setMaster(ud, 'FAKE_TEST_KEY', FAKE);
+  const stdout = new SlowSink();
+  const stderr = new Sink();
+  const total = 32 * 1024 * 1024;
+  const code = await runExec(
+    ['FAKE_TEST_KEY'],
+    [
+      process.execPath,
+      '-e',
+      'const b = Buffer.alloc(1 << 20, 120); for (let i = 0; i < 32; i++) process.stdout.write(b);',
+    ],
+    ud,
+    { stdout, stderr },
+  );
+  assert.equal(code, 0);
+  assert.equal(stdout.bytes, total);
+  // Sanity bound, not an exact figure: unbounded buffering would reach ~32 MB.
+  assert.ok(stdout.maxBuffered < 4 * 1024 * 1024, `buffered ${stdout.maxBuffered} bytes`);
+});
+
+test('exec: completes on the child exit even when a detached grandchild holds the pipes', async () => {
+  const ud = mkdtempSync(join(tmpdir(), 'robin-exec-redact-'));
+  setMaster(ud, 'FAKE_TEST_KEY', FAKE);
+  const stdout = new Sink();
+  const stderr = new Sink();
+  const started = Date.now();
+  const code = await runExec(
+    ['FAKE_TEST_KEY'],
+    [
+      process.execPath,
+      '-e',
+      'const { spawn } = require("node:child_process");' +
+        'const g = spawn(process.execPath, ["-e", "setTimeout(() => {}, 8000)"], { stdio: "inherit", detached: true });' +
+        'g.unref(); console.log("gpid=" + g.pid); console.log("key " + process.env.FAKE_TEST_KEY);' +
+        'process.exitCode = 4;',
+    ],
+    ud,
+    { stdout, stderr },
+  );
+  const took = Date.now() - started;
+  const gpid = Number(/gpid=(\d+)/.exec(stdout.text())?.[1]);
+  if (gpid) {
+    try {
+      process.kill(gpid);
+    } catch {
+      // already gone
+    }
+  }
+  assert.equal(code, 4);
+  assert.ok(took < 3000, `took ${took} ms`);
+  assert.ok(stdout.text().includes(`key ${REDACTED}\n`), stdout.text());
+  assert.ok(!stdout.text().includes(FAKE));
+});

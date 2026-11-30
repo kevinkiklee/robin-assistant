@@ -106,9 +106,9 @@ const USAGE = `usage: robin secret <command>
   check <path>
   abort
   list
-  exec <NAME>... -- <cmd…>        (output redaction is best-effort: raw, base64, URL, hex and
-                                  reversed copies only; never use exec to send a key to an
-                                  outside service, use pipe)
+  exec <NAME>... -- <cmd…>        (output redaction is best-effort: raw, base64, URL, hex,
+                                  reversed and upper-case copies and 12+ character runs only;
+                                  never use exec to send a key to an outside service, use pipe)
   pipe <NAME> -- <cmd…>          (a dialog asks the operator first)
   deliver <NAME>
   deliveries [--prune]
