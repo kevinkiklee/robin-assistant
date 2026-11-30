@@ -311,3 +311,40 @@ test('hard link: a target sharing (dev, ino) with a protected file is denied', (
   linkSync(join(root, 'proj', 'README.md'), join(root, 'readme-link.md'));
   assert.equal(isProtectedAccess(read(join(root, 'readme-link.md')), paths), null);
 });
+
+test('hard link: a link to a file nested inside a protected dir is denied', () => {
+  const { root, dir, paths } = tree();
+  mkdirSync(join(dir, 'sub', 'deeper'), { recursive: true });
+  writeFileSync(join(dir, 'sub', 'deeper', 'key'), 'FAKE=fake-value-0006\n');
+  const link = join(root, 'nested-link.txt');
+  linkSync(join(dir, 'sub', 'deeper', 'key'), link);
+  assert.equal(isProtectedAccess(read(link), paths), PROTECTED_READ_REASON);
+});
+
+test('hard link: past the walk cap (depth 6), any multi-link target fails closed', () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'robin-inode-cap-')));
+  const dir = join(root, 'vault');
+  const deep = join(dir, 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h');
+  mkdirSync(deep, { recursive: true });
+  writeFileSync(join(deep, 'key'), 'FAKE=fake-value-0007\n');
+  const paths: ProtectedPaths = { exact: new Set(), dirs: new Set([dir]) };
+  linkSync(join(deep, 'key'), join(root, 'deep-link'));
+  assert.equal(isProtectedAccess(read(join(root, 'deep-link')), paths), PROTECTED_READ_REASON);
+  // Unrelated multi-link file: refused too, because the set is incomplete.
+  writeFileSync(join(root, 'plain'), 'hello\n');
+  linkSync(join(root, 'plain'), join(root, 'plain-2'));
+  assert.equal(isProtectedAccess(read(join(root, 'plain')), paths), PROTECTED_READ_REASON);
+  // A single-link file is still fine.
+  writeFileSync(join(root, 'solo'), 'hello\n');
+  assert.equal(isProtectedAccess(read(join(root, 'solo')), paths), null);
+});
+
+test('hard link: the walk does not follow a symlinked dir out of the protected tree', () => {
+  const { root, dir, paths } = tree();
+  const elsewhere = join(root, 'elsewhere');
+  mkdirSync(elsewhere);
+  writeFileSync(join(elsewhere, 'note'), 'hello\n');
+  symlinkSync(elsewhere, join(dir, 'outside-link'));
+  linkSync(join(elsewhere, 'note'), join(root, 'note-2'));
+  assert.equal(isProtectedAccess(read(join(root, 'note-2')), paths), null);
+});

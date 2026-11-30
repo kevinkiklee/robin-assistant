@@ -430,32 +430,70 @@ interface CanonicalSets {
   exact: Set<string>;
   dirs: string[];
   locked: string[];
-  /** `dev:ino` of every protected file (exact entries + direct children of protected dirs). */
+  /** `dev:ino` of every protected file (exact entries + files anywhere under protected dirs). */
   inodes: Set<string>;
+  /** The dir walk hit its cap, so `inodes` is incomplete: multi-link targets fail closed. */
+  inodesCapped: boolean;
 }
+
+/** Walk caps for the protected-dir inode set (the guard runs on every tool call). */
+export const INODE_WALK_MAX_DEPTH = 6;
+export const INODE_WALK_MAX_FILES = 2000;
 
 const inodeKey = (st: { dev: number; ino: number }): string => `${st.dev}:${st.ino}`;
 
-function protectedInodes(paths: ProtectedPaths): Set<string> {
-  const out = new Set<string>();
-  const add = (p: string): void => {
+/**
+ * `dev:ino` of every protected file: the exact entries, plus every regular
+ * file under a protected dir (lstat walk: symlinked dirs are not followed),
+ * up to INODE_WALK_MAX_DEPTH levels and INODE_WALK_MAX_FILES files.
+ */
+function protectedInodes(paths: ProtectedPaths): { inodes: Set<string>; capped: boolean } {
+  const inodes = new Set<string>();
+  let files = 0;
+  let capped = false;
+  for (const p of paths.exact) {
     try {
       const st = statSync(p);
-      if (st.isFile()) out.add(inodeKey(st));
+      if (st.isFile()) inodes.add(inodeKey(st));
     } catch {
       // absent: nothing to link to
     }
-  };
-  for (const p of paths.exact) add(p);
-  for (const d of paths.dirs) {
-    try {
-      for (const name of readdirSync(d)) add(join(d, name));
-    } catch {
-      // absent or unreadable dir
-    }
   }
-  return out;
+  const walk = (d: string, depth: number): void => {
+    let names: string[];
+    try {
+      names = readdirSync(d);
+    } catch {
+      return; // absent or unreadable dir
+    }
+    for (const name of names) {
+      if (capped) return;
+      const p = join(d, name);
+      let st: ReturnType<typeof lstatSync>;
+      try {
+        st = lstatSync(p);
+      } catch {
+        continue;
+      }
+      if (st.isFile()) {
+        if (++files > INODE_WALK_MAX_FILES) {
+          capped = true;
+          return;
+        }
+        inodes.add(inodeKey(st));
+      } else if (st.isDirectory()) {
+        if (depth >= INODE_WALK_MAX_DEPTH) {
+          capped = true;
+          return;
+        }
+        walk(p, depth + 1);
+      }
+    }
+  };
+  for (const d of paths.dirs) walk(d, 1);
+  return { inodes, capped };
 }
+
 const canonicalCache = new WeakMap<ProtectedPaths, CanonicalSets>();
 
 /** The canonical form of a protected set, built once per `ProtectedPaths` object. */
@@ -466,7 +504,10 @@ function canonicalSets(paths: ProtectedPaths): CanonicalSets {
       exact: new Set([...paths.exact].map((p) => canonicalPath(p))),
       dirs: [...paths.dirs].map((p) => canonicalPath(p)),
       locked: [...(paths.locked ?? [])].map((p) => canonicalPath(p)),
-      inodes: protectedInodes(paths),
+      ...(() => {
+        const r = protectedInodes(paths);
+        return { inodes: r.inodes, inodesCapped: r.capped };
+      })(),
     };
     canonicalCache.set(paths, c);
   }
@@ -490,12 +531,13 @@ function pathForms(raw: string): string[] {
 
 /** True when `raw` (either resolution) is a hard link to a protected file. */
 function isHardLinkToProtected(raw: string, sets: CanonicalSets): boolean {
-  if (sets.inodes.size === 0) return false;
+  if (sets.inodes.size === 0 && !sets.inodesCapped) return false;
   for (const p of new Set([raw, resolve(raw)])) {
     try {
       const st = statSync(p);
       // nlink 1 means no other name, so it can't be a second name for a protected file.
-      if (st.isFile() && st.nlink > 1 && sets.inodes.has(inodeKey(st))) return true;
+      if (!st.isFile() || st.nlink <= 1) continue;
+      if (sets.inodesCapped || sets.inodes.has(inodeKey(st))) return true;
     } catch {
       // absent
     }
