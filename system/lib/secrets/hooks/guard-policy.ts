@@ -13,7 +13,6 @@ import { hashText } from '../clipboard.ts';
 import { ARM_TTL_MS, isExpired, type SecretWindow } from '../window.ts';
 import {
   analyzeShell,
-  type SearchSpec,
   type ShellAnalysis,
   type ShellCommand,
   type ShellWord,
@@ -144,18 +143,22 @@ export const SCRIPTS_WRITE_REASON =
   'Writing into `secret-scripts/` is blocked: those files are the hashed scripts a blind secret window runs. `robin secret arm` writes them.';
 export const RECURSIVE_SEARCH_REASON =
   'Recursive search over a folder that holds secret files is blocked: it would read them.';
-export const SEARCH_ROOT_UNKNOWN_REASON = `${RECURSIVE_SEARCH_REASON} The guard can't tell which folder this search covers (a variable, command substitution or xargs); give the path literally.`;
-export const GLOB_LIST_REASON =
-  'This file pattern would list secret files. Narrow the pattern or the path.';
+export const SEARCH_ROOT_UNKNOWN_REASON = `${RECURSIVE_SEARCH_REASON} The guard can't tell which folder this search covers (a variable, command substitution, xargs or an unknown cwd); give the path literally.`;
+export const SYMLINK_SEARCH_REASON =
+  'A search that follows symlinks (grep -R, rg -L/--follow or an rg config file, find -L/-H, fd -L) is blocked while secret files exist: a link could lead into them. Use grep -r, or drop the follow flag.';
 
-/** The recursive-search deny reason, naming what to exclude or avoid. */
+/** The recursive-search deny reason, naming the folders to leave out. */
 export function recursiveSearchReason(names: string[]): string {
-  const n = names[0] ?? 'secrets';
-  const all = names
+  const list = names
     .slice(0, 3)
     .map((x) => `\`${x}\``)
     .join(', ');
-  return `${RECURSIVE_SEARCH_REASON} Search a narrower path, or exclude ${all}: grep \`--exclude-dir=${n}\` (\`--exclude=${n}\` for a file), rg \`-g '!${n}'\`, or the Grep tool's \`glob: "!${n}"\`.`;
+  return `${RECURSIVE_SEARCH_REASON} Search a narrower path that leaves out ${list}; exclusion flags and globs don't count.`;
+}
+
+/** The backstop's deny reason: the command text names a protected file or folder. */
+export function backstopReason(name: string): string {
+  return `This command names a protected secret file or folder (\`${name}\`), so it is blocked whatever it does. Use \`robin secret list\` or \`robin secret check <path>\` to inspect keys without their values.`;
 }
 export const CLIPBOARD_READ_REASON =
   'Reading the clipboard via shell is blocked to prevent leaking keys into context. Use `robin secret` instead.';
@@ -463,6 +466,8 @@ interface CanonicalSets {
   names: NameSet;
   /** The same for the locked dirs. */
   lockedNames: NameSet;
+  /** Case-folded needles for the raw-text backstop. */
+  backstop: { files: string[]; dirs: string[]; bak: string[] };
 }
 
 interface NameSet {
@@ -555,11 +560,21 @@ function canonicalSets(paths: ProtectedPaths): CanonicalSets {
           ...[...paths.dirs].map((d) => fold(basename(d))),
         ]);
         const lockedNames = new Set([...(paths.locked ?? [])].map((d) => fold(basename(d))));
+        // Dirs are matched by `parent/name` in the raw text, so a source dir that
+        // merely shares the name (`system/lib/secrets/`) stays usable.
+        const dirNeedles = [...paths.dirs].map((d) =>
+          fold(`${basename(dirname(d))}/${basename(d)}`),
+        );
         return {
           inodes: r.inodes,
           inodesCapped: r.capped,
           names: { names, bak },
           lockedNames: { names: lockedNames, bak: [] },
+          backstop: {
+            files: [...new Set([...r.names, ...bak])],
+            dirs: [...new Set(dirNeedles)],
+            bak: [...new Set(bak)],
+          },
         };
       })(),
     };
@@ -653,32 +668,82 @@ const escapeRe = (s: string): string => s.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&'
 
 /**
  * True when a path segment of `text` could be a protected basename. Plain
- * segments must equal one; with `partial`, a segment that is part literal,
- * part unresolved expansion (`${X}.env`) is matched as a wildcard.
+ * segments must equal one; a glob segment matches as a glob; with `partial`, a
+ * segment that is part literal, part unresolved expansion (`${X}.env`) matches
+ * with the expansion as a wildcard.
  */
-function nameHit(text: string, ns: NameSet, partial: boolean): boolean {
+function nameHit(text: string, ns: NameSet, partial: boolean, zsh = true): boolean {
+  const globChar = zsh ? GLOB_CHAR_RE : CLASSIC_GLOB_RE;
+  const matches = (re: RegExp): boolean => {
+    for (const n of ns.names) if (re.test(n)) return true;
+    return ns.bak.some((b) => re.test(`${b}.bak-0`));
+  };
   for (const seg of text.split('/')) {
     if (seg === '' || seg === '.' || seg === '..') continue;
-    if (!seg.includes(UNRESOLVED)) {
+    if (seg.includes(UNRESOLVED)) {
+      if (!partial) continue;
+      const lits = seg.split(UNRESOLVED);
+      if (lits.every((l) => l === '')) continue;
+      let re: RegExp;
+      try {
+        const src = lits.map((l) => (globChar.test(l) ? globSource(l, zsh) : escapeRe(l)));
+        re = new RegExp(`^${src.join('.*')}$`, CASE_FOLD ? 'is' : 's');
+      } catch {
+        return true;
+      }
+      if (matches(re)) return true;
+    } else if (globChar.test(seg)) {
+      if (matches(globRegExp(seg, zsh))) return true;
+    } else {
       const f = fold(seg);
       if (ns.names.has(f) || ns.bak.some((b) => f.startsWith(`${b}.bak-`))) return true;
-      continue;
     }
-    if (!partial) continue;
-    const lits = seg.split(UNRESOLVED);
-    if (lits.every((l) => l === '')) continue;
-    const re = new RegExp(`^${lits.map(escapeRe).join('.*')}$`, CASE_FOLD ? 'i' : '');
-    for (const n of ns.names) if (re.test(n)) return true;
   }
   return false;
 }
 
-/** Regex source for a shell / rg glob. `*` matches dotfiles too, so it never under-matches. */
-function globSource(g: string): string {
+/**
+ * Regex source for a shell / rg / zsh glob. `*` matches dotfiles too, and zsh
+ * operators widen to "anything in this segment", so it never under-matches.
+ * Throws for a bracket body it can't express (a nested `[`, a leading `]`):
+ * `globRegExp` then matches everything.
+ */
+function globSource(g: string, zsh = true): string {
   let re = '';
   for (let i = 0; i < g.length; i++) {
     const c = g[i];
-    if (c === '*') {
+    if (!zsh && '(#^~<'.includes(c)) re += escapeRe(c);
+    else if (c === '(') {
+      // zsh group `(a|b)`.
+      let d = 0;
+      let j = i;
+      const alts: string[] = [];
+      let from = i + 1;
+      for (; j < g.length; j++) {
+        if (g[j] === '(') d++;
+        else if (g[j] === ')' && --d === 0) break;
+        else if (g[j] === '|' && d === 1) {
+          alts.push(g.slice(from, j));
+          from = j + 1;
+        }
+      }
+      if (j >= g.length) throw new Error('open group');
+      alts.push(g.slice(from, j));
+      re += `(?:${alts.map((x) => globSource(x, zsh)).join('|')})`;
+      i = j;
+    } else if (c === '#' || (c === '^' && (i === 0 || g[i - 1] === '/'))) {
+      re += '[^/]*'; // zsh `x#` repeats; a leading `^` negates the segment
+    } else if (c === '~') {
+      re += '[^/]*'; // zsh `a~b`: a, except b — a superset is fine
+      while (i + 1 < g.length && g[i + 1] !== '/') i++;
+    } else if (c === '<') {
+      const j = g.indexOf('>', i);
+      if (j < 0) re += escapeRe(c);
+      else {
+        re += '[0-9]*'; // zsh `<1-9>`
+        i = j;
+      }
+    } else if (c === '*') {
       if (g[i + 1] === '*') {
         i++;
         if (g[i + 1] === '/') {
@@ -694,7 +759,8 @@ function globSource(g: string): string {
         continue;
       }
       const body = g.slice(i + 1, j);
-      re += `[${/^[!^]/.test(body) ? `^${body.slice(1)}` : body}]`;
+      if (body.includes('[') || body.startsWith(']')) throw new Error('bracket');
+      re += `[${/^[!^]/.test(body) ? `^${body.slice(1)}` : body.replace(/\\/g, '\\\\')}]`;
       i = j;
     } else if (c === '{') {
       let d = 0;
@@ -714,7 +780,7 @@ function globSource(g: string): string {
         continue;
       }
       alts.push(g.slice(from, j));
-      re += `(?:${alts.map(globSource).join('|')})`;
+      re += `(?:${alts.map((x) => globSource(x, zsh)).join('|')})`;
       i = j;
     } else if (c === '\\' && i + 1 < g.length) re += escapeRe(g[++i]);
     else re += escapeRe(c);
@@ -723,15 +789,18 @@ function globSource(g: string): string {
 }
 
 /** An anchored, case-folding (on darwin) regex for a glob; a malformed one matches everything. */
-function globRegExp(g: string): RegExp {
+function globRegExp(g: string, zsh = true): RegExp {
   try {
-    return new RegExp(`^${globSource(g)}$`, CASE_FOLD ? 'is' : 's');
+    return new RegExp(`^${globSource(g, zsh)}$`, CASE_FOLD ? 'is' : 's');
   } catch {
     return /^/;
   }
 }
 
-const GLOB_CHAR_RE = /[*?[{]/;
+// Where a glob's literal prefix ends: shell wildcards plus zsh's `( | # ^ ~ <`.
+const GLOB_CHAR_RE = /[*?[{(|#^~<]/;
+// Raw command tokens carry shell punctuation, so only the classic wildcards count there.
+const CLASSIC_GLOB_RE = /[*?[]/;
 
 /**
  * True when a shell glob (absolute, or relative to one of `cwds`) could expand
@@ -765,8 +834,25 @@ function globHit(t: string, cwds: string[], exact: Iterable<string>, dirs: strin
   return false;
 }
 
-// grep and friends take exclusions as option values; naming the dir to skip is not reading it.
-const FILTER_OPT_RE = /^--(?:exclude|include)(?:-dir)?=/;
+/**
+ * True when an absolute word with an unresolved part (`/p/sec$X`) could be a
+ * protected file or dir: the unresolved parts match anything.
+ */
+function unresolvedHit(t: string, targets: { exact: Iterable<string>; dirs: string[] }): boolean {
+  const cut = t.lastIndexOf('/', t.indexOf(UNRESOLVED));
+  const prefix = canonicalPath(t.slice(0, cut) || '/');
+  const rest = t
+    .slice(cut + 1)
+    .split(UNRESOLVED)
+    .map(escapeRe)
+    .join('.*');
+  const re = new RegExp(
+    `^${escapeRe(prefix === '/' ? '' : prefix)}/${rest}$`,
+    CASE_FOLD ? 'is' : 's',
+  );
+  for (const e of targets.exact) if (re.test(e)) return true;
+  return targets.dirs.some((d) => re.test(d));
+}
 
 /**
  * True when one expanded shell word could name a protected path: directly,
@@ -783,13 +869,15 @@ function shellWordHits(
   let t = w.text;
   if (t.startsWith('-')) {
     const eq = t.indexOf('=');
-    if (FILTER_OPT_RE.test(t) || eq < 0) return false;
+    if (eq < 0) return false;
     t = t.slice(eq + 1);
   }
   if (t === '') return false;
   if (!w.resolved) {
-    if (nameHit(t, ns, c.unknownCwd)) return true;
+    // The literal parts, wherever they sit, are matched against protected names.
+    if (nameHit(t, ns, true)) return true;
     if (t.startsWith(UNRESOLVED)) return false;
+    if (isAbsolute(t) && unresolvedHit(t, globTargets)) return true;
     t = t.replaceAll(UNRESOLVED, '\u0001');
   } else if (c.unknownCwd && !isAbsolute(t) && nameHit(t, ns, false)) return true;
   if (w.glob && globHit(t, cwds, globTargets.exact, globTargets.dirs)) return true;
@@ -806,10 +894,6 @@ interface SearchItem {
 interface SearchSets {
   /** Existing protected dirs, and existing protected files outside them. */
   items: SearchItem[];
-  /** Every existing protected file (real path), for include-glob checks. */
-  files: string[];
-  /** The walk under protected dirs hit its cap, so `files` is incomplete. */
-  filesCapped: boolean;
 }
 
 const searchCache = new WeakMap<ProtectedPaths, SearchSets>();
@@ -823,7 +907,7 @@ function statKind(p: string): 'file' | 'dir' | undefined {
   }
 }
 
-/** What a recursive search must stay out of; built only when a search is checked. */
+/** What a search must stay out of; built only when a search is checked. */
 function searchSets(paths: ProtectedPaths): SearchSets {
   const cached = searchCache.get(paths);
   if (cached) return cached;
@@ -832,12 +916,11 @@ function searchSets(paths: ProtectedPaths): SearchSets {
     const r = realpathNative(d);
     if (r && statKind(r) === 'dir') realDirs.add(r);
   }
-  const inDir = (p: string, dirs: Iterable<string>): boolean => {
+  const inDir = (p: string): boolean => {
     const f = fold(p);
-    for (const d of dirs) if (f !== fold(d) && f.startsWith(`${fold(d)}/`)) return true;
+    for (const d of realDirs) if (f !== fold(d) && f.startsWith(`${fold(d)}/`)) return true;
     return false;
   };
-  const topDirs = [...realDirs].filter((d) => !inDir(d, realDirs));
   const realFiles = new Set<string>();
   for (const e of paths.exact) {
     const r = realpathNative(e);
@@ -845,140 +928,31 @@ function searchSets(paths: ProtectedPaths): SearchSets {
     realFiles.add(r);
     // `<file>.bak-*` backups next to it are protected too.
     try {
-      const base = `${basename(r)}.bak-`;
+      const base = fold(`${basename(r)}.bak-`);
       for (const n of readdirSync(dirname(r))) {
-        if (fold(n).startsWith(fold(base))) realFiles.add(join(dirname(r), n));
+        if (fold(n).startsWith(base)) realFiles.add(join(dirname(r), n));
       }
     } catch {
       // unreadable parent: nothing more to add
     }
   }
-  const files = [...realFiles];
-  let capped = false;
-  let count = 0;
-  const walk = (d: string, depth: number): void => {
-    let names: string[];
-    try {
-      names = readdirSync(d);
-    } catch {
-      return;
-    }
-    for (const name of names) {
-      if (capped) return;
-      const p = join(d, name);
-      let st: ReturnType<typeof lstatSync>;
-      try {
-        st = lstatSync(p);
-      } catch {
-        continue;
-      }
-      if (st.isDirectory()) {
-        if (depth >= INODE_WALK_MAX_DEPTH) capped = true;
-        else walk(p, depth + 1);
-      } else if (++count > INODE_WALK_MAX_FILES) capped = true;
-      else files.push(p);
-    }
-  };
-  for (const d of topDirs) walk(d, 1);
   const sets: SearchSets = {
     items: [
-      ...topDirs.map((real) => ({ real, isDir: true })),
-      ...[...realFiles].filter((f) => !inDir(f, realDirs)).map((real) => ({ real, isDir: false })),
+      ...[...realDirs].filter((d) => !inDir(d)).map((real) => ({ real, isDir: true })),
+      ...[...realFiles].filter((f) => !inDir(f)).map((real) => ({ real, isDir: false })),
     ],
-    files,
-    filesCapped: capped,
   };
   searchCache.set(paths, sets);
   return sets;
 }
 
-interface SearchFilter {
-  /** Literal dir names a recursive grep skips (`--exclude-dir=`). */
-  excludeDirs: string[];
-  /** Literal file names it skips (`--exclude=`). */
-  excludeFiles: string[];
-  /** rg-style `!name` exclusions: any file or dir (or, `dirOnly`, any dir) with that name. */
-  excludeAny: { name: string; dirOnly: boolean; fold: boolean }[];
-  /** Basename globs a file must match to be searched; undefined = every file. */
-  includes?: RegExp[];
-}
-
 /**
- * An rg `!glob` that excludes one name at any depth: `!name`, `!name/`,
- * `!**\/name`, `!**\/name/`, `!**\/name/**`. Anything else (wildcards,
- * anchored paths) earns no credit.
+ * When a search of `root` would reach an existing protected file or dir: the
+ * first path components that lead there. Null when it stays clear. No option
+ * earns credit (exclusions, include globs, types): the root decides. The
+ * caller checks `root` itself with `isProtectedPath`.
  */
-function negatedName(g: string, fold: boolean): SearchFilter['excludeAny'][number] | undefined {
-  let body = g.slice(1);
-  const deep = body.startsWith('**/');
-  if (deep) body = body.slice(3);
-  let dirOnly = false;
-  if (body.endsWith('/**')) {
-    if (!deep) return undefined;
-    body = body.slice(0, -3);
-    dirOnly = true;
-  } else if (body.endsWith('/')) {
-    body = body.slice(0, -1);
-    dirOnly = true;
-  }
-  if (body === '' || /[/*?[\]{}\\!]/.test(body)) return undefined;
-  return { name: body, dirOnly, fold };
-}
-
-const LITERAL_NAME_RE = /^[^/*?[\]{}\\]+$/;
-
-function filterOf(
-  spec: Pick<SearchSpec, 'globs' | 'excludeDirs' | 'excludeFiles' | 'includes'>,
-): SearchFilter {
-  const positive = spec.globs.filter((g) => !g.glob.startsWith('!'));
-  const excludeAny: SearchFilter['excludeAny'] = [];
-  for (const g of spec.globs) {
-    if (!g.glob.startsWith('!')) continue;
-    const n = negatedName(g.glob, g.fold);
-    // A positive glob that matches the name could re-include it.
-    if (n && !positive.some((p) => globRegExp(p.glob).test(n.name))) excludeAny.push(n);
-  }
-  const incl = [...spec.includes, ...positive.map((p) => p.glob)];
-  const pathGlob = incl.some((g) => g.includes('/'));
-  return {
-    excludeDirs: spec.excludeDirs.filter((d) => LITERAL_NAME_RE.test(d)),
-    excludeFiles: spec.excludeFiles.filter((d) => LITERAL_NAME_RE.test(d)),
-    excludeAny,
-    ...(incl.length > 0 && !pathGlob ? { includes: incl.map(globRegExp) } : {}),
-  };
-}
-
-/** True when the filter keeps a search away from `item`, reached via path components `rel`. */
-function filterCovers(item: SearchItem, rel: string[], f: SearchFilter, sets: SearchSets): boolean {
-  for (let k = 0; k < rel.length; k++) {
-    const comp = rel[k];
-    const isDirComp = k < rel.length - 1 || item.isDir;
-    if (isDirComp && f.excludeDirs.includes(comp)) return true;
-    if (!isDirComp && f.excludeFiles.includes(comp)) return true;
-    for (const x of f.excludeAny) {
-      if (x.dirOnly && !isDirComp) continue;
-      if (x.fold ? x.name.toLowerCase() === comp.toLowerCase() : x.name === comp) return true;
-    }
-  }
-  if (!f.includes) return false;
-  // A positive glob matching a dir on the way may whitelist that whole dir.
-  const dirComps = item.isDir ? rel : rel.slice(0, -1);
-  if (dirComps.some((comp) => f.includes?.some((re) => re.test(comp)))) return false;
-  let files: string[];
-  if (item.isDir) {
-    if (sets.filesCapped) return false;
-    const d = `${fold(item.real)}/`;
-    files = sets.files.filter((p) => fold(p).startsWith(d));
-  } else files = [item.real];
-  return files.every((p) => !f.includes?.some((re) => re.test(basename(p))));
-}
-
-/**
- * When a recursive search of `root` would reach a protected file or dir that
- * `filter` does not exclude: the first path components to exclude. Null when
- * the search is clear. The caller checks `root` itself with `isProtectedPath`.
- */
-function searchLeak(root: string, filter: SearchFilter, paths: ProtectedPaths): string[] | null {
+function searchLeak(root: string, paths: ProtectedPaths): string[] | null {
   const sets = searchSets(paths);
   const names = new Set<string>();
   for (const form of new Set([root, resolve(root)])) {
@@ -988,67 +962,46 @@ function searchLeak(root: string, filter: SearchFilter, paths: ProtectedPaths): 
     for (const item of sets.items) {
       const f = fold(item.real);
       if (rf !== '/' && !f.startsWith(`${rf}/`)) continue;
-      const rel = item.real.slice(rf === '/' ? 1 : rootReal.length + 1).split('/');
-      if (!filterCovers(item, rel, filter, sets)) names.add(rel[0]);
+      names.add(item.real.slice(rf === '/' ? 1 : rootReal.length + 1).split('/')[0]);
     }
   }
   return names.size > 0 ? [...names] : null;
 }
 
-/** True when the Glob tool's `pattern` under `root` could list a protected file. */
-function globListsProtected(pattern: string, root: string, paths: ProtectedPaths): boolean {
-  let base = root;
-  let pat = pattern;
-  if (isAbsolute(pat)) {
-    base = '/';
-    pat = pat.slice(1);
-  }
-  while (pat.startsWith('./')) pat = pat.slice(2);
-  while (pat.startsWith('../')) {
-    base = dirname(base);
-    pat = pat.slice(3);
-  }
-  if (/(?:^|\/)\.\.(?:\/|$)/.test(pat)) {
-    base = '/';
-    pat = '**';
-  }
-  const re = globRegExp(pat);
-  const anyDepth = !pat.includes('/');
-  const sets = searchSets(paths);
-  for (const form of new Set([base, resolve(base)])) {
-    const real = realpathNative(form);
-    if (!real) continue;
-    const rf = fold(real);
-    const relOf = (p: string): string | undefined => {
-      if (rf === '/') return p.slice(1);
-      return fold(p).startsWith(`${rf}/`) ? p.slice(real.length + 1) : undefined;
-    };
-    for (const p of sets.files) {
-      const rel = relOf(p);
-      if (rel !== undefined && (re.test(rel) || (anyDepth && re.test(basename(p))))) return true;
-    }
-    if (sets.filesCapped) {
-      for (const item of sets.items) {
-        const f = fold(item.real);
-        if (item.isDir && (relOf(item.real) !== undefined || f === rf || rf.startsWith(`${f}/`))) {
-          return true;
-        }
-      }
-    }
-  }
-  return false;
+/** The deny reason for a search of `root` (absolute), or null when it is clear. */
+function searchRootReason(root: string, paths: ProtectedPaths): string | null {
+  if (isProtectedPath(root, paths)) return PROTECTED_READ_REASON;
+  const leak = searchLeak(root, paths);
+  return leak ? recursiveSearchReason(leak) : null;
+}
+
+/**
+ * The folder a Glob pattern searches: `base` plus the pattern's literal
+ * leading segments (`system/**` searches `system`). A `..` after a wildcard
+ * could climb anywhere, so that searches `/`.
+ */
+function globRoot(pattern: string, base: string): string {
+  const abs = isAbsolute(pattern);
+  const segs = (abs ? pattern.slice(1) : pattern).split('/');
+  const k = segs.findIndex((x) => GLOB_CHAR_RE.test(x));
+  const lit = k < 0 ? segs.slice(0, -1) : segs.slice(0, k);
+  if (k >= 0 && segs.slice(k).includes('..')) return '/';
+  const prefix = lit.join('/');
+  if (abs) return `/${prefix}`;
+  return prefix ? `${base}/${prefix}` : base;
 }
 
 const DOT: ShellWord = { text: '.', resolved: true, glob: false };
 
-/** A deny reason when a shell command recursively searches a folder holding protected paths. */
+/** A deny reason when a shell command searches a folder that is or holds protected paths. */
 function shellSearchReason(sh: ShellAnalysis, raw: string, paths: ProtectedPaths): string | null {
   for (const c of sh.commands) {
     const spec = searchSpecOf(c, raw);
     if (!spec) continue;
+    if (spec.follows && searchSets(paths).items.length > 0) return SYMLINK_SEARCH_REASON;
     if (spec.rootsUnknown) return SEARCH_ROOT_UNKNOWN_REASON;
-    const filter = filterOf(spec);
-    const roots = spec.roots.length > 0 ? spec.roots : spec.readsStdin ? [] : [DOT];
+    const roots: ShellWord[] = [...spec.roots];
+    if (spec.plusCwd || (roots.length === 0 && !spec.readsStdin)) roots.push(DOT);
     for (const r of roots) {
       if (!r.resolved) return SEARCH_ROOT_UNKNOWN_REASON;
       let t = r.text;
@@ -1060,12 +1013,14 @@ function shellSearchReason(sh: ShellAnalysis, raw: string, paths: ProtectedPaths
       }
       let cands: string[];
       if (isAbsolute(t)) cands = [t];
-      else if (c.unknownCwd) return SEARCH_ROOT_UNKNOWN_REASON;
-      else cands = c.cwds.map((d) => `${d}/${t}`);
+      else if (c.unknownCwd) {
+        // Any folder could be the cwd, so any protected path could be under it.
+        if (searchSets(paths).items.length > 0) return SEARCH_ROOT_UNKNOWN_REASON;
+        continue;
+      } else cands = c.cwds.map((d) => `${d}/${t}`);
       for (const p of cands) {
-        if (isProtectedPath(p, paths)) return PROTECTED_READ_REASON;
-        const leak = searchLeak(p, filter, paths);
-        if (leak) return recursiveSearchReason(leak);
+        const reason = searchRootReason(p, paths);
+        if (reason) return reason;
       }
     }
   }
@@ -1109,7 +1064,7 @@ function lockedWrite(
     const exp = expandHome(tok);
     const bases = isAbsolute(exp) ? [exp] : cwds.map((c) => `${c}/${exp}`);
     if (bases.some(inLocked)) return SCRIPTS_WRITE_REASON;
-    if (sh.unknownCwd && !isAbsolute(exp) && nameHit(exp, sets.lockedNames, false)) {
+    if (sh.unknownCwd && !isAbsolute(exp) && nameHit(exp, sets.lockedNames, false, false)) {
       return SCRIPTS_WRITE_REASON;
     }
   }
@@ -1121,6 +1076,76 @@ function lockedWrite(
     }
   }
   return null;
+}
+
+const ANSI_C_ESCAPES: Record<string, string> = {
+  n: '\n',
+  t: '\t',
+  r: '\r',
+  a: '\u0007',
+  b: '\b',
+  e: '\u001b',
+  E: '\u001b',
+  f: '\f',
+  v: '\v',
+};
+
+/** The text a `$'…'` body stands for. */
+function decodeAnsiC(body: string): string {
+  return body.replace(
+    /\\(x[0-9a-fA-F]{1,2}|u[0-9a-fA-F]{1,4}|U[0-9a-fA-F]{1,8}|[0-7]{1,3}|c[\s\S]|[\s\S])/g,
+    (_m, e: string) => {
+      try {
+        if (/^[xuU]/.test(e)) return String.fromCodePoint(Number.parseInt(e.slice(1), 16));
+        if (/^[0-7]/.test(e)) return String.fromCharCode(Number.parseInt(e, 8) & 0xff);
+        if (e[0] === 'c' && e.length === 2) return String.fromCharCode(e.charCodeAt(1) & 0x1f);
+      } catch {
+        return '';
+      }
+      return ANSI_C_ESCAPES[e] ?? e;
+    },
+  );
+}
+
+/**
+ * The command as its words would spell names: `$'…'` decoded, line
+ * continuations joined, quotes and backslashes dropped, case-folded on darwin.
+ */
+function normalisedCommand(cmd: string): string {
+  const s = cmd
+    .replace(/\$'((?:[^'\\]|\\[\s\S])*)'/g, (_m, b: string) => decodeAnsiC(b))
+    .replace(/\\\r?\n/g, '')
+    .replace(/[\\'"]/g, '');
+  return fold(s);
+}
+
+// What may sit either side of a name for it to count as a whole path segment.
+const SEGMENT_EDGE_RE = /[\s/=;&|<>()`{},:$]/;
+
+function hasSegment(hay: string, needle: string, openEnd: boolean): boolean {
+  for (let i = hay.indexOf(needle); i >= 0; i = hay.indexOf(needle, i + 1)) {
+    const before = hay[i - 1];
+    const after = hay[i + needle.length];
+    if (before !== undefined && !SEGMENT_EDGE_RE.test(before)) continue;
+    if (openEnd || after === undefined || SEGMENT_EDGE_RE.test(after)) return true;
+  }
+  return false;
+}
+
+/**
+ * The raw-text backstop: a protected file's basename, `<file>.bak-`, or a
+ * protected dir's `parent/name`, anywhere in the command as a path segment.
+ * Deliberately blind to what the command does: it catches whatever the parse
+ * misses (eval, interpreters, here-docs, escapes) at the price of refusing
+ * harmless commands that merely name one.
+ */
+function backstopHit(cmd: string, sets: CanonicalSets): string | undefined {
+  const text = normalisedCommand(cmd);
+  for (const n of [...sets.backstop.files, ...sets.backstop.dirs]) {
+    if (hasSegment(text, n, false)) return n;
+  }
+  for (const b of sets.backstop.bak) if (hasSegment(text, `${b}.bak-`, true)) return `${b}.bak-*`;
+  return undefined;
 }
 
 /**
@@ -1147,15 +1172,9 @@ export function isProtectedAccess(
       return PROTECTED_READ_REASON;
     }
     if (input.tool_name === 'Grep' || input.tool_name === 'grep_search') {
-      const g = input.tool_name === 'Grep' ? input.tool_input.glob : undefined;
-      const filter = filterOf({
-        globs: typeof g === 'string' && g !== '' ? [{ glob: g, fold: false }] : [],
-        excludeDirs: [],
-        excludeFiles: [],
-        includes: [],
-      });
+      // Fail closed: the root decides, whatever `glob` or `type` the call carries.
       for (const c of candidates) {
-        const leak = searchLeak(c, filter, paths);
+        const leak = searchLeak(c, paths);
         if (leak) return recursiveSearchReason(leak);
       }
     }
@@ -1164,13 +1183,14 @@ export function isProtectedAccess(
 
   if (input.tool_name === 'Glob') {
     const ti = input.tool_input;
-    const pattern = typeof ti.pattern === 'string' ? ti.pattern : '';
-    const root = resolveMaybeRelative(
+    const base = resolveMaybeRelative(
       typeof ti.path === 'string' && ti.path !== '' ? ti.path : (input.cwd ?? process.cwd()),
       input.cwd,
     );
-    if (pattern !== '' && globListsProtected(pattern, root, paths)) return GLOB_LIST_REASON;
-    return null;
+    return searchRootReason(
+      globRoot(typeof ti.pattern === 'string' ? ti.pattern : '', base),
+      paths,
+    );
   }
 
   if (OVERWRITE_TOOLS.has(input.tool_name)) {
@@ -1194,10 +1214,12 @@ export function isProtectedAccess(
     if (SHELL_PRINTENV_RE.test(cmd)) return PROTECTED_READ_REASON;
     const execMatch = ROBIN_SECRET_EXEC_RE.exec(trimmed);
     if (execMatch && EXEC_ENV_DUMP_RE.test(execMatch[1])) return PROTECTED_READ_REASON;
+    const named = backstopHit(cmd, canonicalSets(paths));
+    if (named) return backstopReason(named);
     const sh = analyzeShell(cmd, input.cwd ?? process.cwd());
     const search = shellSearchReason(sh, cmd, paths);
     if (search) return search;
-    if (SHELL_PRINT_READER_RE.test(cmd)) {
+    if (SHELL_PRINT_READER_RE.test(cmd) || sh.commands.some((c) => c.chdir)) {
       const cwds = sh.allCwds;
       const sets = canonicalSets(paths);
       for (const tok of shellPathTokens(cmd)) {
@@ -1208,7 +1230,9 @@ export function isProtectedAccess(
           for (const c of cwds) {
             if (isProtectedPath(`${c}/${expanded}`, paths)) return PROTECTED_READ_REASON;
           }
-          if (sh.unknownCwd && nameHit(expanded, sets.names, false)) return PROTECTED_READ_REASON;
+          if (sh.unknownCwd && nameHit(expanded, sets.names, false, false)) {
+            return PROTECTED_READ_REASON;
+          }
         }
       }
       const isProt = (p: string): boolean => isProtectedPath(p, paths);

@@ -20,8 +20,7 @@ interface Word {
   quoted: boolean;
   /** Leading characters that were plain (unquoted, unexpanded): an assignment's `NAME=` must be. */
   bare: number;
-  /** `<`-style redirect target (`<`, `<<`, `<<<`, `<>`); output targets are `redirect` only. */
-  stdin: boolean;
+  /** A redirect target, not an argument. */
   redirect: boolean;
 }
 
@@ -65,6 +64,7 @@ function lexInto(
   out: Cmd[],
   depth: number,
   untilParen: boolean,
+  bad: { v: boolean },
 ): number {
   let words: Word[] = [];
   let parts: Part[] = [];
@@ -73,18 +73,16 @@ function lexInto(
   let inWord = false;
   let quoted = false;
   let bare = 0;
-  let stdin = false;
   let redirect = false;
-  let pendingRedirect: 'in' | 'out' | null = null;
+  let pendingRedirect = false;
   let sep: Sep = depth > 0 ? 'group' : 'seq';
   let parens = 0;
 
   const startWord = (): void => {
     if (inWord) return;
     inWord = true;
-    redirect = pendingRedirect !== null;
-    stdin = pendingRedirect === 'in';
-    pendingRedirect = null;
+    redirect = pendingRedirect;
+    pendingRedirect = false;
   };
   const flush = (): void => {
     if (lit !== '') parts.push({ t: 'lit', s: lit, glob });
@@ -99,7 +97,7 @@ function lexInto(
   const endWord = (): void => {
     flush();
     if (!inWord) return;
-    const w: Word = { parts, quoted, bare, stdin, redirect };
+    const w: Word = { parts, quoted, bare, redirect };
     parts = [];
     inWord = false;
     quoted = false;
@@ -128,7 +126,7 @@ function lexInto(
     }
   };
   const nested = (inner: string): void => {
-    if (depth < MAX_DEPTH) lexInto(inner, 0, out, depth + 1, false);
+    if (depth < MAX_DEPTH) lexInto(inner, 0, out, depth + 1, false, bad);
   };
 
   /** `$…` at `i`; returns the index of its last character. */
@@ -142,14 +140,16 @@ function lexInto(
           if (src[j] === '(') d++;
           else if (src[j] === ')' && --d === 0) return j;
         }
+        bad.v = true;
         return src.length - 1;
       }
       push({ t: 'dyn' });
       if (depth >= MAX_DEPTH) return src.length - 1;
-      return lexInto(src, i + 2, out, depth + 1, true) - 1;
+      return lexInto(src, i + 2, out, depth + 1, true, bad) - 1;
     }
     if (n === '{') {
       const j = src.indexOf('}', i + 2);
+      if (j < 0) bad.v = true;
       const end = j < 0 ? src.length : j;
       const body = src.slice(i + 2, end);
       push(NAME_RE.test(body) ? { t: 'var', name: body } : { t: 'dyn' });
@@ -167,6 +167,7 @@ function lexInto(
       push({ t: 'dyn' });
       let j = i + 2;
       while (j < src.length && src[j] !== "'") j += src[j] === '\\' ? 2 : 1;
+      if (j >= src.length) bad.v = true;
       return Math.min(j, src.length - 1);
     }
     if (n === '"') {
@@ -187,6 +188,7 @@ function lexInto(
   const backtick = (i: number): number => {
     let j = i + 1;
     while (j < src.length && src[j] !== '`') j += src[j] === '\\' ? 2 : 1;
+    if (j >= src.length) bad.v = true;
     push({ t: 'dyn' });
     nested(src.slice(i + 1, j).replace(/\\([`$\\])/g, '$1'));
     return Math.min(j, src.length - 1);
@@ -205,6 +207,7 @@ function lexInto(
       else if (c === '`') j = backtick(j);
       else lit += c;
     }
+    bad.v = true;
     return j;
   };
 
@@ -224,6 +227,7 @@ function lexInto(
       startWord();
       quoted = true;
       const j = src.indexOf("'", i + 1);
+      if (j < 0) bad.v = true;
       const end = j < 0 ? src.length : j;
       lit += src.slice(i + 1, end);
       i = end;
@@ -235,6 +239,10 @@ function lexInto(
       i = dollar(i);
     } else if (c === '`') {
       i = backtick(i);
+    } else if (c === '#' && !inWord) {
+      // A comment runs to the end of the line.
+      const j = src.indexOf('\n', i);
+      i = (j < 0 ? src.length : j) - 1;
     } else if (c === ' ' || c === '\t') {
       endWord();
     } else if (c === '\n' || c === '\r' || c === ';') {
@@ -245,7 +253,7 @@ function lexInto(
         i++;
       } else if (src[i + 1] === '>') {
         endWord();
-        pendingRedirect = 'out';
+        pendingRedirect = true;
         i += src[i + 2] === '>' ? 2 : 1;
       } else endCmd('seq');
     } else if (c === '|') {
@@ -256,6 +264,18 @@ function lexInto(
         if (src[i + 1] === '&') i++;
         endCmd('pipe');
       }
+    } else if (c === '(' && inWord) {
+      // zsh glob group / qualifier mid-word (`.e(nv|x)`): part of the word, a wildcard.
+      let d = 0;
+      let j = i;
+      for (; j < src.length; j++) {
+        if (src[j] === '(') d++;
+        else if (src[j] === ')' && --d === 0) break;
+      }
+      if (j >= src.length) bad.v = true;
+      lit += src.slice(i, j + 1);
+      glob = true;
+      i = j;
     } else if (c === '(') {
       parens++;
       endCmd('group');
@@ -270,7 +290,7 @@ function lexInto(
       if (src[i + 1] === '(') {
         // Process substitution: a computed path, and commands of its own.
         push({ t: 'dyn' });
-        i = depth >= MAX_DEPTH ? src.length : lexInto(src, i + 2, out, depth + 1, true) - 1;
+        i = depth >= MAX_DEPTH ? src.length : lexInto(src, i + 2, out, depth + 1, true, bad) - 1;
         continue;
       }
       // A bare fd number (`2>`) belongs to the operator, not the arguments.
@@ -280,11 +300,13 @@ function lexInto(
       } else endWord();
       let j = i + 1;
       while (j < src.length && '<>&|'.includes(src[j])) j++;
-      pendingRedirect = c === '<' ? 'in' : 'out';
+      pendingRedirect = true;
       i = j - 1;
     } else {
+      const mid = inWord;
       startWord();
-      if ('*?[{'.includes(c)) glob = true;
+      // zsh extended glob characters count only mid-word (`~` first is the home dir).
+      if ('*?[{'.includes(c) || (mid && '^~#'.includes(c))) glob = true;
       if (c === '~' && lit === '' && parts.length === 0 && !quoted) {
         let j = i + 1;
         while (j < src.length && !/[\s/;&|()<>]/.test(src[j])) j++;
@@ -297,14 +319,17 @@ function lexInto(
       lit += c;
     }
   }
+  if (untilParen) bad.v = true;
   endCmd('seq');
   return i;
 }
 
-function lexShell(src: string): Cmd[] {
+/** Lexes a command line; `bad` is true when a quote, substitution or group is left open. */
+function lexShell(src: string): { cmds: Cmd[]; bad: boolean } {
   const out: Cmd[] = [];
-  lexInto(src, 0, out, 0, false);
-  return out;
+  const bad = { v: false };
+  lexInto(src, 0, out, 0, false, bad);
+  return { cmds: out, bad: bad.v };
 }
 
 /** A word after expansion. `text` carries `UNRESOLVED` where an expansion was unknown. */
@@ -326,10 +351,12 @@ export interface ShellCommand {
   cwds: string[];
   /** The cwd became unknown at or before this command (a `cd` the guard could not resolve). */
   unknownCwd: boolean;
-  /** Reads stdin from a pipe or an input redirect, so a search with no path reads that. */
-  stdin: boolean;
+  /** A real `|` pipe from the command before feeds its stdin. */
+  pipedIn: boolean;
   /** Arguments come from `xargs`, so its paths are not visible here. */
   viaXargs: boolean;
+  /** Runs in another dir by a wrapper or option (`env -C`, `sudo -D`, `git -C`, `make -C`, `tar -C`). */
+  chdir: boolean;
 }
 
 export interface ShellAnalysis {
@@ -345,7 +372,8 @@ export interface ShellAnalysis {
 // present, no variable is resolved.
 const DYNAMIC_BINDING_RE =
   /(?:^|[^\w-])(?:for|select|while|until|read|getopts|mapfile|readarray|eval|let|source|unset|alias|function)(?=$|[^\w-])|\(\(|(?:^|[\s;&|(])\.\s|\bprintf\s+-v\b|\b(?:declare|typeset|local)\s+-\w*n|\w\s*\(\s*\)/;
-const ASSIGN_RE = /^([A-Za-z_][A-Za-z0-9_]*)=/;
+// `NAME=`, plus `NAME+=` and `NAME[i]=`: the last two are treated as rebinds.
+const ASSIGN_RE = /^([A-Za-z_][A-Za-z0-9_]*)(\[[^\]]*\])?(\+)?=/;
 const DECL_BUILTINS = new Set(['export', 'readonly', 'declare', 'typeset', 'local']);
 const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh']);
 const MAX_CWDS = 32;
@@ -354,15 +382,36 @@ function baseName(p: string): string {
   return p.slice(p.lastIndexOf('/') + 1);
 }
 
-/** Strips command wrappers; returns the real command's index in `w` (or w.length). */
-function unwrap(w: ShellWord[], from: number): { idx: number; viaXargs: boolean } {
+interface Unwrapped {
+  /** Index of the real command in the argv (or its length). */
+  idx: number;
+  viaXargs: boolean;
+  /** `env -C` / `sudo -D` (or `--chdir`) was given; `dir` is its value. */
+  chdir: boolean;
+  dir?: ShellWord;
+}
+
+/** Strips command wrappers (`sudo`, `env`, `nice`, `xargs`, …) and notes a `--chdir` they apply. */
+function unwrap(w: ShellWord[], from: number): Unwrapped {
+  const r: Unwrapped = { idx: from, viaXargs: false, chdir: false };
   let i = from;
-  let viaXargs = false;
-  const skipOpts = (valued: string): void => {
+  const skipOpts = (valued: string, chdirShort?: string): void => {
     while (i < w.length && w[i].text.startsWith('-') && w[i].text.length > 1) {
-      const t = w[i].text;
+      const word = w[i];
+      const t = word.text;
       i++;
       if (t === '--') return;
+      if (chdirShort && (t === '--chdir' || t.startsWith('--chdir='))) {
+        r.chdir = true;
+        r.dir = t === '--chdir' ? w[i++] : { ...word, text: t.slice(8) };
+        continue;
+      }
+      const k = chdirShort && !t.startsWith('--') ? t.indexOf(chdirShort, 1) : -1;
+      if (k > 0) {
+        r.chdir = true;
+        r.dir = k + 1 < t.length ? { ...word, text: t.slice(k + 1) } : w[i++];
+        continue;
+      }
       if (!t.startsWith('--') && valued.includes(t[t.length - 1]) && i < w.length) i++;
     }
   };
@@ -376,23 +425,26 @@ function unwrap(w: ShellWord[], from: number): { idx: number; viaXargs: boolean 
       skipOpts('n');
     } else if (n === 'sudo' || n === 'doas') {
       i++;
-      skipOpts('ugCDhprtTU');
+      skipOpts('ugChprtTU', 'D');
     } else if (n === 'env') {
       i++;
-      skipOpts('uCPS');
+      skipOpts('uPS', 'C');
       while (i < w.length && ASSIGN_RE.test(w[i].text)) i++;
     } else if (n === 'timeout' || n === 'gtimeout') {
       i++;
       skipOpts('sk');
       i++; // duration
     } else if (n === 'xargs') {
-      viaXargs = true;
+      r.viaXargs = true;
       i++;
       skipOpts('IiLlnPsdEa');
     } else break;
   }
-  return { idx: i, viaXargs };
+  r.idx = i;
+  return r;
 }
+
+const DIR_OPTION_TOOLS = new Set(['git', 'make', 'gmake', 'tar', 'gtar', 'bsdtar']);
 
 interface State {
   vars: Map<string, string>;
@@ -493,7 +545,17 @@ function changeDir(name: string, args: ShellWord[], st: State): void {
     unknown();
     return;
   }
+  // A bare relative target (`cd name`) is looked up in CDPATH first.
+  const bareRelative = !isAbsolute(target) && !/^\.\.?(?:\/|$)/.test(target);
+  if (bareRelative && (st.assignCount.has('CDPATH') || process.env.CDPATH !== undefined)) {
+    unknown();
+    return;
+  }
   const next = cdTargets(st.cur, target);
+  if (bareRelative && ![...next].some(isDir)) {
+    unknown();
+    return;
+  }
   if (next.size > MAX_CWDS) {
     unknown();
     return;
@@ -528,6 +590,10 @@ function run(cmds: Cmd[], st: State): void {
     const assign = (w: ShellWord): void => {
       const m = ASSIGN_RE.exec(w.text);
       if (!m) return;
+      if (m[2] !== undefined || m[3] !== undefined) {
+        st.vars.delete(m[1]); // `X+=…` / `X[i]=…`
+        return;
+      }
       let value = w.text.slice(m[0].length);
       const home = st.vars.get('HOME');
       if (value === '~' || value.startsWith('~/')) {
@@ -540,9 +606,38 @@ function run(cmds: Cmd[], st: State): void {
     };
     if (first === argv.length) for (const w of argv) assign(w);
     else for (let k = 0; k < first; k++) st.vars.delete(ASSIGN_RE.exec(argv[k].text)?.[1] ?? '');
-    const { idx, viaXargs } = unwrap(argv, first);
-    const name = idx < argv.length ? baseName(argv[idx].text) : '';
-    const args = argv.slice(idx + 1);
+    const u = unwrap(argv, first);
+    const name = u.idx < argv.length ? baseName(argv[u.idx].text) : '';
+    const args = argv.slice(u.idx + 1);
+    let cmdCwds = [...st.cur];
+    let cmdUnknown = st.unknown;
+    let chdir = false;
+    const otherDir = (d: ShellWord | undefined): string[] => {
+      chdir = true;
+      if (d?.resolved && !d.glob && d.text !== '') {
+        const t = [...cdTargets(st.cur, d.text)];
+        for (const c of t) st.all.add(c);
+        return t;
+      }
+      cmdUnknown = true;
+      return [];
+    };
+    if (u.chdir) cmdCwds = otherDir(u.dir);
+    if (DIR_OPTION_TOOLS.has(name)) {
+      // `-C dir` / `--directory=dir` (git also `--git-dir`, `--work-tree`): its paths resolve there.
+      for (let k = 0; k < args.length; k++) {
+        const t = args[k].text;
+        let d: ShellWord | undefined;
+        if (t === '-C' || t === '--directory' || t === '--git-dir' || t === '--work-tree') {
+          d = args[k + 1] ?? { text: '', resolved: false, glob: false };
+        } else if (/^--(?:directory|git-dir|work-tree)=/.test(t)) {
+          d = { ...args[k], text: t.slice(t.indexOf('=') + 1) };
+        } else if (name !== 'git' && /^-C./.test(t)) d = { ...args[k], text: t.slice(2) };
+        if (d === undefined) continue;
+        cmdCwds.push(...otherDir(d));
+        cmdUnknown = true;
+      }
+    }
     if (DECL_BUILTINS.has(name)) for (const w of args) assign(w);
     if (name === 'cd' || name === 'chdir' || name === 'pushd' || name === 'popd') {
       changeDir(name, args, st);
@@ -555,10 +650,11 @@ function run(cmds: Cmd[], st: State): void {
       name,
       args,
       words: all,
-      cwds: [...st.cur],
-      unknownCwd: st.unknown,
-      stdin: cmd.sep === 'pipe' || cmd.words.some((w) => w.stdin),
-      viaXargs,
+      cwds: cmdCwds,
+      unknownCwd: cmdUnknown,
+      pipedIn: cmd.sep === 'pipe',
+      viaXargs: u.viaXargs,
+      chdir,
     });
     // `sh -c 'script'` and `eval …` run code the guard can read: follow it inline.
     let script: ShellWord | ShellWord[] | undefined;
@@ -577,7 +673,8 @@ function run(cmds: Cmd[], st: State): void {
         st.cur = new Set();
         st.chainClean = false;
       } else {
-        const inner = lexShell(ws.map((w) => w.text).join(' '));
+        const { cmds: inner, bad } = lexShell(ws.map((w) => w.text).join(' '));
+        if (bad) st.unknown = true;
         if (inner[0]) inner[0].sep = 'group';
         st.depth++;
         run(inner, st);
@@ -593,14 +690,14 @@ function run(cmds: Cmd[], st: State): void {
  * through a command line. `baseCwd` is the session cwd.
  */
 export function analyzeShell(src: string, baseCwd: string): ShellAnalysis {
-  const cmds = lexShell(src);
+  const { cmds, bad } = lexShell(src);
   const resolveVars = !DYNAMIC_BINDING_RE.test(src);
   const assignCount = new Map<string, number>();
   for (const c of cmds) {
     for (const w of c.words) {
       const p = w.parts[0];
       const m = p?.t === 'lit' ? ASSIGN_RE.exec(p.s) : null;
-      if (m) assignCount.set(m[1], (assignCount.get(m[1]) ?? 0) + 1);
+      if (m) assignCount.set(m[1], (assignCount.get(m[1]) ?? 0) + (m[2] || m[3] ? 2 : 1));
     }
   }
   const vars = new Map<string, string>();
@@ -620,225 +717,503 @@ export function analyzeShell(src: string, baseCwd: string): ShellAnalysis {
     commands: [],
     depth: 0,
   };
+  // An unterminated quote or substitution: the parse can't be trusted, so fail closed.
+  if (bad) st.unknown = true;
   run(cmds, st);
   return { commands: st.commands, allCwds: [...st.all], unknownCwd: st.unknown };
 }
 
-/** What a recursive search command reads, as far as its argv shows. */
+/** What a search-capable command reads, as far as its argv shows. */
 export interface SearchSpec {
   /** Directories or files it searches; empty means the cwd (or stdin, see `readsStdin`). */
   roots: ShellWord[];
-  /** No path given and input comes from a pipe or redirect, so nothing on disk is searched. */
+  /** Also search the cwd: an unknown option may have taken the root as its value. */
+  plusCwd: boolean;
+  /** No root given and a real `|` pipe feeds it, so it reads the pipe. */
   readsStdin: boolean;
   /** The paths come from stdin (`xargs`), so the guard can't see them. */
   rootsUnknown: boolean;
-  /** rg-style globs (`-g`, `--glob`, `--iglob`), in order; `fold` for case-insensitive ones. */
-  globs: { glob: string; fold: boolean }[];
-  /** grep `--exclude-dir=` values. */
-  excludeDirs: string[];
-  /** grep `--exclude=` values. */
-  excludeFiles: string[];
-  /** grep `--include=` values. */
-  includes: string[];
+  /** Follows symlinks while recursing. */
+  follows: boolean;
 }
 
-const GREP_NAMES = new Set(['grep', 'egrep', 'fgrep', 'ggrep']);
-const GREP_LONG_VALUE = new Set([
-  '--regexp',
-  '--file',
-  '--max-count',
-  '--after-context',
-  '--before-context',
-  '--context',
-  '--directories',
-  '--devices',
-  '--exclude',
-  '--exclude-from',
-  '--exclude-dir',
-  '--include',
-  '--label',
-  '--binary-files',
-  '--group-separator',
-]);
-const RG_LONG_VALUE = new Set([
-  '--regexp',
-  '--file',
-  '--glob',
-  '--iglob',
-  '--type',
-  '--type-not',
-  '--type-add',
-  '--type-clear',
-  '--max-count',
-  '--after-context',
-  '--before-context',
-  '--context',
-  '--max-columns',
-  '--threads',
-  '--encoding',
-  '--replace',
-  '--colors',
-  '--color',
-  '--sort',
-  '--sortr',
-  '--pre',
-  '--pre-glob',
-  '--max-depth',
-  '--maxdepth',
-  '--max-filesize',
-  '--path-separator',
-  '--context-separator',
-  '--field-match-separator',
-  '--field-context-separator',
-  '--engine',
-  '--dfa-size-limit',
-  '--regex-size-limit',
-  '--ignore-file',
-  '--hyperlink-format',
-  '--generate',
-]);
-// rg modes that print names, help or config, not file contents.
-const RG_NO_CONTENT = new Set([
-  '--files',
-  '--type-list',
-  '--version',
-  '--help',
-  '-V',
-  '-h',
-  '--pcre2-version',
-]);
-const FIND_READ_ACTIONS = new Set(['-exec', '-execdir', '-ok', '-okdir']);
+type OptTable = { long: Map<string, boolean>; shortFlags: string; shortValue: string };
 
-function emptySpec(): SearchSpec {
-  return {
-    roots: [],
-    readsStdin: false,
-    rootsUnknown: false,
-    globs: [],
-    excludeDirs: [],
-    excludeFiles: [],
-    includes: [],
-  };
-}
-
-/** A literal option value (no expansion, no glob), else undefined. */
-function literal(w: ShellWord | undefined): string | undefined {
-  return w?.resolved ? w.text : undefined;
-}
-
-/** Splits grep/rg-style argv into options (handed to `onOpt`) and positionals. */
-function scanArgs(
-  args: ShellWord[],
-  longValue: Set<string>,
+const table = (
+  flags: string[],
+  valued: string[],
+  shortFlags: string,
   shortValue: string,
-  onOpt: (name: string, value: ShellWord | undefined) => void,
-): ShellWord[] {
-  const positional: ShellWord[] = [];
+): OptTable => ({
+  long: new Map([
+    ...flags.map((f) => [f, false] as const),
+    ...valued.map((v) => [v, true] as const),
+  ]),
+  shortFlags,
+  shortValue,
+});
+
+const GREP_OPTS = table(
+  [
+    'ignore-case',
+    'no-ignore-case',
+    'word-regexp',
+    'line-regexp',
+    'null-data',
+    'no-messages',
+    'invert-match',
+    'version',
+    'help',
+    'byte-offset',
+    'line-number',
+    'no-line-number',
+    'line-buffered',
+    'with-filename',
+    'no-filename',
+    'only-matching',
+    'quiet',
+    'silent',
+    'text',
+    'recursive',
+    'dereference-recursive',
+    'files-without-match',
+    'files-with-matches',
+    'count',
+    'initial-tab',
+    'null',
+    'color',
+    'colour',
+    'binary',
+    'extended-regexp',
+    'fixed-strings',
+    'basic-regexp',
+    'perl-regexp',
+    'no-group-separator',
+  ],
+  [
+    'regexp',
+    'file',
+    'max-count',
+    'label',
+    'binary-files',
+    'directories',
+    'devices',
+    'include',
+    'exclude',
+    'exclude-from',
+    'exclude-dir',
+    'before-context',
+    'after-context',
+    'context',
+    'group-separator',
+  ],
+  'EFGPiyvwxcLlobHhnTuZzaUVqsrRIJMNOSp0123456789',
+  'efmABCdD',
+);
+const RG_OPTS = table(
+  [
+    'hidden',
+    'no-ignore',
+    'no-ignore-vcs',
+    'no-ignore-parent',
+    'no-ignore-dot',
+    'no-ignore-global',
+    'no-ignore-exclude',
+    'no-ignore-files',
+    'ignore-case',
+    'smart-case',
+    'case-sensitive',
+    'fixed-strings',
+    'word-regexp',
+    'line-regexp',
+    'line-number',
+    'no-line-number',
+    'count',
+    'count-matches',
+    'files-with-matches',
+    'files-without-match',
+    'json',
+    'vimgrep',
+    'heading',
+    'no-heading',
+    'with-filename',
+    'no-filename',
+    'only-matching',
+    'invert-match',
+    'multiline',
+    'multiline-dotall',
+    'pcre2',
+    'null',
+    'null-data',
+    'text',
+    'binary',
+    'search-zip',
+    'unrestricted',
+    'follow',
+    'no-messages',
+    'quiet',
+    'stats',
+    'trim',
+    'column',
+    'no-column',
+    'byte-offset',
+    'crlf',
+    'passthru',
+    'no-config',
+    'one-file-system',
+    'sort-files',
+    'line-buffered',
+    'block-buffered',
+    'debug',
+    'trace',
+    'files',
+    'type-list',
+    'version',
+    'help',
+    'pcre2-version',
+    'glob-case-insensitive',
+    'include-zero',
+    'pretty',
+    'no-unicode',
+    'mmap',
+    'no-mmap',
+    'max-columns-preview',
+    'no-require-git',
+    'auto-hybrid-regex',
+    'no-pcre2-unicode',
+  ],
+  [
+    'regexp',
+    'file',
+    'glob',
+    'iglob',
+    'type',
+    'type-not',
+    'type-add',
+    'type-clear',
+    'max-count',
+    'after-context',
+    'before-context',
+    'context',
+    'max-columns',
+    'threads',
+    'encoding',
+    'replace',
+    'colors',
+    'color',
+    'sort',
+    'sortr',
+    'pre',
+    'pre-glob',
+    'max-depth',
+    'maxdepth',
+    'max-filesize',
+    'path-separator',
+    'context-separator',
+    'field-match-separator',
+    'field-context-separator',
+    'engine',
+    'dfa-size-limit',
+    'regex-size-limit',
+    'ignore-file',
+    'hyperlink-format',
+    'generate',
+  ],
+  'FHILNPSUVabchilnopqsuvwxz0.',
+  'ABCEMdefgjmrtT',
+);
+const GIT_GREP_OPTS = table(
+  [
+    'cached',
+    'no-index',
+    'untracked',
+    'no-exclude-standard',
+    'exclude-standard',
+    'recurse-submodules',
+    'text',
+    'textconv',
+    'no-textconv',
+    'ignore-case',
+    'word-regexp',
+    'invert-match',
+    'full-name',
+    'extended-regexp',
+    'basic-regexp',
+    'perl-regexp',
+    'fixed-strings',
+    'line-number',
+    'column',
+    'files-with-matches',
+    'name-only',
+    'files-without-match',
+    'null',
+    'only-matching',
+    'count',
+    'color',
+    'no-color',
+    'break',
+    'heading',
+    'show-function',
+    'function-context',
+    'and',
+    'or',
+    'not',
+    'all-match',
+    'quiet',
+  ],
+  [
+    'max-depth',
+    'threads',
+    'context',
+    'after-context',
+    'before-context',
+    'max-count',
+    'open-files-in-pager',
+  ],
+  'aiIvwhHEGPFnlLzocWpq0123456789',
+  'efABCmO',
+);
+const FD_OPTS = table(
+  [
+    'hidden',
+    'no-ignore',
+    'no-ignore-vcs',
+    'unrestricted',
+    'case-sensitive',
+    'ignore-case',
+    'glob',
+    'regex',
+    'fixed-strings',
+    'absolute-path',
+    'list-details',
+    'follow',
+    'full-path',
+    'print0',
+    'prune',
+    'one-file-system',
+    'quiet',
+    'show-errors',
+    'help',
+    'version',
+  ],
+  [
+    'max-depth',
+    'min-depth',
+    'exact-depth',
+    'type',
+    'extension',
+    'exclude',
+    'size',
+    'changed-within',
+    'changed-before',
+    'owner',
+    'color',
+    'threads',
+    'max-results',
+    'search-path',
+    'base-directory',
+    'path-separator',
+    'ignore-file',
+    'format',
+    'and',
+  ],
+  'HIusiglLpaq01hV',
+  'dtecjSEo',
+);
+
+/** Resolves a long option the way getopt does: an exact name, or a unique prefix. */
+function longOpt(name: string, t: OptTable): { name: string; valued: boolean } | undefined {
+  const exact = t.long.get(name);
+  if (exact !== undefined) return { name, valued: exact };
+  const hits = [...t.long.keys()].filter((k) => k.startsWith(name));
+  return hits.length === 1 ? { name: hits[0], valued: t.long.get(hits[0]) ?? false } : undefined;
+}
+
+interface Scan {
+  positional: ShellWord[];
+  /** Options seen, by canonical name (`-r`, `recursive`), with their values. */
+  opts: { name: string; value?: string }[];
+  /** An option the table doesn't know. */
+  unknown: boolean;
+}
+
+/** getopt-style scan of `args`; stops treating words as options after `--` (and after `stopAt`). */
+function scan(args: ShellWord[], t: OptTable, stopAt?: Set<string>): Scan {
+  const out: Scan = { positional: [], opts: [], unknown: false };
   let done = false;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
-    const t = a.text;
-    if (done || !a.resolved || !t.startsWith('-') || t === '-') {
-      positional.push(a);
+    const w = a.text;
+    if (done || !a.resolved || !w.startsWith('-') || w === '-') {
+      out.positional.push(a);
       continue;
     }
-    if (t === '--') {
+    if (w === '--') {
       done = true;
       continue;
     }
-    if (t.startsWith('--')) {
-      const eq = t.indexOf('=');
-      const name = eq < 0 ? t : t.slice(0, eq);
-      let value: ShellWord | undefined;
-      if (eq >= 0) value = { ...a, text: t.slice(eq + 1) };
-      else if (longValue.has(name)) value = args[++i];
-      onOpt(name, value);
+    if (w.startsWith('--')) {
+      const eq = w.indexOf('=');
+      const o = longOpt(eq < 0 ? w.slice(2) : w.slice(2, eq), t);
+      if (!o) {
+        out.unknown = true;
+        continue;
+      }
+      let value = eq >= 0 ? w.slice(eq + 1) : undefined;
+      if (value === undefined && o.valued) value = args[++i]?.text;
+      out.opts.push({ name: o.name, value });
+      if (stopAt?.has(o.name)) done = true;
       continue;
     }
-    for (let k = 1; k < t.length; k++) {
-      const ch = t[k];
-      if (shortValue.includes(ch)) {
-        const value = k + 1 < t.length ? { ...a, text: t.slice(k + 1) } : args[++i];
-        onOpt(`-${ch}`, value);
+    for (let k = 1; k < w.length; k++) {
+      const ch = w[k];
+      if (t.shortValue.includes(ch)) {
+        const value = k + 1 < w.length ? w.slice(k + 1) : args[++i]?.text;
+        out.opts.push({ name: `-${ch}`, value });
+        if (stopAt?.has(`-${ch}`)) done = true;
         break;
       }
-      onOpt(`-${ch}`, undefined);
+      if (!t.shortFlags.includes(ch)) out.unknown = true;
+      out.opts.push({ name: `-${ch}` });
     }
   }
-  return positional;
+  return out;
+}
+
+const has = (s: Scan, ...names: string[]): boolean => s.opts.some((o) => names.includes(o.name));
+
+/** `--directories` / `-d` take `read`, `recurse` or `skip`, by any unambiguous prefix. */
+function recursesDirs(v: string | undefined): boolean {
+  const x = (v ?? '').toLowerCase();
+  const clearly = (w: string): boolean => x !== '' && w.startsWith(x) && !'recurse'.startsWith(x);
+  return !(clearly('read') || clearly('skip'));
+}
+
+function envNames(raw: string, name: string): boolean {
+  return new RegExp(`\\b${name}\\b`).test(raw) || process.env[name] !== undefined;
 }
 
 /**
- * The search a grep / rg / ag / ack / find command makes, or null when it is
- * not a recursive content search (plain grep on files, `find` that only lists
- * names, `rg --files`).
+ * The search a command makes, or null when it reads no directory tree. Fail
+ * closed: an option the guard doesn't know counts as recursive and may have
+ * swallowed the root; exclusions, include globs and types earn no credit.
  */
 export function searchSpecOf(c: ShellCommand, raw: string): SearchSpec | null {
-  const spec = emptySpec();
-  // `xargs` appends paths from stdin, whatever the argv shows.
-  spec.rootsUnknown = c.viaXargs;
-  if (GREP_NAMES.has(c.name)) {
-    let recursive = false;
-    let patternInOption = false;
-    const pos = scanArgs(c.args, GREP_LONG_VALUE, 'efmABCdD', (name, value) => {
-      const v = literal(value);
-      if (name === '-r' || name === '-R' || name === '--recursive') recursive = true;
-      else if (name === '--dereference-recursive') recursive = true;
-      else if ((name === '-d' || name === '--directories') && v === 'recurse') recursive = true;
-      else if (name === '-e' || name === '-f' || name === '--regexp' || name === '--file') {
-        patternInOption = true;
-      } else if (name === '--exclude-dir' && v !== undefined) spec.excludeDirs.push(v);
-      else if (name === '--exclude' && v !== undefined) spec.excludeFiles.push(v);
-      else if (name === '--include' && v !== undefined) spec.includes.push(v);
-    });
+  const spec: SearchSpec = {
+    roots: [],
+    plusCwd: false,
+    readsStdin: false,
+    // `xargs` appends paths from stdin, whatever the argv shows.
+    rootsUnknown: c.viaXargs,
+    follows: false,
+  };
+  const pipeOnly = (): void => {
+    if (spec.roots.length === 0 && c.pipedIn) spec.readsStdin = true;
+  };
+  const afterPattern = (s: Scan, inOption: boolean): ShellWord[] =>
+    inOption ? s.positional : s.positional.slice(1);
+  const name = c.name;
+  if (name === 'grep' || name === 'egrep' || name === 'fgrep' || name === 'ggrep') {
+    const s = scan(c.args, GREP_OPTS);
+    const recursive =
+      has(s, '-r', '-R', 'recursive', 'dereference-recursive') ||
+      s.opts.some((o) => (o.name === '-d' || o.name === 'directories') && recursesDirs(o.value)) ||
+      s.unknown ||
+      envNames(raw, 'GREP_OPTIONS');
     if (!recursive) return null;
-    spec.roots = patternInOption ? pos : pos.slice(1);
-    // grep -r with no file searches the cwd even when stdin is a pipe (GNU).
+    spec.follows = has(s, '-R', 'dereference-recursive', '-S');
+    spec.roots = afterPattern(s, has(s, '-e', '-f', 'regexp', 'file'));
+    spec.plusCwd = s.unknown;
+    return spec; // grep -r with no file searches the cwd even under a pipe
+  }
+  if (name === 'ugrep' || name === 'ug') {
+    const s = scan(c.args, GREP_OPTS);
+    spec.follows = has(s, '-R', 'dereference-recursive', '-S');
+    spec.roots = afterPattern(s, has(s, '-e', '-f', 'regexp', 'file'));
+    spec.plusCwd = s.unknown;
     return spec;
   }
-  if (c.name === 'rg') {
-    let patternInOption = false;
-    let foldAll = false;
-    let noContent = false;
-    const pos = scanArgs(c.args, RG_LONG_VALUE, 'efgtTmABCMjEdr', (name, value) => {
-      if (RG_NO_CONTENT.has(name)) noContent = true;
-      else if (name === '-e' || name === '-f' || name === '--regexp' || name === '--file') {
-        patternInOption = true;
-      } else if (name === '--glob-case-insensitive') foldAll = true;
-      else if (name === '-g' || name === '--glob' || name === '--iglob') {
-        const v = literal(value);
-        // An unreadable glob is dropped: it can only exclude, and exclusions are never assumed.
-        if (v !== undefined) spec.globs.push({ glob: v, fold: name === '--iglob' });
-      }
-    });
-    if (noContent) return null;
-    if (foldAll) for (const g of spec.globs) g.fold = true;
-    spec.roots = patternInOption ? pos : pos.slice(1);
-    if (spec.roots.length === 0 && c.stdin) spec.readsStdin = true;
+  if (name === 'rg' || name === 'ripgrep') {
+    const s = scan(c.args, RG_OPTS);
+    if (has(s, 'version', 'help', '-V', '-h', 'type-list', 'pcre2-version')) return null;
+    spec.follows =
+      has(s, '-L', 'follow') || (envNames(raw, 'RIPGREP_CONFIG_PATH') && !has(s, 'no-config'));
+    spec.roots = has(s, 'files')
+      ? s.positional
+      : afterPattern(s, has(s, '-e', '-f', 'regexp', 'file'));
+    spec.plusCwd = s.unknown;
+    pipeOnly();
     return spec;
   }
-  if (c.name === 'ag' || c.name === 'ack' || c.name === 'ack-grep') {
-    const pos = c.args.filter((a) => !(a.resolved && a.text.startsWith('-')));
-    spec.roots = pos.slice(1);
-    if (spec.roots.length === 0 && c.stdin) spec.readsStdin = true;
+  if (name === 'ag' || name === 'ack' || name === 'ack-grep') {
+    const opts = c.args.filter((a) => a.resolved && a.text.startsWith('-'));
+    spec.roots = c.args.filter((a) => !opts.includes(a)).slice(1);
+    spec.follows = opts.some(
+      (a) => a.text === '--follow' || (name === 'ag' && /^-[a-zA-Z]*f/.test(a.text)),
+    );
+    // Option arity is not modelled, so any option may have taken the root.
+    spec.plusCwd = opts.length > 0;
+    pipeOnly();
     return spec;
   }
-  if (c.name === 'find') {
-    const reads =
-      c.args.some((a) => FIND_READ_ACTIONS.has(a.text)) ||
-      /(?:^|[^\w-])xargs(?=$|[^\w-])/.test(raw);
-    if (!reads) return null;
+  if (name === 'git') {
+    // `git [global options] grep …`
+    let i = 0;
+    while (i < c.args.length && c.args[i].text.startsWith('-')) {
+      i += /^-[Cc]$|^--(?:git-dir|work-tree|namespace|exec-path|config-env)$/.test(c.args[i].text)
+        ? 2
+        : 1;
+    }
+    if (c.args[i]?.text !== 'grep') return null;
+    const s = scan(c.args.slice(i + 1), GIT_GREP_OPTS);
+    spec.roots = afterPattern(s, has(s, '-e', '-f'));
+    spec.plusCwd = s.unknown;
+    return spec;
+  }
+  if (name === 'find') {
     let i = 0;
     while (i < c.args.length && /^-(?:[HLP]|D|O\d*)$/.test(c.args[i].text)) {
+      if (c.args[i].text === '-L' || c.args[i].text === '-H') spec.follows = true;
       i += c.args[i].text === '-D' ? 2 : 1;
     }
-    const roots: ShellWord[] = [];
     for (; i < c.args.length; i++) {
       const t = c.args[i].text;
       if (c.args[i].resolved && (t.startsWith('-') || t === '(' || t === '!')) break;
-      roots.push(c.args[i]);
+      spec.roots.push(c.args[i]);
     }
-    spec.roots = roots;
+    if (c.args.some((a) => a.text === '-follow')) spec.follows = true;
+    return spec;
+  }
+  if (name === 'fd' || name === 'fdfind') {
+    const s = scan(c.args, FD_OPTS, new Set(['-x', '-X', 'exec', 'exec-batch']));
+    spec.follows = has(s, '-L', 'follow');
+    spec.roots = s.positional.slice(1);
+    for (const o of s.opts) {
+      if ((o.name === 'search-path' || o.name === 'base-directory') && o.value !== undefined) {
+        spec.roots.push({ text: o.value, resolved: true, glob: false });
+      }
+    }
+    spec.plusCwd = s.unknown;
+    return spec;
+  }
+  if (name === 'tree') {
+    const s = scan(c.args, table([], ['filelimit', 'charset', 'timefmt', 'sort'], '', 'LPIoHT'));
+    spec.follows = has(s, '-l');
+    spec.roots = s.positional;
+    return spec;
+  }
+  if (name === 'du' || name === 'ls') {
+    const flags = c.args
+      .filter((a) => a.resolved && /^-[a-zA-Z]+$/.test(a.text))
+      .map((a) => a.text);
+    const longs = c.args.filter((a) => a.resolved && a.text.startsWith('--')).map((a) => a.text);
+    const reads =
+      name === 'du'
+        ? flags.some((f) => f.includes('a')) || longs.includes('--all')
+        : flags.some((f) => f.includes('R')) || longs.includes('--recursive');
+    if (!reads) return null;
+    spec.follows = flags.some((f) => f.includes('L')) || longs.includes('--dereference');
+    spec.roots = c.args.filter((a) => !(a.resolved && a.text.startsWith('-')));
     return spec;
   }
   return null;

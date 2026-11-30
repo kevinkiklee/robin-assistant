@@ -732,6 +732,10 @@ test('outside blind window: blocks reading/overwriting protected secret files an
     agyShell('c1', 'robin secret exec API_KEY -- cat /u/config/secrets/vault.env'),
     { ...call('s1', 'Grep', { pattern: 'KEY' }), cwd: '/u/config/secrets' },
     { ...agyCall('c1', 'grep_search', { Query: 'KEY' }), cwd: '/u/config/secrets' },
+    // Accepted over-blocks: the raw-text backstop refuses any command naming a
+    // protected basename, even one that only hands the file to a program.
+    { ...bash('s1', 'node --env-file=.env.local dist/server.js'), cwd: '/proj' },
+    { ...bash('s1', 'git check-ignore -q .env.local'), cwd: '/proj' },
   ]) {
     denied(decideGuard(bad, null, now, { protectedPaths }));
   }
@@ -743,8 +747,6 @@ test('outside blind window: blocks reading/overwriting protected secret files an
     bash('s1', 'robin secret list'),
     agyShell('c1', 'robin secret exec API_KEY -- pnpm dev'),
     bash('s1', 'robin secret exec API_KEY -- node dist/server.js'),
-    { ...bash('s1', 'node --env-file=.env.local dist/server.js'), cwd: '/proj' },
-    { ...bash('s1', 'git check-ignore -q .env.local'), cwd: '/proj' },
     bash('s1', 'pnpm dev'),
   ]) {
     assert.deepEqual(decideGuard(ok, null, now, { protectedPaths }), ALLOW, JSON.stringify(ok));

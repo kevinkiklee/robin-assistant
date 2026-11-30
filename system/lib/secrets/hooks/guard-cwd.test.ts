@@ -39,10 +39,10 @@ const bash = (command: string, cwd: string): HookInput => ({
   cwd,
 });
 
+// Most commands below name `secrets` or `.env`, so the raw-text backstop also
+// refuses them; any deny passes. The parse-only test at the end names nothing.
 function expectDenied(cmds: string[], cwd: string, paths: ProtectedPaths): void {
-  for (const cmd of cmds) {
-    assert.equal(isProtectedAccess(bash(cmd, cwd), paths), PROTECTED_READ_REASON, cmd);
-  }
+  for (const cmd of cmds) assert.notEqual(isProtectedAccess(bash(cmd, cwd), paths), null, cmd);
 }
 
 function expectAllowed(cmds: string[], cwd: string, paths: ProtectedPaths): void {
@@ -205,4 +205,28 @@ test('known-cwd cases that were already handled still are, and ordinary reads pa
     repo,
     paths,
   );
+});
+
+test('parse alone: the cwd is followed when the text names no protected file', () => {
+  const { S, P, repo, paths } = fakeTree();
+  const g = 's*/.e*';
+  for (const cmd of [
+    `cd -P ${P} && cat ${g}`,
+    `cd -- ${P} && cat ${g}`,
+    `pushd ${P} && cat ${g}`,
+    `(cd ${P} && cat ${g})`,
+    `{ cd ${P}; cat ${g}; }`,
+    `bash -c "cd ${P} && cat ${g}"`,
+    `X=${P}; cd "$X" && cat ${g}`,
+    `cd $(dirname ${P}/x) && cat ${g}`,
+    'popd && cat s*/.e*',
+  ]) {
+    assert.equal(isProtectedAccess(bash(cmd, repo), paths), PROTECTED_READ_REASON, cmd);
+  }
+  withHome(S, () => {
+    assert.equal(
+      isProtectedAccess(bash(`cd ~/prot && cat ${g}`, repo), paths),
+      PROTECTED_READ_REASON,
+    );
+  });
 });

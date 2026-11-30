@@ -24,6 +24,11 @@ import type { HookInput } from './io.ts';
 
 const darwin = process.platform === 'darwin';
 
+/** A shell read of a protected path: the path check or, when the text names it, the raw-text backstop. */
+function shellDenied(r: string | null): boolean {
+  return r === PROTECTED_READ_REASON || (r?.startsWith('This command names a protected') ?? false);
+}
+
 /**
  * A scratch tree (left un-realpathed: on macOS tmpdir() sits behind the
  * /var → /private/var symlink, which is part of what is under test):
@@ -109,7 +114,7 @@ test('protected path: a case variant is protected on darwin (APFS is case-insens
     isProtectedAccess(write(`${root}/PROJ/.env.local`), paths),
     PROTECTED_OVERWRITE_REASON,
   );
-  assert.equal(isProtectedAccess(bash(`cat ${root}/SECRETS/.env`), paths), PROTECTED_READ_REASON);
+  assert.ok(shellDenied(isProtectedAccess(bash(`cat ${root}/SECRETS/.env`), paths)));
 });
 
 test('protected path: a not-yet-existing file under a protected dir is protected, via any spelling', () => {
@@ -129,8 +134,10 @@ test('protected path: a not-yet-existing file under a protected dir is protected
 
 test('protected path: a shell reader through a symlink is protected', () => {
   const { root, paths } = tree();
-  assert.equal(isProtectedAccess(bash(`cat ${root}/alias/.env`), paths), PROTECTED_READ_REASON);
-  assert.equal(isProtectedAccess(bash('cat alias/.env', root), paths), PROTECTED_READ_REASON);
+  assert.ok(shellDenied(isProtectedAccess(bash(`cat ${root}/alias/.env`), paths)));
+  assert.ok(shellDenied(isProtectedAccess(bash('cat alias/.env', root), paths)));
+  // Without the name in the text, the path check alone still follows the symlink.
+  assert.equal(isProtectedAccess(bash('cat alias/.e?v', root), paths), PROTECTED_READ_REASON);
 });
 
 test('loadProtectedPaths: a set built from a symlinked spelling protects the real path', () => {
@@ -173,7 +180,12 @@ test('protected path: a sibling dir sharing the prefix and ordinary files are no
   ]) {
     assert.equal(isProtectedAccess(read(p), paths), null, p);
   }
-  assert.equal(isProtectedAccess(bash(`cat ${root}/secretsX/.env`), paths), null);
+  // The path is not protected, but the text names `.env`, so the raw-text backstop refuses it.
+  assert.match(
+    isProtectedAccess(bash(`cat ${root}/secretsX/.env`), paths) ?? '',
+    /names a protected/,
+  );
+  assert.equal(isProtectedAccess(bash(`cat ${root}/proj/README.md`), paths), null);
 });
 
 // ── secret-scripts/ (no longer written; write-locked) ──────────────────────
@@ -278,7 +290,10 @@ test('logical cd: the reviewer commands that bypass a kernel-only check are deni
     `cd ${S}/l/../prot/secrets && cat .env`,
     `cd /tmp/.. && cd ${P.slice(1)} && cat secrets/.env`,
   ]) {
-    assert.equal(isProtectedAccess(bash(cmd), paths), PROTECTED_READ_REASON, cmd);
+    assert.ok(shellDenied(isProtectedAccess(bash(cmd), paths)), cmd);
+    // The same with the file name spelled as a glob (the backstop still sees `prot/secrets` in two).
+    const globbed = cmd.replace(/\.env$/, '.e?v');
+    assert.ok(shellDenied(isProtectedAccess(bash(globbed), paths)), globbed);
   }
 });
 
