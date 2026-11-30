@@ -17,7 +17,10 @@ function setup() {
   mkdirSync(join(ud, 'config'), { recursive: true });
   writeFileSync(join(ud, 'config', 'operator.yaml'), 'private_terms: [Zephyrton]\n');
   cpSync('githooks', join(repo, 'githooks'), { recursive: true });
-  cpSync('system/scripts/private-scan.mjs', join(repo, 'system/scripts/private-scan.mjs'));
+  // private-scan.mjs imports its sibling term-cache module.
+  for (const f of ['private-scan.mjs', 'private-scan-terms.mjs']) {
+    cpSync(join('system/scripts', f), join(repo, 'system/scripts', f));
+  }
   const env = { ...process.env, ROBIN_USER_DATA_DIR: ud };
   const git = (...args: string[]) => spawnSync('git', args, { cwd: repo, env, encoding: 'utf8' });
   execFileSync('git', ['init', '-q', '--bare', remote]);
