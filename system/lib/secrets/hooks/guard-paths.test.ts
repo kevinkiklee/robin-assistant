@@ -4,6 +4,7 @@ import {
   linkSync,
   mkdirSync,
   mkdtempSync,
+  realpathSync,
   renameSync,
   symlinkSync,
   writeFileSync,
@@ -297,4 +298,71 @@ test('script hash: a swapped, re-moded, hard-linked or symlinked script is refus
     const h = resolveVerifiedScriptHash(dir, file, hashText);
     assert.notEqual(h, hashText('async () => ({ found: false })'));
   }
+});
+
+// ── logical vs kernel resolution (review fix round) ────────────────────────
+//
+// zsh/bash `cd` (and many tools) resolve `..` textually; the kernel resolves
+// it after following symlinks. The guard must deny when EITHER form is
+// protected. Tree (under the realpath of tmpdir, so /tmp/.. tricks diverge):
+//   S/prot/secrets/.env   protected
+//   S/a/b/                real dir
+//   S/l → S/a/b           symlink: S/l/.. is S/a for the kernel, S textually
+
+function logicalTree(): { S: string; paths: ProtectedPaths } {
+  const S = realpathSync(mkdtempSync(join(tmpdir(), 'robin-logical-')));
+  mkdirSync(join(S, 'prot', 'secrets'), { recursive: true });
+  writeFileSync(join(S, 'prot', 'secrets', '.env'), 'FAKE=fake-value-0005\n');
+  mkdirSync(join(S, 'a', 'b'), { recursive: true });
+  symlinkSync(join(S, 'a', 'b'), join(S, 'l'));
+  return {
+    S,
+    paths: {
+      exact: new Set([join(S, 'prot', 'secrets', '.env')]),
+      dirs: new Set([join(S, 'prot', 'secrets')]),
+    },
+  };
+}
+
+test('logical cd: the reviewer commands that bypass a kernel-only check are denied', () => {
+  const { S, paths } = logicalTree();
+  const P = join(S, 'prot');
+  for (const cmd of [
+    `cd /tmp/..${P} && cat secrets/.env`,
+    `cd ${S}/l/../prot && cat secrets/.env`,
+    `cd ${S}/l/../prot/secrets && cat .env`,
+    `cd /tmp/.. && cd ${P.slice(1)} && cat secrets/.env`,
+  ]) {
+    assert.equal(isProtectedAccess(bash(cmd), paths), PROTECTED_READ_REASON, cmd);
+  }
+});
+
+test('logical path: Read of <S>/l/../prot/secrets/.env is denied without resolvedTargetPath', () => {
+  const { S, paths } = logicalTree();
+  const p = `${S}/l/../prot/secrets/.env`;
+  assert.equal(isProtectedAccess(read(p), paths), PROTECTED_READ_REASON);
+  assert.equal(isProtectedAccess(write(p), paths), PROTECTED_OVERWRITE_REASON);
+  assert.equal(isProtectedAccess(read('l/../prot/secrets/.env', S), paths), PROTECTED_READ_REASON);
+  // The kernel form still counts: S/l/../.. is S for the kernel, S's parent textually.
+  assert.equal(
+    isProtectedAccess(read(`${S}/l/../../prot/secrets/.env`), paths),
+    PROTECTED_READ_REASON,
+  );
+  assert.equal(isProtectedAccess(read(`${S}/l/../b/x`), paths), null);
+});
+
+test('hard link: a target sharing (dev, ino) with a protected file is denied', () => {
+  const { root, paths } = tree();
+  const link = join(root, 'innocent.txt');
+  linkSync(join(root, 'secrets', '.env'), link);
+  assert.equal(isProtectedAccess(read(link), paths), PROTECTED_READ_REASON);
+  assert.equal(isProtectedAccess(write(link), paths), PROTECTED_OVERWRITE_REASON);
+  assert.equal(isProtectedAccess(bash(`cat ${link}`), paths), PROTECTED_READ_REASON);
+  // A hard link to the exact-listed file outside any protected dir, too.
+  const link2 = join(root, 'secretsX', 'copy.txt');
+  linkSync(join(root, 'proj', '.env.local'), link2);
+  assert.equal(isProtectedAccess(read(link2), paths), PROTECTED_READ_REASON);
+  // An ordinary multi-link file that is not protected passes.
+  linkSync(join(root, 'proj', 'README.md'), join(root, 'readme-link.md'));
+  assert.equal(isProtectedAccess(read(join(root, 'readme-link.md')), paths), null);
 });

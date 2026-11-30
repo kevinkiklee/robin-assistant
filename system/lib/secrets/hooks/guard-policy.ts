@@ -6,7 +6,7 @@
 // secret files and shell clipboard reads (`pbpaste`) are blocked so clients
 // without PostToolUse output redaction (`agy`) cannot leak secrets.
 
-import { lstatSync, readlinkSync, realpathSync } from 'node:fs';
+import { lstatSync, readdirSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { hashText } from '../clipboard.ts';
@@ -430,6 +430,31 @@ interface CanonicalSets {
   exact: Set<string>;
   dirs: string[];
   locked: string[];
+  /** `dev:ino` of every protected file (exact entries + direct children of protected dirs). */
+  inodes: Set<string>;
+}
+
+const inodeKey = (st: { dev: number; ino: number }): string => `${st.dev}:${st.ino}`;
+
+function protectedInodes(paths: ProtectedPaths): Set<string> {
+  const out = new Set<string>();
+  const add = (p: string): void => {
+    try {
+      const st = statSync(p);
+      if (st.isFile()) out.add(inodeKey(st));
+    } catch {
+      // absent: nothing to link to
+    }
+  };
+  for (const p of paths.exact) add(p);
+  for (const d of paths.dirs) {
+    try {
+      for (const name of readdirSync(d)) add(join(d, name));
+    } catch {
+      // absent or unreadable dir
+    }
+  }
+  return out;
 }
 const canonicalCache = new WeakMap<ProtectedPaths, CanonicalSets>();
 
@@ -441,6 +466,7 @@ function canonicalSets(paths: ProtectedPaths): CanonicalSets {
       exact: new Set([...paths.exact].map((p) => canonicalPath(p))),
       dirs: [...paths.dirs].map((p) => canonicalPath(p)),
       locked: [...(paths.locked ?? [])].map((p) => canonicalPath(p)),
+      inodes: protectedInodes(paths),
     };
     canonicalCache.set(paths, c);
   }
@@ -451,21 +477,44 @@ function isUnder(abs: string, dirs: string[]): boolean {
   return dirs.some((d) => abs === d || abs.startsWith(d === '/' ? '/' : `${d}/`));
 }
 
-function isProtectedPath(raw: string, paths: ProtectedPaths): boolean {
-  const abs = canonicalPath(raw);
-  const sets = canonicalSets(paths);
-  if (sets.exact.has(abs)) return true;
-  for (const exact of sets.exact) {
-    if (abs.startsWith(`${exact}.bak-`)) return true;
-  }
-  if (isUnder(abs, sets.dirs)) return true;
-  if (
-    paths.dynamicDegraded &&
-    (DEGRADED_BASENAME_RE.test(basename(abs)) || DEGRADED_BASENAME_RE.test(basename(raw)))
-  ) {
-    return true;
+/**
+ * Both resolutions of a path, canonicalised: the kernel's (symlinks before
+ * `..`) and the logical one (`..` removed textually first, as shell `cd` and
+ * most tools do). A check denies when either form is protected.
+ */
+function pathForms(raw: string): string[] {
+  const kernel = canonicalPath(raw);
+  const logical = canonicalPath(resolve(raw));
+  return kernel === logical ? [kernel] : [kernel, logical];
+}
+
+/** True when `raw` (either resolution) is a hard link to a protected file. */
+function isHardLinkToProtected(raw: string, sets: CanonicalSets): boolean {
+  if (sets.inodes.size === 0) return false;
+  for (const p of new Set([raw, resolve(raw)])) {
+    try {
+      const st = statSync(p);
+      // nlink 1 means no other name, so it can't be a second name for a protected file.
+      if (st.isFile() && st.nlink > 1 && sets.inodes.has(inodeKey(st))) return true;
+    } catch {
+      // absent
+    }
   }
   return false;
+}
+
+function isProtectedPath(raw: string, paths: ProtectedPaths): boolean {
+  const sets = canonicalSets(paths);
+  for (const abs of pathForms(raw)) {
+    if (sets.exact.has(abs)) return true;
+    for (const exact of sets.exact) {
+      if (abs.startsWith(`${exact}.bak-`)) return true;
+    }
+    if (isUnder(abs, sets.dirs)) return true;
+    if (paths.dynamicDegraded && DEGRADED_BASENAME_RE.test(basename(abs))) return true;
+  }
+  if (paths.dynamicDegraded && DEGRADED_BASENAME_RE.test(basename(raw))) return true;
+  return isHardLinkToProtected(raw, sets);
 }
 
 /** True when `needle` occurs in `hay` as a whole path (not as the prefix of a longer name). */
@@ -507,17 +556,21 @@ function shellPathTokens(cmd: string): string[] {
 /** Collects `input.cwd` plus any `cd <dir>` targets in a compound shell command. */
 function shellEffectiveCwds(cmd: string, baseCwd?: string): string[] {
   const cwds: string[] = [];
-  let cur = baseCwd;
-  if (cur) cwds.push(cur);
+  // Two chains: `kernel` stays unnormalised (`cd -P`, resolved by
+  // `canonicalPath`); `logical` drops `..` textually at each step, as zsh and
+  // bash `cd` do. Each file arg is then checked against both.
+  let kernel = baseCwd;
+  let logical = baseCwd === undefined ? undefined : resolve(baseCwd);
+  if (baseCwd) cwds.push(baseCwd);
   const cdRe = /(?:^|[;&|]\s*)cd\s+(?:"([^"]+)"|'([^']+)'|([^\s;&|]+))/g;
   for (const m of cmd.matchAll(cdRe)) {
     const raw = m[1] ?? m[2] ?? m[3];
     if (!raw) continue;
-    // Left unnormalised: `canonicalPath` resolves `link/..` the way the kernel does.
-    cur = resolveMaybeRelative(raw, cur);
-    cwds.push(cur);
+    kernel = resolveMaybeRelative(raw, kernel);
+    logical = resolve(resolveMaybeRelative(raw, logical));
+    cwds.push(kernel, logical);
   }
-  return cwds;
+  return [...new Set(cwds)];
 }
 
 /**
@@ -539,7 +592,9 @@ function lockedWrite(
       ...(raw ? [resolveMaybeRelative(raw, input.cwd)] : []),
       ...(resolvedTargetPath ? [resolvedTargetPath] : []),
     ];
-    return candidates.some((c) => isUnder(canonicalPath(c), locked)) ? SCRIPTS_WRITE_REASON : null;
+    return candidates.some((c) => pathForms(c).some((f) => isUnder(f, locked)))
+      ? SCRIPTS_WRITE_REASON
+      : null;
   }
   if (!isShellTool(input)) return null;
   const cmd = commandOf(input);
@@ -551,7 +606,9 @@ function lockedWrite(
   for (const tok of shellPathTokens(cmd)) {
     const exp = expandHome(tok);
     const bases = isAbsolute(exp) || cwds.length === 0 ? [exp] : cwds.map((c) => `${c}/${exp}`);
-    if (bases.some((b) => isUnder(canonicalPath(b), locked))) return SCRIPTS_WRITE_REASON;
+    if (bases.some((b) => pathForms(b).some((f) => isUnder(f, locked)))) {
+      return SCRIPTS_WRITE_REASON;
+    }
   }
   return null;
 }
