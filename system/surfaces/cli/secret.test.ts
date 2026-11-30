@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
-import type { spawnSync } from 'node:child_process';
+import type { spawn as spawnStreamFn, spawnSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import type { ClipboardIO } from '../../lib/secrets/clipboard.ts';
 import { readDeliveries } from '../../lib/secrets/deliveries.ts';
@@ -66,6 +68,20 @@ function harness(over: Partial<SecretDeps> = {}): Harness {
     spawned.push([cmd, ...args]);
     return { status: 0 };
   }) as unknown as typeof spawnSync;
+  // `exec` streams through the redactor: a child that prints nothing and exits 0.
+  const spawnStream = ((cmd: string, args: string[]) => {
+    spawned.push([cmd, ...args]);
+    const child = Object.assign(new EventEmitter(), {
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+    });
+    setImmediate(() => {
+      child.stdout.end();
+      child.stderr.end();
+      child.emit('close', 0);
+    });
+    return child;
+  }) as unknown as typeof spawnStreamFn;
   const h: Harness = {
     userData,
     root,
@@ -85,6 +101,7 @@ function harness(over: Partial<SecretDeps> = {}): Harness {
     launchctlGetenv: () => undefined,
     git: () => ({ status: 128, stdout: '', stderr: 'fatal: not a git repository' }),
     spawn,
+    spawnStream,
     now: () => NOW,
     out: (s: string) => {
       lines.push(s);

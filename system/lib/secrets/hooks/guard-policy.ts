@@ -87,6 +87,9 @@ const ABORT_RE = /^robin secret abort(\s|$)/;
 const ROBIN_SECRET_SAFE_CMD_RE =
   /^robin\s+secret\s+(?:begin|arm|set|mint|check|abort|list|deliver|deliveries|restart|log|import|install|uninstall)(?:\s|$)/;
 const ROBIN_SECRET_EXEC_RE = /\brobin\s+secret\s+exec\s+[\s\S]*?\s--\s+([\s\S]+)/;
+// A first filter only: a denylist cannot list every way to print an env var.
+// The real control is `runExec` redacting the injected values from the child's
+// output (`lib/secrets/exec-redact.ts`).
 const EXEC_ENV_DUMP_RE =
   /\b(?:process\.env|os\.environ|ENV\[|printenv)\b|\b(?:sh|bash|zsh)\s+-[a-z]*c\b|\b(?:export|declare)\s*(?:-p\s*)?(?:$|[|;&])|\bset\s*(?:$|[|;&])/i;
 // Another session's abort, in any form (a tripwire like SCREEN_OR_CLIPBOARD_RE).

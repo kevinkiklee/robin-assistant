@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { type spawn as spawnStream, spawnSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import {
   existsSync,
   mkdirSync,
@@ -12,6 +13,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 import {
   addDelivery,
@@ -129,18 +131,27 @@ test('runPipe: value goes to stdin, not argv or env', () => {
   assert.deepEqual(seen.opts.stdio, ['pipe', 'inherit', 'inherit']);
 });
 
-test('runExec: injects master values into env only', () => {
+test('runExec: injects master values into env only, pipes stdout/stderr, keeps the exit code', async () => {
   const ud = tmp();
   setMaster(ud, 'SPK_TEST_KEY', VAL);
-  let seen: { args: string[]; opts: { env: Record<string, string>; stdio: string } } | undefined;
+  let seen: { args: string[]; opts: { env: Record<string, string>; stdio: unknown } } | undefined;
   const spawn = ((_c: string, args: string[], opts: never) => {
     seen = { args, opts };
-    return { status: 3 };
-  }) as unknown as typeof spawnSync;
-  assert.equal(runExec(['SPK_TEST_KEY'], ['tool', '--x'], ud, spawn), 3);
+    const child = Object.assign(new EventEmitter(), {
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+    });
+    setImmediate(() => {
+      child.stdout.end();
+      child.stderr.end();
+      child.emit('close', 3);
+    });
+    return child;
+  }) as unknown as typeof spawnStream;
+  assert.equal(await runExec(['SPK_TEST_KEY'], ['tool', '--x'], ud, { spawn }), 3);
   assert.ok(seen);
   assert.equal(seen.opts.env.SPK_TEST_KEY, VAL);
-  assert.equal(seen.opts.stdio, 'inherit');
+  assert.deepEqual(seen.opts.stdio, ['inherit', 'pipe', 'pipe']);
   assert.ok(!seen.args.join(' ').includes(VAL));
 });
 

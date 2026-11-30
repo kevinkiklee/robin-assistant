@@ -1,7 +1,7 @@
 // `robin secret …` — the agent-facing key manager. Everything printed here is
 // read by an AI agent, so no path prints a key value: fingerprints only.
 
-import { spawnSync } from 'node:child_process';
+import { spawn as spawnStream, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -75,6 +75,8 @@ export interface SecretDeps {
   /** Undefined → real git (deliveries.ts default). */
   git?: GitFn;
   spawn: typeof spawnSync;
+  /** Streaming spawn for `exec`, whose output is piped through the redactor. */
+  spawnStream: typeof spawnStream;
   /** Direct argv execution (never shell) for CLI-first `mint` recipes. */
   execFile: ExecFileFn;
   now: () => Date;
@@ -1250,12 +1252,12 @@ function cmdLog(ctx: Ctx, args: string[]): number {
 
 // ── exec / pipe / deliver / restart / import ─────────────────────────────
 
-function cmdExec(ctx: Ctx, args: string[]): number {
+async function cmdExec(ctx: Ctx, args: string[]): Promise<number> {
   const p = parse(args, []);
   if (!p.pos.length || !p.rest?.length) throw new CliExit(2, USAGE);
   const names = p.pos.map((n) => allowName(n));
   try {
-    return runExec(names, p.rest, ctx.d.userData, ctx.d.spawn);
+    return await runExec(names, p.rest, ctx.d.userData, { spawn: ctx.d.spawnStream });
   } catch (err) {
     throw new CliExit(1, (err as Error).message);
   }
@@ -1493,6 +1495,7 @@ async function withDefaults(deps: Partial<SecretDeps>): Promise<SecretDeps> {
     clipboard: macClipboard,
     env: process.env,
     spawn: spawnSync,
+    spawnStream,
     execFile: defaultExecFile,
     now: () => new Date(),
     out: (s) => console.log(s),

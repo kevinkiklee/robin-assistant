@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { spawn as spawnStream, spawnSync } from 'node:child_process';
 import {
   chmodSync,
   existsSync,
@@ -11,6 +11,7 @@ import {
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { writeEnvKey, writeSecretFile } from './env-file.ts';
+import { StreamRedactor } from './exec-redact.ts';
 import { getMaster, secretsPaths } from './store.ts';
 
 export type DeliveryTarget =
@@ -209,19 +210,76 @@ export function runPipe(
   return r.status ?? 1;
 }
 
-export function runExec(
+export interface ExecIO {
+  /** Undefined → `child_process.spawn`. */
+  spawn?: typeof spawnStream;
+  /** Where the child's redacted stdout / stderr go; undefined → this process's. */
+  stdout?: NodeJS.WritableStream;
+  stderr?: NodeJS.WritableStream;
+}
+
+/** A quiet stream's held tail is released (minus any secret prefix) after this. */
+const EXEC_IDLE_FLUSH_MS = 50;
+
+function writeAndWait(sink: NodeJS.WritableStream, buf: Buffer): Promise<void> {
+  return new Promise((done) => {
+    sink.write(buf, () => done());
+  });
+}
+
+/**
+ * Runs `argv` with the named vault values in its env. The child's stdout and
+ * stderr are piped through a `StreamRedactor` (each value and its base64 /
+ * URL-encoded forms → the marker) before reaching the terminal; stdin stays
+ * inherited. Resolves with the child's exit code (1 if it could not start or
+ * was killed) once all output is written.
+ */
+export async function runExec(
   names: string[],
   argv: string[],
   userData: string,
-  spawn: typeof spawnSync = spawnSync,
-): number {
+  io: ExecIO = {},
+): Promise<number> {
   const env: Record<string, string | undefined> = { ...process.env };
+  const values: string[] = [];
   for (const n of names) {
     const v = getMaster(userData, n);
     if (v === undefined) throw new Error(`${n} is not in the vault`);
     env[n] = v;
+    values.push(v);
   }
+  const spawn = io.spawn ?? spawnStream;
+  const sinks = { stdout: io.stdout ?? process.stdout, stderr: io.stderr ?? process.stderr };
   const [cmd, ...args] = argv;
-  const r = spawn(cmd, args, { env, stdio: 'inherit' });
-  return r.status ?? 1;
+
+  return new Promise<number>((resolveExit) => {
+    const child = spawn(cmd, args, { env, stdio: ['inherit', 'pipe', 'pipe'] });
+    const streams = (['stdout', 'stderr'] as const).map((k) => {
+      const r = new StreamRedactor(values);
+      let timer: NodeJS.Timeout | undefined;
+      child[k]?.on('data', (chunk: Buffer) => {
+        sinks[k].write(r.push(chunk));
+        clearTimeout(timer);
+        timer = setTimeout(() => {
+          const out = r.drainIdle();
+          if (out.length) sinks[k].write(out);
+        }, EXEC_IDLE_FLUSH_MS);
+        timer.unref();
+      });
+      return {
+        finish: () => {
+          clearTimeout(timer);
+          return writeAndWait(sinks[k], r.flush());
+        },
+      };
+    });
+    let settled = false;
+    const settle = (code: number): void => {
+      if (settled) return;
+      settled = true;
+      void Promise.all(streams.map((s) => s.finish())).then(() => resolveExit(code));
+    };
+    child.on('error', () => settle(1));
+    child.on('close', (code) => settle(code ?? 1));
+  });
 }
