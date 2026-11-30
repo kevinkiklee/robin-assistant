@@ -1,10 +1,17 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { addEvent, freshDb } from '../../brain/cognition/predictions/test-helpers.ts';
+import {
+  addEvent,
+  freshDb,
+  setupTestMetrics,
+} from '../../brain/cognition/predictions/test-helpers.ts';
 import { closeDb } from '../../brain/memory/db.ts';
-import { proposalsText, specsText } from './predictions.ts';
+import { dueDateLabel, proposalsText, specsText } from './predictions.ts';
 
 test('predictions specs: lists spec’d open rows with a live reading once due', () => {
+  // Built-in and fictional metrics only: operator extensions are not loaded, so the
+  // result is the same with or without a user-data dir on the machine.
+  setupTestMetrics();
   const db = freshDb();
   addEvent(db, 'integration.finance_quote.tick', '2026-03-10T12:10:00.000Z', {
     symbol: 'ACME',
@@ -30,19 +37,43 @@ test('predictions specs: lists spec’d open rows with a live reading once due',
     0.5,
     '2027-03-31',
     JSON.stringify({
-      source: 'finance',
-      metric: 'balance',
-      key: 'Acme Savings',
+      source: 'fitness',
+      metric: 'readiness',
       op: '<',
-      threshold: 12500,
+      threshold: 60,
     }),
   );
   ins.run('no spec', 0.5, '2026-12-31', null);
-  const out = specsText(db, new Date('2026-10-07T08:00:00Z'));
+  const out = specsText(db, new Date('2026-10-07T08:00:00Z'), () => 'Pacific/Kiritimati');
   assert.match(out, /Open predictions: 3 \(2 with a spec\)/);
   assert.match(out, /finance\.quote_price\[ACME\] >= 70 — reading 33/);
-  assert.match(out, /finance\.balance\[Acme Savings\] < 12500 — due 2027-03-31/);
+  // A date-only deadline is the operator's day as written, whatever the zone.
+  assert.match(out, /fitness\.readiness < 60 — due 2027-03-31/);
   closeDb(db);
+});
+
+test('predictions specs: a datetime due date is shown in the operator zone, not UTC', () => {
+  const at = '2027-03-31T02:30:00.000Z';
+  const ms = Date.parse(at);
+  assert.equal(
+    dueDateLabel(at, ms, () => 'America/Los_Angeles'),
+    '2027-03-30',
+  );
+  assert.equal(
+    dueDateLabel(at, ms, () => 'UTC'),
+    '2027-03-31',
+  );
+  assert.equal(
+    dueDateLabel(at, ms, () => 'Asia/Tokyo'),
+    '2027-03-31',
+  );
+  const endOfDay = Date.parse('2027-03-31T23:59:59.999Z');
+  for (const tz of ['Pacific/Kiritimati', 'Pacific/Pago_Pago', 'UTC']) {
+    assert.equal(
+      dueDateLabel(' 2027-03-31 ', endOfDay, () => tz),
+      '2027-03-31',
+    );
+  }
 });
 
 test('predictions specs --backfill: dry-run text says nothing was written', () => {

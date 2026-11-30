@@ -14,6 +14,7 @@ import { buildDispatcherFromConfig } from '../../brain/llm/build-dispatcher.ts';
 import { closeDb, openDb, type RobinDb } from '../../brain/memory/db.ts';
 import { allMigrations, applyMigrations } from '../../brain/memory/migrations/index.ts';
 import { loadModels } from '../../kernel/config/load.ts';
+import { operatorTimeZone } from '../../lib/operator-profile.ts';
 import { dbFilePath, resolveUserDataDir } from '../../lib/paths.ts';
 
 /**
@@ -41,8 +42,25 @@ function hasUsageLedgerTable(db: RobinDb): boolean {
     .get();
 }
 
+const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
+
+/**
+ * The due date the operator reads. A date-only `at`/deadline is shown as written
+ * (it already names the operator's day); a datetime is shown as its date in the
+ * operator's zone, not UTC, so a late-evening deadline does not read as tomorrow.
+ */
+export function dueDateLabel(at: string, atEndMs: number, timeZone: () => string): string {
+  const s = at.trim();
+  if (DATE_ONLY.test(s)) return s;
+  return new Intl.DateTimeFormat('en-CA', { timeZone: timeZone() }).format(new Date(atEndMs));
+}
+
 /** Open spec'd predictions, with the current reading for any whose `at` has passed. */
-export function specsText(db: RobinDb, now: Date = new Date()): string {
+export function specsText(
+  db: RobinDb,
+  now: Date = new Date(),
+  timeZone: () => string = operatorTimeZone,
+): string {
   if (!hasSpecColumn(db)) return 'predictions.spec column missing — migration 039 not applied yet.';
   const rows = db
     .prepare(
@@ -59,8 +77,9 @@ export function specsText(db: RobinDb, now: Date = new Date()): string {
       lines.push(`  #${r.id} INVALID SPEC (${v.error}) — ${clip(r.claim, 70)}`);
       continue;
     }
-    const atEnd = specAtEndMs(v.spec.at ?? r.deadline) as number;
-    let status = `due ${new Date(atEnd).toISOString().slice(0, 10)}`;
+    const at = (v.spec.at ?? r.deadline) as string;
+    const atEnd = specAtEndMs(at) as number;
+    let status = `due ${dueDateLabel(at, atEnd, timeZone)}`;
     if (atEnd < now.getTime()) {
       const reading = readSpec(db, v.spec, v.metric, atEnd);
       status = reading ? `reading ${reading.value} (n=${reading.n})` : 'due, no reading yet';

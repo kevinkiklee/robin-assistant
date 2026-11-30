@@ -6,6 +6,7 @@ import { type TestContext, test } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { setupTestMetrics } from '../../../brain/cognition/predictions/test-helpers.ts';
 import { LLMDispatcher } from '../../../brain/llm/dispatcher.ts';
 import type { LLMProvider } from '../../../brain/llm/types.ts';
 import { believe, recallBelief } from '../../../brain/memory/belief.ts';
@@ -454,21 +455,23 @@ test('robin-core: predict with same external_id upserts (one row, not two)', () 
 });
 
 test('robin-core: predict validates + stores spec; invalid spec is rejected; upsert keeps spec', async (t) => {
+  // Built-in and fictional metrics only, so operator extensions never decide the result.
+  setupTestMetrics();
   const db = freshDb();
   const client = await connectTo(t, buildCoreServer({ db, llm: null }));
   type Res = { isError?: boolean; content: Array<{ text: string }> };
   const spec = {
-    source: 'finance',
-    metric: 'net_worth',
+    source: 'fitness',
+    metric: 'readiness',
     op: '<=',
-    threshold: 40_000,
+    threshold: 55,
     agg: 'mean',
     window_days: 5,
   };
   const ok = (await client.callTool({
     name: 'predict',
     arguments: {
-      claim: 'net worth 5d mean stays <= 40000',
+      claim: 'readiness 5d mean stays <= 55',
       confidence: 0.4,
       deadline: '2030-01-15',
       external_id: 'spec-test',
@@ -487,7 +490,7 @@ test('robin-core: predict validates + stores spec; invalid spec is rejected; ups
   await client.callTool({
     name: 'predict',
     arguments: {
-      claim: 'net worth 5d mean stays <= 40000 (rev)',
+      claim: 'readiness 5d mean stays <= 55 (rev)',
       confidence: 0.45,
       external_id: 'spec-test',
       deadline: '2030-01-15',
@@ -501,10 +504,10 @@ test('robin-core: predict validates + stores spec; invalid spec is rejected; ups
   const bad = (await client.callTool({
     name: 'predict',
     arguments: {
-      claim: 'balance holds',
+      claim: 'quote holds',
       confidence: 0.5,
       deadline: '2030-01-15',
-      spec: { source: 'finance', metric: 'balance', op: '>=', threshold: 7_500 },
+      spec: { source: 'finance', metric: 'quote_price', op: '>=', threshold: 75 },
     },
   })) as Res;
   assert.equal(bad.isError, true);
