@@ -37,6 +37,22 @@
    "hold": null
   }
  ],
+ "belief_heads": [
+  {
+   "topic": "gear-bike",
+   "head_event_id": 2,
+   "content_ref": 2,
+   "retracted": 0,
+   "ts": "2027-01-04T15:00:00.000Z"
+  },
+  {
+   "topic": "spring-trip-route",
+   "head_event_id": 6,
+   "content_ref": 5,
+   "retracted": 0,
+   "ts": "2027-01-12T15:00:00.000Z"
+  }
+ ],
  "biographer_progress": [],
  "claim_failures": [],
  "correction_embeddings": [],
@@ -222,6 +238,7 @@
    "embedding": null
   }
  ],
+ "habit_embeddings_local": [],
  "habits": [],
  "integration_state": [],
  "jobs": [],
