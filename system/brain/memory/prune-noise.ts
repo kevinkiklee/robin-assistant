@@ -1,6 +1,6 @@
 import type { RobinDb } from './db.ts';
 import { deniedKindSql } from './embed-policy.ts';
-import { dropVectors } from './vec-local.ts';
+import { dropVectors, hasTable, staleBeliefPredicateSql } from './vec-local.ts';
 
 export interface PruneResult {
   /** events_vec rows removed. */
@@ -63,6 +63,45 @@ export function pruneNoiseVectors(db: RobinDb): PruneResult {
 }
 
 /**
+ * Safety sweep for stale/retracted `belief.update` vectors: drops `events_vec`
+ * and `events_vec_local` rows and nulls `events_content.embedding` for any
+ * content row owned solely by superseded or retracted beliefs (for instance
+ * rows written directly via SQL or `ingest()` bypassing `believe()`).
+ * Idempotent: returns zeros when no stale belief vectors remain.
+ */
+export function pruneStaleBeliefVectors(db: RobinDb): PruneResult {
+  if (!hasTable(db, 'belief_heads')) return { deletedVectors: 0, nulledContent: 0 };
+  const hasLocal = hasTable(db, 'events_vec_local');
+  const vecExists = [
+    `ec.embedding IS NOT NULL`,
+    `EXISTS (SELECT 1 FROM events_vec v WHERE v.rowid = ec.id)`,
+    ...(hasLocal ? [`EXISTS (SELECT 1 FROM events_vec_local vl WHERE vl.rowid = ec.id)`] : []),
+  ].join(' OR ');
+
+  const rows = db
+    .prepare(
+      `SELECT ec.id AS id, (ec.embedding IS NOT NULL) AS hadEmbedding
+         FROM events_content ec
+        WHERE ${staleBeliefPredicateSql('ec.id')}
+          AND (${vecExists})`,
+    )
+    .all() as Array<{ id: number; hadEmbedding: number }>;
+
+  if (rows.length === 0) return { deletedVectors: 0, nulledContent: 0 };
+
+  let deletedVectors = 0;
+  let nulledContent = 0;
+  db.transaction(() => {
+    for (const row of rows) {
+      deletedVectors += dropVectors(db, row.id);
+      if (row.hadEmbedding === 1) nulledContent++;
+    }
+  })();
+
+  return { deletedVectors, nulledContent };
+}
+
+/**
  * Rebuild events_vec from its live rows to reclaim disk. sqlite-vec's vec0 never
  * releases its `*_vector_chunks00` storage on DELETE — even after VACUUM — so a table
  * with many deleted rows keeps the deleted vectors' bytes on disk. Recreating the
@@ -74,9 +113,9 @@ export function pruneNoiseVectors(db: RobinDb): PruneResult {
  */
 export function rebuildVecIndex(db: RobinDb, table = 'events_vec'): number {
   // Derive the vec0 column spec from the LIVE table so the rebuild always
-  // matches the current migration era (float[3072] pre-023, int8[3072] after).
-  // A hardcoded spec silently recreates the wrong table the next time a
-  // migration changes the storage type.
+  // matches the current migration era (float[3072] pre-023, int8[3072] after,
+  // partitioned tier column post-047). A hardcoded spec silently recreates the
+  // wrong table the next time a migration changes the storage type.
   const master = db
     .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?`)
     .get(table) as { sql: string } | undefined;
@@ -88,7 +127,21 @@ export function rebuildVecIndex(db: RobinDb, table = 'events_vec'): number {
   // reject it ("expected int8, but a float32 vector was provided"), so the
   // re-insert must tag the value with vec_int8() in the int8 era.
   const valueExpr = /int8\[/i.test(spec) ? 'vec_int8(?)' : '?';
+  const hasTier = /\bpartition\s+key\b/i.test(spec);
   const copy = (from: string, to: string): number => {
+    if (hasTier) {
+      const ins = db.prepare(
+        `INSERT INTO ${to}(rowid, tier, embedding) VALUES (?, ?, ${valueExpr})`,
+      );
+      const rows = db.prepare(`SELECT rowid, tier, embedding FROM ${from}`).all() as Array<{
+        rowid: number;
+        tier: number | null;
+        embedding: Buffer;
+      }>;
+      for (const r of rows)
+        ins.run(BigInt(r.rowid), r.tier != null ? BigInt(r.tier) : null, r.embedding);
+      return rows.length;
+    }
     const ins = db.prepare(`INSERT INTO ${to}(rowid, embedding) VALUES (?, ${valueExpr})`);
     const rows = db.prepare(`SELECT rowid, embedding FROM ${from}`).all() as Array<{
       rowid: number;
@@ -116,8 +169,5 @@ export function rebuildVecIndex(db: RobinDb, table = 'events_vec'): number {
  * the table is recreated. No-op (0) when the table doesn't exist (pre-041 schema).
  */
 export function rebuildLocalVecIndex(db: RobinDb): number {
-  const exists = db
-    .prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'events_vec_local'`)
-    .get();
-  return exists ? rebuildVecIndex(db, 'events_vec_local') : 0;
+  return hasTable(db, 'events_vec_local') ? rebuildVecIndex(db, 'events_vec_local') : 0;
 }

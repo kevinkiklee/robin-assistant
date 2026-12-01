@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { believe } from '../../../brain/memory/belief.ts';
 import { closeDb, openDb } from '../../../brain/memory/db.ts';
 import { allMigrations, applyMigrations } from '../../../brain/memory/migrations/index.ts';
 import { writeLocalVec } from '../../../brain/memory/vec-local.ts';
@@ -64,5 +65,65 @@ test('vec.local_index_synced defaults to ok before the local index was ever used
   for (let i = 1; i <= 100; i++) addContent(db, i, false);
   const r = vecLocalSyncedInvariant(db).check() as { ok: boolean };
   assert.equal(r.ok, true);
+  closeDb(db);
+});
+
+test('vec.local_index_synced ignores superseded and retracted belief rows', () => {
+  const db = freshDb();
+  // Create 20 topics, supersede them twice (40 stale rows), and retract 5 of them (10 more stale rows).
+  // Only the 15 live heads should count toward embeddable & pending!
+  for (let i = 0; i < 20; i++) {
+    believe(db, null, { topic: `baking-t${i}`, claim: `v1 ${i}`, date: '2026-06-01' });
+    believe(db, null, { topic: `baking-t${i}`, claim: `v2 ${i}`, date: '2026-06-02' });
+    if (i < 5) {
+      believe(db, null, {
+        topic: `baking-t${i}`,
+        claim: 'retracted',
+        retracted: true,
+        date: '2026-06-03',
+      });
+    }
+  }
+  const liveRows = db
+    .prepare(`SELECT content_ref FROM belief_heads WHERE retracted = 0`)
+    .all() as Array<{ content_ref: number }>;
+  assert.equal(liveRows.length, 15);
+  for (const row of liveRows) {
+    writeLocalVec(db, row.content_ref, VEC);
+  }
+
+  // Without excluding stale beliefs, 45 stale rows would fail tolerance (>10).
+  const okRes = vecLocalSyncedInvariant(db, { hasLocalRole: () => true }).check() as {
+    ok: boolean;
+    message?: string;
+  };
+  assert.equal(okRes.ok, true, okRes.message);
+
+  // If all 15 live heads are missing local vectors, message reports 15 of 15 (not 60).
+  db.exec(`DELETE FROM events_vec_local`);
+  const failRes = vecLocalSyncedInvariant(db, { hasLocalRole: () => true }).check() as {
+    ok: boolean;
+    message?: string;
+  };
+  assert.equal(failRes.ok, false);
+  assert.match(failRes.message ?? '', /missing 15 of 15 embeddable rows/);
+  closeDb(db);
+});
+
+test('vec.local_index_synced tolerates a pre-047 DB without belief_heads', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'robin-veclocal-pre047-'));
+  mkdirSync(join(dir, 'state', 'db'), { recursive: true });
+  const db = openDb(join(dir, 'state', 'db', 'robin.sqlite'));
+  applyMigrations(
+    db,
+    allMigrations.filter((m) => m.version < 47),
+  );
+  for (let i = 1; i <= 15; i++) addContent(db, i, i <= 2);
+  const res = vecLocalSyncedInvariant(db, { hasLocalRole: () => true }).check() as {
+    ok: boolean;
+    message?: string;
+  };
+  assert.equal(res.ok, false);
+  assert.match(res.message ?? '', /missing 13 of 15/);
   closeDb(db);
 });

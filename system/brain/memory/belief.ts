@@ -5,6 +5,7 @@ import { isLowQualityClaim, operatorFirstName } from './belief-quality.ts';
 import type { RobinDb } from './db.ts';
 import { ingest } from './ingest.ts';
 import type { ProvenanceClass } from './provenance.ts';
+import { dropVectors, isNoSuchTable } from './vec-local.ts';
 
 const BELIEF_KIND = 'belief.update';
 const BELIEF_SOURCE = 'belief';
@@ -341,6 +342,24 @@ export function believe(
       external_id: externalId,
     },
   });
+
+  // Drop vectors for the superseded head (and for the retraction row itself) so
+  // stale/retracted beliefs never linger in events_vec, events_vec_local, or
+  // events_content.embedding.
+  let droppedOldRef: number | null = null;
+  if (supersedes != null) {
+    const oldRow = db.prepare(`SELECT content_ref FROM events WHERE id = ?`).get(supersedes) as
+      | { content_ref: number | null }
+      | undefined;
+    if (oldRow?.content_ref != null && oldRow.content_ref !== r.contentId) {
+      dropVectors(db, oldRow.content_ref);
+      droppedOldRef = oldRow.content_ref;
+    }
+  }
+  if (input.retracted === true && r.contentId != null && r.contentId !== droppedOldRef) {
+    dropVectors(db, r.contentId);
+  }
+
   return { eventId: r.eventId, topic, supersededEventId: supersedes };
 }
 
@@ -356,6 +375,20 @@ const SELECT = `SELECT e.id AS eventId, e.ts AS ts,
   c.body AS claim
   FROM events e LEFT JOIN events_content c ON c.id = e.content_ref
   WHERE e.kind = 'belief.update'`;
+
+const HEAD_SELECT = `SELECT e.id AS eventId, e.ts AS ts,
+  bh.topic AS topic,
+  json_extract(e.payload,'$.confidence') AS confidence,
+  bh.retracted AS retracted,
+  json_extract(e.payload,'$.supersedes') AS supersedes,
+  json_extract(e.payload,'$.provenance') AS provenance,
+  json_extract(e.payload,'$.verified_at') AS verified_at,
+  json_extract(e.payload,'$.sources') AS sources,
+  json_extract(e.payload,'$.valid_from') AS valid_from,
+  c.body AS claim
+  FROM belief_heads bh
+  JOIN events e ON e.id = bh.head_event_id
+  LEFT JOIN events_content c ON c.id = bh.content_ref`;
 
 export function recallBelief(
   db: RobinDb,
@@ -381,12 +414,18 @@ export function recallBelief(
           `${SELECT} AND json_extract(e.payload,'$.topic') = ? ORDER BY e.ts DESC, e.id DESC`,
         )
         .all(t) as RawRow[];
-    const lookupHead = (t: string) =>
-      db
-        .prepare(
-          `${SELECT} AND json_extract(e.payload,'$.topic') = ? ORDER BY e.ts DESC, e.id DESC LIMIT 1`,
-        )
-        .get(t) as RawRow | undefined;
+    const lookupHead = (t: string): RawRow | undefined => {
+      try {
+        return db.prepare(`${HEAD_SELECT} WHERE bh.topic = ?`).get(t) as RawRow | undefined;
+      } catch (err) {
+        if (!isNoSuchTable(err)) throw err;
+        return db
+          .prepare(
+            `${SELECT} AND json_extract(e.payload,'$.topic') = ? ORDER BY e.ts DESC, e.id DESC LIMIT 1`,
+          )
+          .get(t) as RawRow | undefined;
+      }
+    };
 
     if (opts.asOf !== undefined) {
       // Effective date = valid_from, else the local date of ts (stored as UTC ISO).
@@ -413,26 +452,35 @@ export function recallBelief(
   // is retracted is no longer believed, so it must not surface here — otherwise
   // retracted dev-artifact tombstones leak into every consumer of the enumerate
   // path (the daily-brief gather, MCP `recall_belief`), where the synthesis pass
-  // re-notices them as "churn" and mints fresh meta-beliefs about them. The
-  // retracted filter is applied to the per-topic latest head (rn = 1), so a topic
-  // is dropped wholesale when its newest belief is a retraction; primer.ts and
-  // belief-freshness.ts already skip retracted heads, so this just centralizes
-  // that intent at the source. A topic-less row is not a belief at all (a stray
-  // `{}` write, 9/16) and crashed every consumer that slugs the topic.
-  const rows = db
-    .prepare(
-      `${SELECT} AND COALESCE(json_extract(e.payload,'$.retracted'), 0) = 0
-         AND json_extract(e.payload,'$.topic') IS NOT NULL AND e.id IN (
-         SELECT id FROM (
-           SELECT e2.id AS id,
-                  ROW_NUMBER() OVER (
-                    PARTITION BY json_extract(e2.payload,'$.topic')
-                    ORDER BY e2.ts DESC, e2.id DESC
-                  ) AS rn
-           FROM events e2 WHERE e2.kind='belief.update'
-         ) WHERE rn = 1
-       ) ORDER BY e.ts DESC, e.id DESC LIMIT ?`,
-    )
-    .all(limit) as RawRow[];
+  // re-notices them as "churn" and mints fresh meta-beliefs about them.
+  let rows: RawRow[];
+  try {
+    rows = db
+      .prepare(
+        `${HEAD_SELECT}
+         WHERE bh.retracted = 0
+           AND bh.topic IS NOT NULL
+         ORDER BY bh.ts DESC, bh.head_event_id DESC
+         LIMIT ?`,
+      )
+      .all(limit) as RawRow[];
+  } catch (err) {
+    if (!isNoSuchTable(err)) throw err;
+    rows = db
+      .prepare(
+        `${SELECT} AND COALESCE(json_extract(e.payload,'$.retracted'), 0) = 0
+           AND json_extract(e.payload,'$.topic') IS NOT NULL AND e.id IN (
+           SELECT id FROM (
+             SELECT e2.id AS id,
+                    ROW_NUMBER() OVER (
+                      PARTITION BY json_extract(e2.payload,'$.topic')
+                      ORDER BY e2.ts DESC, e2.id DESC
+                    ) AS rn
+             FROM events e2 WHERE e2.kind='belief.update'
+           ) WHERE rn = 1
+         ) ORDER BY e.ts DESC, e.id DESC LIMIT ?`,
+      )
+      .all(limit) as RawRow[];
+  }
   return rows.map(mapRow);
 }

@@ -3,15 +3,21 @@ import { mkdirSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { believe } from './belief.ts';
 import { closeDb, openDb } from './db.ts';
 import { ingest } from './ingest.ts';
 import { allMigrations, applyMigrations } from './migrations/index.ts';
 import {
+  ARCHIVE_TIER,
   assertLocalModel,
+  CURATED_TIER,
+  contentTier,
   dropAllLocalVectors,
   dropVectors,
   knnLocal,
   LOCAL_VEC_DIMS,
+  LOCAL_VEC_SCALES,
+  localVecScaleFor,
   writeLocalVec,
 } from './vec-local.ts';
 import { quantizeToInt8, quantizeToInt8Json } from './vec-quantize.ts';
@@ -165,5 +171,168 @@ test('dropVectors lowers local_cursor below the dropped row, never raises it', (
   db.prepare(`DELETE FROM local_embed_meta WHERE key = 'local_cursor'`).run();
   dropVectors(db, 5);
   assert.equal(cursor(), undefined);
+  closeDb(db);
+});
+
+test('tier constants, LOCAL_VEC_SCALES, and localVecScaleFor defaults', () => {
+  assert.equal(CURATED_TIER, 1n);
+  assert.equal(ARCHIVE_TIER, 2n);
+  assert.equal(LOCAL_VEC_SCALES['qwen3-embedding:0.6b'], 600);
+  assert.equal(localVecScaleFor('qwen3-embedding:0.6b'), 600);
+  assert.equal(localVecScaleFor('unknown-model'), 600);
+  assert.equal(localVecScaleFor(), 600);
+});
+
+test('contentTier classifies live beliefs & knowledge docs as 1n, stale/session/orphan as 2n', () => {
+  const db = freshDb();
+  const b1 = believe(db, null, {
+    topic: 'sourdough-starter',
+    claim: 'Fed rye flour daily at 1:3:3',
+    date: '2026-06-01',
+  });
+  const b2 = believe(db, null, {
+    topic: 'sourdough-starter',
+    claim: 'Fed whole wheat flour daily at 1:4:4',
+    date: '2026-06-02',
+  });
+  const bRetractTarget = believe(db, null, {
+    topic: 'knitting-gauge',
+    claim: 'Swatches at 20 stitches per 10cm',
+    date: '2026-06-01',
+  });
+  const bRetract = believe(db, null, {
+    topic: 'knitting-gauge',
+    claim: 'Retracted gauge',
+    retracted: true,
+    date: '2026-06-02',
+  });
+  const doc = ingest(db, null, {
+    kind: 'knowledge.doc',
+    source: 'docs',
+    content: 'Cycling route guide',
+  });
+  const sec = ingest(db, null, {
+    kind: 'knowledge.doc.section',
+    source: 'docs',
+    content: 'Climb profile section',
+  });
+  const sess = ingest(db, null, {
+    kind: 'session.captured',
+    source: 'claude',
+    content: 'Session transcript about cassettes',
+  });
+  const orphanId = Number(
+    db
+      .prepare(`INSERT INTO events_content (ts, body) VALUES (?, ?)`)
+      .run('2026-06-01T00:00:00Z', 'orphan baking text').lastInsertRowid,
+  );
+
+  const contentRefOf = (eventId: number) =>
+    (
+      db.prepare(`SELECT content_ref FROM events WHERE id = ?`).get(eventId) as {
+        content_ref: number;
+      }
+    ).content_ref;
+
+  assert.equal(contentTier(db, contentRefOf(b2.eventId)), 1n);
+  assert.equal(contentTier(db, contentRefOf(b1.eventId)), 2n);
+  assert.equal(contentTier(db, contentRefOf(bRetractTarget.eventId)), 2n);
+  assert.equal(contentTier(db, contentRefOf(bRetract.eventId)), 2n);
+  assert.equal(contentTier(db, doc.contentId as number), 1n);
+  assert.equal(contentTier(db, sec.contentId as number), 1n);
+  assert.equal(contentTier(db, sess.contentId as number), 2n);
+  assert.equal(contentTier(db, orphanId), 2n);
+  closeDb(db);
+});
+
+test('writeLocalVec writes BigInt tier partition key and respects explicit opts', () => {
+  const db = freshDb();
+  const doc = ingest(db, null, {
+    kind: 'knowledge.doc',
+    source: 'docs',
+    content: 'Baking schedule',
+  });
+  const sess = ingest(db, null, {
+    kind: 'session.captured',
+    source: 'claude',
+    content: 'Old session chat',
+  });
+
+  writeLocalVec(
+    db,
+    doc.contentId as number,
+    unit(0).map((x) => x * 0.1),
+  );
+  writeLocalVec(
+    db,
+    sess.contentId as number,
+    unit(1).map((x) => x * 0.1),
+  );
+  // Explicit tier override + custom scale
+  const customId = 999;
+  writeLocalVec(
+    db,
+    customId,
+    unit(2).map((x) => x * 0.1),
+    { tier: CURATED_TIER, scale: 300 },
+  );
+
+  const tiers = db
+    .prepare(`SELECT rowid, tier FROM events_vec_local ORDER BY rowid`)
+    .all() as Array<{ rowid: number; tier: number | null }>;
+  assert.deepEqual(tiers, [
+    { rowid: doc.contentId, tier: 1 },
+    { rowid: sess.contentId, tier: 2 },
+    { rowid: customId, tier: 1 },
+  ]);
+
+  const tier1Hits = db
+    .prepare(
+      `SELECT rowid FROM events_vec_local WHERE embedding MATCH vec_int8(?) AND k = 5 AND tier = 1`,
+    )
+    .all(
+      quantizeToInt8Json(
+        unit(0).map((x) => x * 0.1),
+        600,
+      ),
+    ) as Array<{ rowid: number }>;
+  assert.deepEqual(
+    tier1Hits.map((r) => r.rowid).sort((a, b) => a - b),
+    [doc.contentId as number, customId].sort((a, b) => a - b),
+  );
+
+  // Verify scale=300 wrote 0.1 * 300 = 30 instead of 0.1 * 600 = 60
+  const rawVec = db
+    .prepare(`SELECT embedding FROM events_vec_local WHERE rowid = ?`)
+    .get(BigInt(customId)) as { embedding: Buffer };
+  const int8 = new Int8Array(
+    rawVec.embedding.buffer,
+    rawVec.embedding.byteOffset,
+    rawVec.embedding.byteLength,
+  );
+  assert.equal(int8[2], 30);
+  closeDb(db);
+});
+
+test('assertLocalModel persists scale and returns mismatch when scale changes', () => {
+  const db = freshDb();
+  assert.equal(assertLocalModel(db, 'qwen3-embedding:0.6b', 600), 'ok');
+  const stored = db.prepare(`SELECT key, value FROM local_embed_meta ORDER BY key`).all() as Array<{
+    key: string;
+    value: string;
+  }>;
+  assert.deepEqual(stored, [
+    { key: 'dims', value: String(LOCAL_VEC_DIMS) },
+    { key: 'model', value: 'qwen3-embedding:0.6b' },
+    { key: 'scale', value: '600' },
+  ]);
+  assert.equal(assertLocalModel(db, 'qwen3-embedding:0.6b'), 'ok');
+  assert.equal(assertLocalModel(db, 'qwen3-embedding:0.6b', 500), 'mismatch');
+
+  // Legacy meta without a 'scale' key defaults to LOCAL_VEC_SCALE (600)
+  db.exec(`DELETE FROM local_embed_meta`);
+  db.prepare(`INSERT INTO local_embed_meta(key, value) VALUES ('model', 'legacy-m')`).run();
+  assert.equal(assertLocalModel(db, 'legacy-m', 500), 'mismatch');
+  assert.equal(assertLocalModel(db, 'legacy-m'), 'ok');
   closeDb(db);
 });

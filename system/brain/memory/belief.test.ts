@@ -15,6 +15,8 @@ import {
 import { closeDb, openDb } from './db.ts';
 import { ingest } from './ingest.ts';
 import { allMigrations, applyMigrations } from './migrations/index.ts';
+import { CURATED_TIER, LOCAL_VEC_DIMS, writeLocalVec } from './vec-local.ts';
+import { quantizeToInt8Json } from './vec-quantize.ts';
 
 // Fixtures name the operator "Sam"; pin the profile so the name-aware topic and
 // claim filters see it instead of whatever user-data/config/operator.yaml holds.
@@ -623,5 +625,153 @@ test('as-of: invalid asOf values and as_of with history throw', () => {
   );
   // a future date is allowed and behaves like today
   assert.equal(asOfHead(db, 'knit.city', '2999-01-01')?.claim, 'Sam lives in York');
+  closeDb(db);
+});
+
+test('believe() drops vectors and nulls embedding for superseded and retracted beliefs', () => {
+  const db = freshDb();
+  const embedBoth = (eventId: number) => {
+    const { content_ref } = db
+      .prepare(`SELECT content_ref FROM events WHERE id = ?`)
+      .get(eventId) as { content_ref: number };
+    db.prepare(`UPDATE events_content SET embedding = ? WHERE id = ?`).run(
+      Buffer.from([1]),
+      content_ref,
+    );
+    db.prepare(`INSERT INTO events_vec(rowid, tier, embedding) VALUES (?, ?, vec_int8(?))`).run(
+      BigInt(content_ref),
+      CURATED_TIER,
+      quantizeToInt8Json(new Array(3072).fill(0.05)),
+    );
+    writeLocalVec(db, content_ref, new Array(LOCAL_VEC_DIMS).fill(0.03), { tier: CURATED_TIER });
+    return content_ref;
+  };
+  const stateOf = (contentId: number) => ({
+    emb: (
+      db.prepare(`SELECT embedding FROM events_content WHERE id = ?`).get(contentId) as {
+        embedding: Buffer | null;
+      }
+    ).embedding,
+    gem: (
+      db.prepare(`SELECT count(*) AS n FROM events_vec WHERE rowid = ?`).get(BigInt(contentId)) as {
+        n: number;
+      }
+    ).n,
+    loc: (
+      db
+        .prepare(`SELECT count(*) AS n FROM events_vec_local WHERE rowid = ?`)
+        .get(BigInt(contentId)) as { n: number }
+    ).n,
+  });
+
+  // 1. Implicit cross-day supersede drops old vectors
+  const a = believe(db, null, {
+    topic: 'bread.hydration',
+    claim: 'targets 70% hydration',
+    date: '2026-06-01',
+  });
+  const aCid = embedBoth(a.eventId);
+  const b = believe(db, null, {
+    topic: 'bread.hydration',
+    claim: 'targets 76% hydration',
+    date: '2026-06-02',
+  });
+  const bCid = embedBoth(b.eventId);
+  assert.deepEqual(stateOf(aCid), { emb: null, gem: 0, loc: 0 });
+  assert.equal(stateOf(bCid).gem, 1);
+  assert.equal(stateOf(bCid).loc, 1);
+
+  // 2. Explicit retraction drops both superseded head and retraction row vectors
+  const r = believe(db, null, {
+    topic: 'bread.hydration',
+    claim: 'retracted hydration target',
+    retracted: true,
+    supersedes: b.eventId,
+    date: '2026-06-02',
+  });
+  const rCid = (
+    db.prepare(`SELECT content_ref FROM events WHERE id = ?`).get(r.eventId) as {
+      content_ref: number;
+    }
+  ).content_ref;
+  assert.deepEqual(stateOf(bCid), { emb: null, gem: 0, loc: 0 });
+  assert.deepEqual(stateOf(rCid), { emb: null, gem: 0, loc: 0 });
+
+  // 3. Same-day retraction without explicit supersedes (upserts in place) drops existing vectors
+  const c = believe(db, null, {
+    topic: 'tire.width',
+    claim: 'rides 28mm tires',
+    date: '2026-06-03',
+  });
+  const cCid = embedBoth(c.eventId);
+  believe(db, null, {
+    topic: 'tire.width',
+    claim: 'retracted tire width',
+    retracted: true,
+    date: '2026-06-03',
+  });
+  assert.deepEqual(stateOf(cCid), { emb: null, gem: 0, loc: 0 });
+  closeDb(db);
+});
+
+test('recallBelief({ topic }) and recallBelief({ limit }) query belief_heads and exclude retracted heads in enumerate', () => {
+  const db = freshDb();
+  believe(db, null, { topic: 'chain.lube', claim: 'uses wax', date: '2026-06-01' });
+  believe(db, null, { topic: 'chain.lube', claim: 'uses hot melt wax', date: '2026-06-02' });
+  believe(db, null, { topic: 'yarn.fiber', claim: 'merino wool', date: '2026-06-03' });
+  believe(db, null, { topic: 'old.habit', claim: 'old note', date: '2026-06-01' });
+  believe(db, null, {
+    topic: 'old.habit',
+    claim: 'retracted',
+    retracted: true,
+    date: '2026-06-04',
+  });
+
+  const sqlSeen: string[] = [];
+  const origPrepare = db.prepare.bind(db);
+  (db as { prepare: unknown }).prepare = (sql: string) => {
+    sqlSeen.push(sql);
+    return origPrepare(sql);
+  };
+
+  const single = recallBelief(db, { topic: 'chain-lube' }) as BeliefRecord;
+  assert.equal(single.claim, 'uses hot melt wax');
+  assert.equal(single.retracted, false);
+  assert.ok(
+    sqlSeen.some((s) => /\bFROM\s+belief_heads\b/i.test(s)),
+    'single-topic recallBelief must query belief_heads',
+  );
+
+  const dead = recallBelief(db, { topic: 'old-habit' }) as BeliefRecord;
+  assert.equal(dead.retracted, true);
+
+  sqlSeen.length = 0;
+  const all = recallBelief(db, { limit: 10 }) as BeliefRecord[];
+  assert.deepEqual(
+    all.map((b) => b.topic),
+    ['yarn-fiber', 'chain-lube'],
+  );
+  assert.ok(
+    sqlSeen.some((s) => /\bFROM\s+belief_heads\b/i.test(s)),
+    'enumerate recallBelief must query belief_heads',
+  );
+  closeDb(db);
+});
+
+test('recallBelief falls back cleanly on pre-047 schema without belief_heads', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'robin-belief-pre047-'));
+  mkdirSync(join(dir, 'state', 'db'), { recursive: true });
+  const db = openDb(join(dir, 'state', 'db', 'robin.sqlite'));
+  applyMigrations(
+    db,
+    allMigrations.filter((m) => m.version < 47),
+  );
+  believe(db, null, { topic: 'oven.rack', claim: 'middle rack', date: '2026-06-01' });
+  believe(db, null, { topic: 'oven.rack', claim: 'bottom rack', date: '2026-06-02' });
+  const cur = recallBelief(db, { topic: 'oven.rack' }) as BeliefRecord;
+  assert.equal(cur.claim, 'bottom rack');
+  const all = recallBelief(db, { limit: 10 }) as BeliefRecord[];
+  assert.equal(all.length, 1);
+  assert.equal(all[0].claim, 'bottom rack');
   closeDb(db);
 });

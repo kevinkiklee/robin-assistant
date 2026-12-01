@@ -7,8 +7,14 @@ import { closeDb, openDb, type RobinDb } from './db.ts';
 import { setExtraNoEmbedKindsForTests } from './embed-policy.ts';
 import { ingest } from './ingest.ts';
 import { allMigrations, applyMigrations } from './migrations/index.ts';
-import { countNoiseVectors, pruneNoiseVectors, rebuildVecIndex } from './prune-noise.ts';
-import { writeLocalVec } from './vec-local.ts';
+import {
+  countNoiseVectors,
+  pruneNoiseVectors,
+  pruneStaleBeliefVectors,
+  rebuildLocalVecIndex,
+  rebuildVecIndex,
+} from './prune-noise.ts';
+import { ARCHIVE_TIER, CURATED_TIER, writeLocalVec } from './vec-local.ts';
 import { quantizeToInt8Json } from './vec-quantize.ts';
 
 setExtraNoEmbedKindsForTests([
@@ -224,5 +230,193 @@ test('pruneNoiseVectors drops the local vector too, keeps curated rows', () => {
     ).n;
   assert.equal(local(noise.contentId as number), 0);
   assert.equal(local(keep.contentId as number), 1);
+  closeDb(db);
+});
+
+test('rebuildVecIndex and rebuildLocalVecIndex preserve tier partition keys on surviving rows', () => {
+  const db = freshDb();
+  const doc = ingest(db, null, {
+    kind: 'knowledge.doc',
+    source: 's',
+    content: 'sourdough hydration',
+  });
+  const gap = ingest(db, null, { kind: 'knowledge.doc', source: 's', content: 'to delete' });
+  const sess = ingest(db, null, { kind: 'session.captured', source: 's', content: 'cycling chat' });
+
+  const oneHotGem = (idx: number) => {
+    const v = new Array(3072).fill(0);
+    v[idx] = 0.2;
+    return quantizeToInt8Json(v);
+  };
+  const oneHotLoc = (idx: number) => {
+    const v = new Array(1024).fill(0);
+    v[idx] = 0.1;
+    return v;
+  };
+
+  for (const [idx, row] of [
+    [0, { id: doc.contentId as number, tier: CURATED_TIER }],
+    [1, { id: gap.contentId as number, tier: CURATED_TIER }],
+    [2, { id: sess.contentId as number, tier: ARCHIVE_TIER }],
+  ] as const) {
+    db.prepare(`UPDATE events_content SET embedding = ? WHERE id = ?`).run(
+      Buffer.from([1]),
+      row.id,
+    );
+    db.prepare(`INSERT INTO events_vec(rowid, tier, embedding) VALUES (?, ?, vec_int8(?))`).run(
+      BigInt(row.id),
+      row.tier,
+      oneHotGem(idx),
+    );
+    writeLocalVec(db, row.id, oneHotLoc(idx), { tier: row.tier });
+  }
+
+  // Delete middle row before rebuilding so vec0 chunks are repacked
+  db.prepare(`DELETE FROM events_vec WHERE rowid = ?`).run(BigInt(gap.contentId as number));
+  db.prepare(`DELETE FROM events_vec_local WHERE rowid = ?`).run(BigInt(gap.contentId as number));
+
+  assert.equal(rebuildVecIndex(db, 'events_vec'), 2);
+  assert.equal(rebuildLocalVecIndex(db), 2);
+
+  const gemRows = db.prepare(`SELECT rowid, tier FROM events_vec ORDER BY rowid`).all() as Array<{
+    rowid: number;
+    tier: number | null;
+  }>;
+  assert.deepEqual(gemRows, [
+    { rowid: doc.contentId, tier: 1 },
+    { rowid: sess.contentId, tier: 2 },
+  ]);
+
+  const locRows = db
+    .prepare(`SELECT rowid, tier FROM events_vec_local ORDER BY rowid`)
+    .all() as Array<{ rowid: number; tier: number | null }>;
+  assert.deepEqual(locRows, [
+    { rowid: doc.contentId, tier: 1 },
+    { rowid: sess.contentId, tier: 2 },
+  ]);
+
+  const tier1Gem = db
+    .prepare(
+      `SELECT rowid FROM events_vec WHERE embedding MATCH vec_int8(?) AND k = 5 AND tier = 1`,
+    )
+    .all(oneHotGem(2)) as Array<{ rowid: number }>;
+  assert.deepEqual(
+    tier1Gem.map((r) => r.rowid),
+    [doc.contentId],
+  );
+
+  const tier1Loc = db
+    .prepare(
+      `SELECT rowid FROM events_vec_local WHERE embedding MATCH vec_int8(?) AND k = 5 AND tier = 1`,
+    )
+    .all(quantizeToInt8Json(oneHotLoc(2), 600)) as Array<{ rowid: number }>;
+  assert.deepEqual(
+    tier1Loc.map((r) => r.rowid),
+    [doc.contentId],
+  );
+  closeDb(db);
+});
+
+test('pruneStaleBeliefVectors sweeps superseded and retracted beliefs across both vec tables and preserves live/docs/sessions', () => {
+  const db = freshDb();
+  // Use raw SQL events so believe()'s own dropVectors isn't what cleaned them up
+  const addRaw = (ts: string, kind: string, payload: Record<string, unknown>, body: string) => {
+    const cId = Number(
+      db.prepare(`INSERT INTO events_content (ts, body) VALUES (?, ?)`).run(ts, body)
+        .lastInsertRowid,
+    );
+    db.prepare(
+      `INSERT INTO events (ts, kind, source, status, payload, content_ref) VALUES (?, ?, 'test', 'ok', ?, ?)`,
+    ).run(ts, kind, JSON.stringify(payload), cId);
+    return cId;
+  };
+
+  const staleOld = addRaw(
+    '2026-05-01T10:00:00Z',
+    'belief.update',
+    { topic: 'chain-wax', retracted: false },
+    'Uses dry lube on chain',
+  );
+  const liveHead = addRaw(
+    '2026-05-02T10:00:00Z',
+    'belief.update',
+    { topic: 'chain-wax', retracted: false },
+    'Switched to hot melt wax',
+  );
+  const retractOld = addRaw(
+    '2026-05-01T11:00:00Z',
+    'belief.update',
+    { topic: 'yarn-weight', retracted: false },
+    'Knits fingering weight socks',
+  );
+  const retractHead = addRaw(
+    '2026-05-02T11:00:00Z',
+    'belief.update',
+    { topic: 'yarn-weight', retracted: true },
+    'Retracted yarn weight',
+  );
+  const localOnlyStale = addRaw(
+    '2026-05-01T12:00:00Z',
+    'belief.update',
+    { topic: 'oven-temp', retracted: false },
+    'Bakes loaves at 450F',
+  );
+  addRaw(
+    '2026-05-02T12:00:00Z',
+    'belief.update',
+    { topic: 'oven-temp', retracted: false },
+    'Bakes loaves at 485F',
+  );
+  const docId = addRaw(
+    '2026-05-03T10:00:00Z',
+    'knowledge.doc',
+    { path: 'content/knowledge/bread.md' },
+    'Levain guide',
+  );
+  const sessId = addRaw(
+    '2026-05-04T10:00:00Z',
+    'session.captured',
+    { session_id: 's1' },
+    'Baking session',
+  );
+
+  const gem = new Array(3072).fill(0.05);
+  const loc = new Array(1024).fill(0.03);
+  for (const id of [staleOld, liveHead, retractOld, retractHead, docId, sessId]) {
+    db.prepare(`UPDATE events_content SET embedding = ? WHERE id = ?`).run(Buffer.from([1]), id);
+    db.prepare(`INSERT INTO events_vec(rowid, tier, embedding) VALUES (?, ?, vec_int8(?))`).run(
+      BigInt(id),
+      id === docId || id === liveHead ? CURATED_TIER : ARCHIVE_TIER,
+      quantizeToInt8Json(gem),
+    );
+    writeLocalVec(db, id, loc);
+  }
+  // Stale belief with ONLY a local vector (no Gemini embedding)
+  writeLocalVec(db, localOnlyStale, loc, { tier: ARCHIVE_TIER });
+
+  const res = pruneStaleBeliefVectors(db);
+  assert.equal(res.deletedVectors, 3);
+  assert.equal(res.nulledContent, 3);
+
+  const localCount = (id: number) =>
+    (
+      db.prepare(`SELECT count(*) AS n FROM events_vec_local WHERE rowid = ?`).get(BigInt(id)) as {
+        n: number;
+      }
+    ).n;
+
+  for (const dropped of [staleOld, retractOld, retractHead, localOnlyStale]) {
+    assert.equal(embedded(db, dropped), false, `expected embedding NULL for ${dropped}`);
+    assert.equal(hasVec(db, dropped), false, `expected events_vec gone for ${dropped}`);
+    assert.equal(localCount(dropped), 0, `expected events_vec_local gone for ${dropped}`);
+  }
+  for (const kept of [liveHead, docId, sessId]) {
+    assert.equal(embedded(db, kept), true, `expected embedding kept for ${kept}`);
+    assert.equal(hasVec(db, kept), true, `expected events_vec kept for ${kept}`);
+    assert.equal(localCount(kept), 1, `expected events_vec_local kept for ${kept}`);
+  }
+
+  // Idempotent on re-run
+  assert.deepEqual(pruneStaleBeliefVectors(db), { deletedVectors: 0, nulledContent: 0 });
   closeDb(db);
 });

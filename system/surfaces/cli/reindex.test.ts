@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, it, test } from 'node:test';
 import { LLMDispatcher } from '../../brain/llm/dispatcher.ts';
 import type { LLMProvider } from '../../brain/llm/types.ts';
+import { believe } from '../../brain/memory/belief.ts';
 import { closeDb, openDb } from '../../brain/memory/db.ts';
 import { ingest } from '../../brain/memory/ingest.ts';
 import { allMigrations, applyMigrations } from '../../brain/memory/migrations/index.ts';
@@ -574,4 +575,148 @@ describe('runReindexCore space=local', () => {
     assert.equal((await runReindexCore(db, llm, { space: 'local', rescan: true })).embedded, 3);
     closeDb(db);
   });
+
+  it('writes tier partition keys and excludes superseded/retracted beliefs', async () => {
+    const db = localDb();
+    const b1 = believe(db, null, {
+      topic: 'starter-ratio',
+      claim: 'feeds starter 1:2:2',
+      date: '2026-06-01',
+    });
+    const b2 = believe(db, null, {
+      topic: 'starter-ratio',
+      claim: 'feeds starter 1:5:5',
+      date: '2026-06-02',
+    });
+    const r1 = believe(db, null, {
+      topic: 'frame-size',
+      claim: 'rides 54cm frame',
+      date: '2026-06-01',
+    });
+    const r2 = believe(db, null, {
+      topic: 'frame-size',
+      claim: 'retracted',
+      retracted: true,
+      date: '2026-06-02',
+    });
+    const doc = ingest(db, null, {
+      kind: 'knowledge.doc',
+      source: 'docs',
+      content: 'sourdough crumb guide',
+    });
+    const sess = ingest(db, null, {
+      kind: 'session.captured',
+      source: 'claude',
+      content: 'casual cycling chat',
+    });
+
+    const report = await runReindexCore(db, localLlm(), { space: 'local' });
+    assert.equal(report.embedded, 3, 'live belief + doc + session only');
+
+    const rows = db
+      .prepare(`SELECT rowid, tier FROM events_vec_local ORDER BY rowid`)
+      .all() as Array<{
+      rowid: number;
+      tier: number | null;
+    }>;
+    const cid = (eventId: number) =>
+      (
+        db.prepare(`SELECT content_ref FROM events WHERE id = ?`).get(eventId) as {
+          content_ref: number;
+        }
+      ).content_ref;
+
+    assert.deepEqual(rows, [
+      { rowid: cid(b2.eventId), tier: 1 },
+      { rowid: doc.contentId, tier: 1 },
+      { rowid: sess.contentId, tier: 2 },
+    ]);
+    for (const staleEventId of [b1.eventId, r1.eventId, r2.eventId]) {
+      const c = cid(staleEventId);
+      assert.equal(
+        rows.some((r) => r.rowid === c),
+        false,
+        `stale belief content ${c} must not be embedded`,
+      );
+    }
+    closeDb(db);
+  });
+});
+
+test('reindex (Gemini) writes tier partition keys and excludes superseded/retracted beliefs', async () => {
+  const db = freshPolicyDb();
+  const b1 = believe(db, null, {
+    topic: 'chain-type',
+    claim: 'uses 11-speed chain',
+    date: '2026-06-01',
+  });
+  const b2 = believe(db, null, {
+    topic: 'chain-type',
+    claim: 'uses 12-speed chain',
+    date: '2026-06-02',
+  });
+  const r1 = believe(db, null, {
+    topic: 'yarn-brand',
+    claim: 'knits cascade wool',
+    date: '2026-06-01',
+  });
+  const r2 = believe(db, null, {
+    topic: 'yarn-brand',
+    claim: 'retracted',
+    retracted: true,
+    date: '2026-06-02',
+  });
+  const sec = ingest(db, null, {
+    kind: 'knowledge.doc.section',
+    source: 'docs',
+    content: 'fermentation schedule',
+  });
+  const sess = ingest(db, null, {
+    kind: 'session.captured',
+    source: 'claude',
+    content: 'session note',
+  });
+
+  const cid = (eventId: number) =>
+    (
+      db.prepare(`SELECT content_ref FROM events WHERE id = ?`).get(eventId) as {
+        content_ref: number;
+      }
+    ).content_ref;
+
+  const first = await runReindexCore(db, mockEmbedLLM());
+  assert.equal(first.embedded, 3);
+
+  const vecRows = db.prepare(`SELECT rowid, tier FROM events_vec ORDER BY rowid`).all() as Array<{
+    rowid: number;
+    tier: number | null;
+  }>;
+  assert.deepEqual(vecRows, [
+    { rowid: cid(b2.eventId), tier: 1 },
+    { rowid: sec.contentId, tier: 1 },
+    { rowid: sess.contentId, tier: 2 },
+  ]);
+  for (const stale of [b1.eventId, r1.eventId, r2.eventId]) {
+    assert.equal(isEmbedded(db, cid(stale)), false);
+  }
+
+  // --force must also exclude superseded/retracted beliefs
+  const forced = await runReindexCore(db, mockEmbedLLM(), { force: true });
+  assert.equal(forced.embedded, 3);
+  closeDb(db);
+});
+
+test('runReindexCore tolerates a pre-047 DB without belief_heads or tier column', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'robin-reindex-pre047-'));
+  mkdirSync(join(dir, 'state', 'db'), { recursive: true });
+  const db = openDb(join(dir, 'state', 'db', 'robin.sqlite'));
+  applyMigrations(
+    db,
+    allMigrations.filter((m) => m.version < 47),
+  );
+  ingest(db, null, { kind: 'knowledge.doc', source: 'docs', content: 'pre-047 guide' });
+  const r = await runReindexCore(db, mockEmbedLLM());
+  assert.equal(r.embedded, 1);
+  assert.deepEqual(r.errors, []);
+  closeDb(db);
 });

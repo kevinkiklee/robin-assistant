@@ -4,6 +4,10 @@ import { int8DistanceToFloat, quantizeToInt8Json } from './vec-quantize.ts';
 /** Dimensions of the local embedding index (events_vec_local, migration 041). */
 export const LOCAL_VEC_DIMS = 1024;
 
+/** Partition keys for vec0 tables (`events_vec`, `events_vec_local`, migration 047). */
+export const CURATED_TIER = 1n;
+export const ARCHIVE_TIER = 2n;
+
 /**
  * int8 scale for the local index. Measured on 500 random embedded rows with
  * qwen3-embedding:0.6b at 1024-d, L2-normalized: p99 0.0841, p99.9 0.1106,
@@ -13,18 +17,110 @@ export const LOCAL_VEC_DIMS = 1024;
  */
 export const LOCAL_VEC_SCALE = 600;
 
-function isNoSuchTable(err: unknown): boolean {
+/** Per-model int8 quantization scales for `events_vec_local`. */
+export const LOCAL_VEC_SCALES: Record<string, number> = {
+  'qwen3-embedding:0.6b': LOCAL_VEC_SCALE,
+};
+
+/** Return the configured int8 quantization scale for a local embedding model. */
+export function localVecScaleFor(model?: string): number {
+  if (model && Object.hasOwn(LOCAL_VEC_SCALES, model)) {
+    return LOCAL_VEC_SCALES[model];
+  }
+  return LOCAL_VEC_SCALE;
+}
+
+export function isNoSuchTable(err: unknown): boolean {
   return err instanceof Error && err.message.includes('no such table');
 }
 
-/** Insert or replace the local vector for a content row (vec0 rowid must be BigInt). */
-export function writeLocalVec(db: RobinDb, contentId: number, vec: number[]): void {
-  const id = BigInt(contentId);
-  db.prepare(`DELETE FROM events_vec_local WHERE rowid = ?`).run(id);
-  db.prepare(`INSERT INTO events_vec_local(rowid, embedding) VALUES (?, vec_int8(?))`).run(
-    id,
-    quantizeToInt8Json(vec, LOCAL_VEC_SCALE),
+/** Check whether a table or virtual table exists in `sqlite_master`. */
+export function hasTable(db: RobinDb, name: string): boolean {
+  return (
+    db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?`).get(name) !==
+    undefined
   );
+}
+
+/** Check whether a vec0 table was created with a `partition key` (`tier`) column. */
+export function hasVecTierColumn(db: RobinDb, table: string): boolean {
+  const row = db
+    .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?`)
+    .get(table) as { sql: string } | undefined;
+  return row ? /\bpartition\s+key\b/i.test(row.sql) : false;
+}
+
+/**
+ * SQL predicate matching content rows owned exclusively by superseded or retracted
+ * `belief.update` events (absent from live `belief_heads` and not shared with any
+ * non-belief event). Requires `belief_heads` (migration 047).
+ */
+export function staleBeliefPredicateSql(contentIdExpr: string): string {
+  return `(EXISTS (SELECT 1 FROM events e WHERE e.content_ref = ${contentIdExpr} AND e.kind = 'belief.update' AND json_extract(e.payload, '$.topic') IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM belief_heads bh WHERE bh.content_ref = ${contentIdExpr} AND bh.retracted = 0) AND NOT EXISTS (SELECT 1 FROM events e2 WHERE e2.content_ref = ${contentIdExpr} AND e2.kind != 'belief.update'))`;
+}
+
+/**
+ * SQL predicate excluding stale/retracted belief-only rows from embedding/sync
+ * checks when `belief_heads` exists; degrades to `'1=1'` on pre-047 schemas.
+ */
+export function liveBeliefEligibilitySql(db: RobinDb, contentIdExpr: string): string {
+  return hasTable(db, 'belief_heads') ? `NOT ${staleBeliefPredicateSql(contentIdExpr)}` : '1=1';
+}
+
+/**
+ * Partition tier for a content row: `1n` if it is a live non-retracted
+ * `belief_heads.content_ref` OR owned by `knowledge.doc` / `knowledge.doc.section`,
+ * else `2n` (session transcripts, other events, stale beliefs, orphans).
+ */
+export function contentTier(db: RobinDb, contentId: number): 1n | 2n {
+  try {
+    const hit = db
+      .prepare(
+        `SELECT 1 FROM belief_heads WHERE content_ref = ? AND retracted = 0
+         UNION ALL
+         SELECT 1 FROM events WHERE content_ref = ? AND kind IN ('knowledge.doc', 'knowledge.doc.section')
+         LIMIT 1`,
+      )
+      .get(contentId, contentId);
+    return hit ? CURATED_TIER : ARCHIVE_TIER;
+  } catch (err) {
+    if (!isNoSuchTable(err)) throw err;
+    const docHit = db
+      .prepare(
+        `SELECT 1 FROM events WHERE content_ref = ? AND kind IN ('knowledge.doc', 'knowledge.doc.section') LIMIT 1`,
+      )
+      .get(contentId);
+    return docHit ? CURATED_TIER : ARCHIVE_TIER;
+  }
+}
+
+export interface WriteLocalVecOptions {
+  tier?: 1n | 2n;
+  scale?: number;
+}
+
+/** Insert or replace the local vector for a content row (vec0 rowid and tier must be BigInt). */
+export function writeLocalVec(
+  db: RobinDb,
+  contentId: number,
+  vec: number[],
+  opts: WriteLocalVecOptions = {},
+): void {
+  const id = BigInt(contentId);
+  const tier = opts.tier ?? contentTier(db, contentId);
+  const scale = opts.scale ?? LOCAL_VEC_SCALE;
+  const quantized = quantizeToInt8Json(vec, scale);
+  db.prepare(`DELETE FROM events_vec_local WHERE rowid = ?`).run(id);
+  if (hasVecTierColumn(db, 'events_vec_local')) {
+    db.prepare(
+      `INSERT INTO events_vec_local(rowid, tier, embedding) VALUES (?, ?, vec_int8(?))`,
+    ).run(id, tier, quantized);
+  } else {
+    db.prepare(`INSERT INTO events_vec_local(rowid, embedding) VALUES (?, vec_int8(?))`).run(
+      id,
+      quantized,
+    );
+  }
 }
 
 /** KNN over the local index; distances are float-equivalent (scale divided out). */
@@ -114,18 +210,38 @@ export function dropAllLocalVectors(db: RobinDb): void {
 }
 
 /**
- * Record the local embedding model on first use; afterwards report whether the
- * configured model still matches the one that built the index.
+ * Record the local embedding model, dims, and scale on first use; afterwards report
+ * whether the configured model, dims, and scale still match the built index.
  */
-export function assertLocalModel(db: RobinDb, model: string): 'ok' | 'mismatch' {
-  const row = db.prepare(`SELECT value FROM local_embed_meta WHERE key = 'model'`).get() as
-    | { value: string }
-    | undefined;
-  if (!row) {
-    const ins = db.prepare(`INSERT INTO local_embed_meta(key, value) VALUES (?, ?)`);
+export function assertLocalModel(
+  db: RobinDb,
+  model: string,
+  scale: number = localVecScaleFor(model),
+): 'ok' | 'mismatch' {
+  const readMeta = (key: string): string | undefined =>
+    (
+      db.prepare(`SELECT value FROM local_embed_meta WHERE key = ?`).get(key) as
+        | { value: string }
+        | undefined
+    )?.value;
+  const storedModel = readMeta('model');
+  if (storedModel === undefined) {
+    const ins = db.prepare(`INSERT OR REPLACE INTO local_embed_meta(key, value) VALUES (?, ?)`);
     ins.run('model', model);
     ins.run('dims', String(LOCAL_VEC_DIMS));
+    ins.run('scale', String(scale));
     return 'ok';
   }
-  return row.value === model ? 'ok' : 'mismatch';
+  if (storedModel !== model) return 'mismatch';
+  const storedDims = readMeta('dims');
+  if (storedDims !== undefined && storedDims !== String(LOCAL_VEC_DIMS)) return 'mismatch';
+  const storedScale = readMeta('scale');
+  const effectiveStoredScale = storedScale !== undefined ? Number(storedScale) : LOCAL_VEC_SCALE;
+  if (effectiveStoredScale !== scale) return 'mismatch';
+  if (storedScale === undefined) {
+    db.prepare(`INSERT OR REPLACE INTO local_embed_meta(key, value) VALUES ('scale', ?)`).run(
+      String(scale),
+    );
+  }
+  return 'ok';
 }

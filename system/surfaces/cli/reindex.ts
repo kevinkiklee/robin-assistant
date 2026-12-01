@@ -6,8 +6,12 @@ import { deniedKindSql } from '../../brain/memory/embed-policy.ts';
 import { allMigrations, applyMigrations } from '../../brain/memory/migrations/index.ts';
 import {
   assertLocalModel,
+  contentTier,
   dropAllLocalVectors,
+  hasVecTierColumn,
   LOCAL_VEC_DIMS,
+  liveBeliefEligibilitySql,
+  localVecScaleFor,
   writeLocalVec,
 } from '../../brain/memory/vec-local.ts';
 import { quantizeToInt8Json } from '../../brain/memory/vec-quantize.ts';
@@ -200,7 +204,10 @@ export async function runReindexCore(
       // drops only the NULL-embedding guard, never the kind policy.
       const denied = deniedKindSql('e.kind');
       const notNoise = `NOT EXISTS (SELECT 1 FROM events e WHERE e.content_ref = events_content.id AND ${denied.sql})`;
-      const where = opts.force ? notNoise : `embedding IS NULL AND ${notNoise}`;
+      const notStaleBelief = liveBeliefEligibilitySql(db, 'events_content.id');
+      const where = opts.force
+        ? `${notNoise} AND ${notStaleBelief}`
+        : `embedding IS NULL AND ${notNoise} AND ${notStaleBelief}`;
       // LIMIT in SQL, not a JS slice: the embedder runs this every minute, and
       // fetching every eligible body to keep 200 blocked the event loop.
       const limitSql = opts.limit ? ` LIMIT ${Math.max(1, Math.floor(opts.limit))}` : '';
@@ -218,9 +225,12 @@ export async function runReindexCore(
     // can't make that assumption, so we set the rowid explicitly (as BigInt; vec0 rejects
     // JS Number for rowid bindings — see ingest.ts for the same workaround).
     // events_vec stores int8-quantized vectors (see vec-quantize.ts) — 4× smaller than
-    // float32. vec_int8() parses the JSON int8 array form.
+    // float32. vec_int8() parses the JSON int8 array form. Post-047 also binds `tier` as BigInt.
+    const vecHasTier = hasVecTierColumn(db, 'events_vec');
     const insertVec = db.prepare(
-      `INSERT INTO events_vec(rowid, embedding) VALUES (?, vec_int8(?))`,
+      vecHasTier
+        ? `INSERT INTO events_vec(rowid, tier, embedding) VALUES (?, ?, vec_int8(?))`
+        : `INSERT INTO events_vec(rowid, embedding) VALUES (?, vec_int8(?))`,
     );
     const deleteVec = db.prepare(`DELETE FROM events_vec WHERE rowid = ?`);
     // `--force` wipes existing vec rows so they re-emerge with a known-current vector.
@@ -266,7 +276,11 @@ export async function runReindexCore(
             // Idempotent: an existing vec row at this rowid (partial prior run, or a
             // row that had an embedding but got --force'd through) is replaced.
             deleteVec.run(rowidBig);
-            insertVec.run(rowidBig, int8Json);
+            if (vecHasTier) {
+              insertVec.run(rowidBig, contentTier(db, row.id), int8Json);
+            } else {
+              insertVec.run(rowidBig, int8Json);
+            }
             db.exec('COMMIT');
           } catch (txErr) {
             db.exec('ROLLBACK');
@@ -349,12 +363,14 @@ async function runLocalReindex(
     dropAllLocalVectors(db);
     db.exec(`DELETE FROM local_embed_meta; DELETE FROM correction_embeddings_local;`);
   }
-  if (assertLocalModel(db, model) === 'mismatch') {
+  const scale = localVecScaleFor(model);
+  if (assertLocalModel(db, model, scale) === 'mismatch') {
     report.errors.push(LOCAL_MODEL_CHANGED_MSG);
     report.duration_ms = Date.now() - t0;
     return report;
   }
   const denied = deniedKindSql('e.kind');
+  const notStaleBelief = liveBeliefEligibilitySql(db, 'c.id');
   const limit = opts.limit ? Math.max(1, Math.floor(opts.limit)) : undefined;
   const limitSql = limit ? ` LIMIT ${limit}` : '';
   // Cursor: last attempted content id. Rows that fail every time must not be reselected
@@ -378,6 +394,7 @@ async function runLocalReindex(
           WHERE c.id > ?
             AND NOT EXISTS (SELECT 1 FROM events_vec_local v WHERE v.rowid = c.id)
             AND NOT EXISTS (SELECT 1 FROM events e WHERE e.content_ref = c.id AND ${denied.sql})
+            AND ${notStaleBelief}
           ORDER BY c.id${limitSql}`,
       )
       .all(after, ...denied.params) as Array<{ id: number; body: string | Buffer }>;
@@ -432,7 +449,7 @@ async function runLocalReindex(
         return;
       }
       try {
-        writeLocalVec(db, row.id, vec);
+        writeLocalVec(db, row.id, vec, { tier: contentTier(db, row.id), scale });
         report.embedded++;
       } catch (err) {
         report.failed++;

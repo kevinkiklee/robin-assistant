@@ -1,5 +1,6 @@
 import type { RobinDb } from '../../../brain/memory/db.ts';
 import { deniedKindSql } from '../../../brain/memory/embed-policy.ts';
+import { liveBeliefEligibilitySql } from '../../../brain/memory/vec-local.ts';
 import type { Invariant } from '../types.ts';
 
 // Same tolerance as vec.index_synced: flag meaningful drift, not a mid-batch lag.
@@ -42,16 +43,17 @@ export function vecLocalSyncedInvariant(db: RobinDb, opts: VecLocalSyncedOptions
       if (!hasRole()) return { ok: true };
       const denied = deniedKindSql('e.kind');
       const notNoise = `NOT EXISTS (SELECT 1 FROM events e WHERE e.content_ref = c.id AND ${denied.sql})`;
+      const eligible = `${notNoise} AND ${liveBeliefEligibilitySql(db, 'c.id')}`;
       const embeddable = (
         db
-          .prepare(`SELECT COUNT(*) AS n FROM events_content c WHERE ${notNoise}`)
+          .prepare(`SELECT COUNT(*) AS n FROM events_content c WHERE ${eligible}`)
           .get(...denied.params) as { n: number }
       ).n;
       const pending = (
         db
           .prepare(
             `SELECT COUNT(*) AS n FROM events_content c
-              WHERE ${notNoise}
+              WHERE ${eligible}
                 AND NOT EXISTS (SELECT 1 FROM events_vec_local v WHERE v.rowid = c.id)`,
           )
           .get(...denied.params) as { n: number }
