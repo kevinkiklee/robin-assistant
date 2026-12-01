@@ -14,7 +14,7 @@ import {
   samplePrompts,
   sweepThresholds,
 } from './recall-replay.ts';
-import { LOCAL_VEC_DIMS, writeLocalVec } from './vec-local.ts';
+import { contentTier, LOCAL_VEC_DIMS, writeLocalVec } from './vec-local.ts';
 import { quantizeToInt8Json } from './vec-quantize.ts';
 
 function freshDb() {
@@ -300,8 +300,9 @@ test('runReplay: samples → vec recall → one judge pass → sweep (distance =
     `INSERT INTO events (ts, kind, source, status, payload, content_ref)
      VALUES (?, 'memory.remember', 's', 'ok', '{}', ?)`,
   ).run(hoursAgo(3), contentId);
-  db.prepare(`INSERT INTO events_vec(rowid, embedding) VALUES (?, vec_int8(?))`).run(
+  db.prepare(`INSERT INTO events_vec(rowid, tier, embedding) VALUES (?, ?, vec_int8(?))`).run(
     BigInt(contentId),
+    contentTier(db, contentId),
     quantizeToInt8Json(vec),
   );
 

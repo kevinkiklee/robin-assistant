@@ -8,6 +8,7 @@ import type { LLMDispatcher } from '../llm/dispatcher.ts';
 import { closeDb, openDb } from '../memory/db.ts';
 import { ingest } from '../memory/ingest.ts';
 import { allMigrations, applyMigrations } from '../memory/migrations/index.ts';
+import { contentTier } from '../memory/vec-local.ts';
 import { quantizeToInt8Json } from '../memory/vec-quantize.ts';
 import { runTopicHygiene, topicTokens } from './topic-hygiene.ts';
 
@@ -210,8 +211,9 @@ function embedHead(db: ReturnType<typeof freshDb>, topic: string, axis: number, 
   const vec = new Array(3072).fill(0);
   vec[axis] = 1;
   vec[axis + 1] = jitter;
-  db.prepare(`INSERT INTO events_vec(rowid, embedding) VALUES (?, vec_int8(?))`).run(
+  db.prepare(`INSERT INTO events_vec(rowid, tier, embedding) VALUES (?, ?, vec_int8(?))`).run(
     BigInt(row.ref),
+    contentTier(db, row.ref),
     quantizeToInt8Json(vec),
   );
 }

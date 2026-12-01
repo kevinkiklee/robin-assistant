@@ -50,9 +50,16 @@ function makeEnv() {
  */
 function padCorpus(db: ReturnType<typeof openDb>) {
   const ins = db.prepare('INSERT INTO events_content (ts, body) VALUES (?, ?)');
+  const insCurated = db.prepare(
+    'INSERT INTO events_content_curated_fts(rowid, body) VALUES (?, ?)',
+  );
   const words = 'alpha bravo cedar delta echo foxtrot golf hotel india juliet kilo lima mike';
   db.transaction(() => {
-    for (let i = 0; i < 400; i++) ins.run('2026-01-01T00:00:00.000Z', `${words} filler${i}`);
+    for (let i = 0; i < 400; i++) {
+      const body = `${words} filler${i}`;
+      const info = ins.run('2026-01-01T00:00:00.000Z', body);
+      insCurated.run(info.lastInsertRowid, body);
+    }
   })();
 }
 

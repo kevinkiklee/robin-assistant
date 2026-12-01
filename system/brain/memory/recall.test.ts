@@ -10,8 +10,25 @@ import { believe } from './belief.ts';
 import { closeDb, openDb } from './db.ts';
 import { ingest } from './ingest.ts';
 import { allMigrations, applyMigrations } from './migrations/index.ts';
-import { fuseRRF, type RecallHit, recall, topScoreOf } from './recall.ts';
-import { LOCAL_VEC_DIMS, writeLocalVec } from './vec-local.ts';
+import {
+  CURATED_RECALL_KINDS,
+  filterStaleBeliefHits,
+  fuseRRF,
+  isExactCuratedKinds,
+  type RecallHit,
+  type RecallLogEntry,
+  recall,
+  tierForKinds,
+  topScoreOf,
+} from './recall.ts';
+import {
+  ARCHIVE_TIER,
+  CURATED_TIER,
+  contentTier,
+  knnLocal,
+  LOCAL_VEC_DIMS,
+  writeLocalVec,
+} from './vec-local.ts';
 import { quantizeToInt8Json } from './vec-quantize.ts';
 
 // Fixtures name the operator "Sam"; pin the profile so the name-aware topic and
@@ -210,9 +227,10 @@ test('recall: vec mode finds the row whose embedding the dispatcher returned', a
     Buffer.from([1]),
     r.contentId,
   );
-  // vec0 requires BigInt rowid binding (rejects JS Number with "only integers allowed").
-  db.prepare('INSERT INTO events_vec(rowid, embedding) VALUES (?, vec_int8(?))').run(
+  // vec0 requires BigInt rowid + tier bindings (rejects JS Number with "only integers allowed").
+  db.prepare('INSERT INTO events_vec(rowid, tier, embedding) VALUES (?, ?, vec_int8(?))').run(
     BigInt(r.contentId),
+    contentTier(db, r.contentId),
     quantizeToInt8Json(targetVec),
   );
 
@@ -280,8 +298,9 @@ test('recall: maxDistance floor drops vec hits beyond the L2 threshold', async (
       Buffer.from([1]),
       contentId,
     );
-    db.prepare('INSERT INTO events_vec(rowid, embedding) VALUES (?, vec_int8(?))').run(
+    db.prepare('INSERT INTO events_vec(rowid, tier, embedding) VALUES (?, ?, vec_int8(?))').run(
       BigInt(contentId),
+      contentTier(db, contentId),
       quantizeToInt8Json(vecArr),
     );
   };
@@ -465,8 +484,9 @@ function seedEmbedding(db: ReturnType<typeof freshDb>, contentId: number, v: num
     Buffer.from([1]),
     contentId,
   );
-  db.prepare('INSERT INTO events_vec(rowid, embedding) VALUES (?, vec_int8(?))').run(
+  db.prepare('INSERT INTO events_vec(rowid, tier, embedding) VALUES (?, ?, vec_int8(?))').run(
     BigInt(contentId),
+    contentTier(db, contentId),
     quantizeToInt8Json(v),
   );
 }
@@ -895,5 +915,563 @@ test('recall: manual recall falls back to OR when strict AND hits nothing, and d
   );
   const sessionHits = hits.filter((h) => h.kind === 'session.captured');
   assert.ok(sessionHits.length <= 1, 'duplicate-prefix session captures should collapse to 1');
+  closeDb(db);
+});
+
+// ── Task 3: curated_fts, partitioned vec0, belief_heads filter, deferLog ───────
+
+function spyPrepare(db: ReturnType<typeof freshDb>) {
+  const queries: Array<{ sql: string; params: unknown[] }> = [];
+  const proxy = new Proxy(db, {
+    get(target, prop) {
+      if (prop === 'prepare') {
+        return (sql: string) => {
+          const stmt = target.prepare(sql);
+          return new Proxy(stmt, {
+            get(sTarget, sProp) {
+              if (sProp === 'all' || sProp === 'get' || sProp === 'run') {
+                return (...params: unknown[]) => {
+                  queries.push({ sql, params });
+                  return (sTarget[sProp] as (...args: unknown[]) => unknown)(...params);
+                };
+              }
+              const v = Reflect.get(sTarget, sProp);
+              return typeof v === 'function' ? v.bind(sTarget) : v;
+            },
+          });
+        };
+      }
+      const value = Reflect.get(target, prop);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  }) as typeof db;
+  return { db: proxy, queries };
+}
+
+test('isExactCuratedKinds & tierForKinds classify curated, archive, and mixed kinds', () => {
+  assert.equal(isExactCuratedKinds(undefined), false);
+  assert.equal(isExactCuratedKinds([]), false);
+  assert.equal(isExactCuratedKinds(['belief.update']), false);
+  assert.equal(isExactCuratedKinds(['knowledge.doc', 'knowledge.doc.section']), false);
+  assert.equal(
+    isExactCuratedKinds([...CURATED_RECALL_KINDS]),
+    true,
+    'exact curated set returns true',
+  );
+  assert.equal(
+    isExactCuratedKinds(['knowledge.doc.section', 'belief.update', 'knowledge.doc']),
+    true,
+    'order-independent curated set returns true',
+  );
+  assert.equal(
+    isExactCuratedKinds([...CURATED_RECALL_KINDS, 'belief.update']),
+    true,
+    'duplicates within curated set return true',
+  );
+  assert.equal(isExactCuratedKinds([...CURATED_RECALL_KINDS, 'session.captured']), false);
+
+  assert.equal(tierForKinds(undefined), undefined);
+  assert.equal(tierForKinds([]), undefined);
+  assert.equal(tierForKinds([...CURATED_RECALL_KINDS]), CURATED_TIER);
+  assert.equal(tierForKinds(['belief.update']), CURATED_TIER);
+  assert.equal(tierForKinds(['knowledge.doc', 'knowledge.doc.section']), CURATED_TIER);
+  assert.equal(tierForKinds(['session.captured']), ARCHIVE_TIER);
+  assert.equal(tierForKinds(['memory.remember', 'session.captured']), ARCHIVE_TIER);
+  assert.equal(tierForKinds(['belief.update', 'session.captured']), undefined);
+});
+
+test('recall: curated hybrid uses events_content_curated_fts and tier=1 without 8x over-fetch (Gemini & local)', async () => {
+  const rawDb = freshDb();
+  const { db, queries } = spyPrepare(rawDb);
+  const { llm } = spyLLM({ gemini: Q, local: LQ });
+
+  // 20 closer session.captured rows (tier = 2) that would fill a small k=3 global KNN
+  for (let i = 0; i < 20; i++) {
+    const sess = ingest(rawDb, null, {
+      kind: 'session.captured',
+      source: 's',
+      content: `sourdough transcript ${i} sourdough sourdough`,
+    });
+    seedEmbedding(rawDb, sess.contentId as number, vec2(0.25, 0.001 * (i + 1)));
+    writeLocalVec(rawDb, sess.contentId as number, lvec(0.1, 0.001 * (i + 1)));
+  }
+
+  // Superseded belief + live head + retracted belief
+  const oldBelief = believe(rawDb, null, {
+    topic: 'bakery.flour',
+    claim: 'Sam uses bleached sourdough flour',
+    date: '2026-06-01',
+  });
+  const liveBelief = believe(rawDb, null, {
+    topic: 'bakery.flour',
+    claim: 'Sam uses stone-milled sourdough spelt flour',
+    supersedes: oldBelief.eventId,
+    date: '2026-06-05',
+  });
+  const liveBeliefRef = (
+    rawDb.prepare(`SELECT content_ref FROM events WHERE id = ?`).get(liveBelief.eventId) as {
+      content_ref: number;
+    }
+  ).content_ref;
+  seedEmbedding(rawDb, liveBeliefRef, vec2(0.25, 0.06));
+  writeLocalVec(rawDb, liveBeliefRef, lvec(0.1, 0.04));
+
+  const retOrig = believe(rawDb, null, {
+    topic: 'knitting.mittens',
+    claim: 'Sam uses mohair yarn for sourdough pot holders',
+    date: '2026-06-01',
+  });
+  believe(rawDb, null, {
+    topic: 'knitting.mittens',
+    claim: 'Retracted mohair pot holder claim',
+    retracted: true,
+    supersedes: retOrig.eventId,
+    date: '2026-06-02',
+  });
+
+  const doc = ingest(rawDb, null, {
+    kind: 'knowledge.doc',
+    source: 'docs',
+    content: 'Sourdough hydration schedule guide',
+  });
+  seedEmbedding(rawDb, doc.contentId as number, vec2(0.25, 0.07));
+  writeLocalVec(rawDb, doc.contentId as number, lvec(0.1, 0.05));
+
+  const sec = ingest(rawDb, null, {
+    kind: 'knowledge.doc.section',
+    source: 'docs',
+    content: '# Sourdough › Starter Ratio',
+  });
+  seedEmbedding(rawDb, sec.contentId as number, vec2(0.25, 0.08));
+  writeLocalVec(rawDb, sec.contentId as number, lvec(0.1, 0.06));
+
+  // Gemini curated hybrid with limit=3
+  queries.length = 0;
+  const gemHits = await recall(db, llm, 'sourdough', {
+    mode: 'hybrid',
+    limit: 3,
+    kinds: [...CURATED_RECALL_KINDS],
+    query: { vec: Q, space: 'gemini' },
+  });
+  assert.equal(gemHits.length, 3);
+  assert.ok(
+    gemHits.every((h) => h.kind && CURATED_RECALL_KINDS.has(h.kind)),
+    'all Gemini hits must be curated',
+  );
+  assert.ok(!gemHits.some((h) => /bleached|mohair|transcript/.test(h.body)));
+
+  const gemFts = queries.find((q) => q.sql.includes('MATCH') && q.sql.includes('fts'));
+  assert.ok(gemFts, 'expected an FTS query');
+  assert.match(gemFts.sql, /events_content_curated_fts/);
+  assert.doesNotMatch(gemFts.sql, /\bevents_content_fts\b/);
+
+  const gemVec = queries.find((q) => q.sql.includes('events_vec') && q.sql.includes('MATCH'));
+  assert.ok(gemVec, 'expected an events_vec KNN query');
+  assert.match(gemVec.sql, /tier\s*=/);
+  assert.ok(gemVec.params.includes(3), 'exact k = limit (3), no 8x over-fetch');
+  assert.ok(!gemVec.params.includes(24), 'must not over-fetch 8x=24');
+  assert.ok(gemVec.params.includes(CURATED_TIER));
+
+  // Local curated hybrid with limit=3
+  queries.length = 0;
+  const locHits = await recall(db, llm, 'sourdough', {
+    mode: 'hybrid',
+    limit: 3,
+    kinds: [...CURATED_RECALL_KINDS],
+    query: { vec: LQ, space: 'local' },
+  });
+  assert.equal(locHits.length, 3);
+  assert.ok(locHits.every((h) => h.kind && CURATED_RECALL_KINDS.has(h.kind)));
+  assert.ok(!locHits.some((h) => /bleached|mohair|transcript/.test(h.body)));
+
+  const locVec = queries.find((q) => q.sql.includes('events_vec_local') && q.sql.includes('MATCH'));
+  assert.ok(locVec, 'expected an events_vec_local KNN query');
+  assert.match(locVec.sql, /tier\s*=/);
+  assert.ok(locVec.params.includes(3), 'local exact k = limit (3)');
+  assert.ok(!locVec.params.includes(24), 'local must not over-fetch 8x=24');
+  assert.ok(locVec.params.includes(CURATED_TIER));
+
+  closeDb(rawDb);
+});
+
+test('recall: uncurated recall (kinds: undefined) queries across both tier=1 and tier=2 via single-lookup FTS', async () => {
+  const rawDb = freshDb();
+  const { db, queries } = spyPrepare(rawDb);
+  const { llm } = spyLLM({ gemini: Q, local: LQ });
+
+  const doc = ingest(rawDb, null, {
+    kind: 'knowledge.doc',
+    source: 'docs',
+    content: 'cycling jersey fit notes',
+  });
+  seedEmbedding(rawDb, doc.contentId as number, vec2(0.25, 0.02));
+  writeLocalVec(rawDb, doc.contentId as number, lvec(0.1, 0.02));
+
+  const sess = ingest(rawDb, null, {
+    kind: 'session.captured',
+    source: 'claude',
+    content: 'cycling cassette swap transcript',
+  });
+  seedEmbedding(rawDb, sess.contentId as number, vec2(0.25, 0.03));
+  writeLocalVec(rawDb, sess.contentId as number, lvec(0.1, 0.03));
+
+  queries.length = 0;
+  const gemHits = await recall(db, llm, 'cycling', {
+    mode: 'hybrid',
+    limit: 5,
+    source: 'auto',
+    query: { vec: Q, space: 'gemini' },
+  });
+  assert.equal(gemHits.length, 2);
+  assert.deepEqual(gemHits.map((h) => h.kind).sort(), ['knowledge.doc', 'session.captured']);
+
+  const fts = queries.find((q) => q.sql.includes('MATCH') && q.sql.includes('fts'));
+  assert.ok(fts);
+  assert.match(fts.sql, /\bevents_content_fts\b/);
+  assert.doesNotMatch(fts.sql, /events_content_curated_fts/);
+  assert.match(fts.sql, /\bEXISTS\b/);
+
+  const gemVec = queries.find((q) => q.sql.includes('events_vec') && q.sql.includes('MATCH'));
+  assert.ok(gemVec);
+  assert.doesNotMatch(gemVec.sql, /\btier\b/, 'uncurated KNN omits tier filter');
+
+  // Also verify local uncurated returns both tier 1 and tier 2
+  queries.length = 0;
+  const locHits = await recall(db, llm, 'cycling', {
+    mode: 'vec',
+    limit: 5,
+    source: 'auto',
+    query: { vec: LQ, space: 'local' },
+  });
+  assert.equal(locHits.length, 2);
+  const locVec = queries.find((q) => q.sql.includes('events_vec_local') && q.sql.includes('MATCH'));
+  assert.ok(locVec);
+  assert.doesNotMatch(locVec.sql, /\btier\b/);
+
+  closeDb(rawDb);
+});
+
+test('recall: custom kinds subsets route to tier=1, tier=2, or all tiers accurately', async () => {
+  const rawDb = freshDb();
+  const { db, queries } = spyPrepare(rawDb);
+  const { llm } = spyLLM({ gemini: Q, local: LQ });
+
+  const b = believe(rawDb, null, {
+    topic: 'cycling.cadence',
+    claim: 'Target 90 rpm cadence on climbs',
+    date: '2026-06-01',
+  });
+  const bRef = (
+    rawDb.prepare(`SELECT content_ref FROM events WHERE id = ?`).get(b.eventId) as {
+      content_ref: number;
+    }
+  ).content_ref;
+  seedEmbedding(rawDb, bRef, vec2(0.25, 0.04));
+  writeLocalVec(rawDb, bRef, lvec(0.1, 0.04));
+
+  const doc = ingest(rawDb, null, {
+    kind: 'knowledge.doc',
+    source: 'docs',
+    content: 'Climb pacing doc',
+  });
+  seedEmbedding(rawDb, doc.contentId as number, vec2(0.25, 0.01));
+  writeLocalVec(rawDb, doc.contentId as number, lvec(0.1, 0.01));
+
+  const sess = ingest(rawDb, null, {
+    kind: 'session.captured',
+    source: 'claude',
+    content: 'Climb pacing session note',
+  });
+  seedEmbedding(rawDb, sess.contentId as number, vec2(0.25, 0.02));
+  writeLocalVec(rawDb, sess.contentId as number, lvec(0.1, 0.02));
+
+  // 1. ['belief.update'] → tier = 1 + over-fetch past closer knowledge.doc
+  for (const space of ['gemini', 'local'] as const) {
+    queries.length = 0;
+    const hits = await recall(db, llm, 'cadence', {
+      mode: 'vec',
+      limit: 2,
+      kinds: ['belief.update'],
+      query: { vec: space === 'gemini' ? Q : LQ, space },
+    });
+    assert.deepEqual(
+      hits.map((h) => h.kind),
+      ['belief.update'],
+      `${space}: belief.update subset`,
+    );
+    const vecQ = queries.find((q) => q.sql.includes('MATCH') && q.sql.includes('events_vec'));
+    assert.ok(vecQ && /\btier\s*=/.test(vecQ.sql) && vecQ.params.includes(CURATED_TIER));
+    assert.ok(vecQ.params.includes(16), `${space}: custom subset uses 8x over-fetch`);
+  }
+
+  // 2. ['session.captured'] → tier = 2 + over-fetch
+  for (const space of ['gemini', 'local'] as const) {
+    queries.length = 0;
+    const hits = await recall(db, llm, 'pacing', {
+      mode: 'vec',
+      limit: 2,
+      kinds: ['session.captured'],
+      query: { vec: space === 'gemini' ? Q : LQ, space },
+    });
+    assert.deepEqual(
+      hits.map((h) => h.kind),
+      ['session.captured'],
+      `${space}: session.captured subset`,
+    );
+    const vecQ = queries.find((q) => q.sql.includes('MATCH') && q.sql.includes('events_vec'));
+    assert.ok(vecQ && /\btier\s*=/.test(vecQ.sql) && vecQ.params.includes(ARCHIVE_TIER));
+  }
+
+  // 3. Mixed ['belief.update', 'session.captured'] → all tiers (omit tier) + over-fetch
+  for (const space of ['gemini', 'local'] as const) {
+    queries.length = 0;
+    const hits = await recall(db, llm, 'pacing', {
+      mode: 'vec',
+      limit: 5,
+      source: 'auto',
+      kinds: ['belief.update', 'session.captured'],
+      query: { vec: space === 'gemini' ? Q : LQ, space },
+    });
+    assert.deepEqual(hits.map((h) => h.kind).sort(), ['belief.update', 'session.captured']);
+    const vecQ = queries.find((q) => q.sql.includes('MATCH') && q.sql.includes('events_vec'));
+    assert.ok(vecQ && !/\btier\b/.test(vecQ.sql), `${space}: mixed kinds omit tier`);
+  }
+
+  closeDb(rawDb);
+});
+
+test('knnLocal supports tier partition filter, custom scale, and pre-047 fallback', () => {
+  const db = freshDb();
+  const doc = ingest(db, null, { kind: 'knowledge.doc', source: 'docs', content: 'doc' });
+  const sess = ingest(db, null, { kind: 'session.captured', source: 's', content: 'sess' });
+  writeLocalVec(db, doc.contentId as number, lvec(0.1, 0.05), { scale: 300 });
+  writeLocalVec(db, sess.contentId as number, lvec(0.1, 0.01), { scale: 300 });
+
+  const tier1 = knnLocal(db, lvec(0.1, 0), 5, { tier: CURATED_TIER, scale: 300 });
+  assert.deepEqual(
+    tier1.map((h) => h.contentId),
+    [doc.contentId],
+  );
+  assert.ok(Math.abs(tier1[0].distance - 0.05) < 0.01);
+
+  const tier2 = knnLocal(db, lvec(0.1, 0), 5, { tier: ARCHIVE_TIER, scale: 300 });
+  assert.deepEqual(
+    tier2.map((h) => h.contentId),
+    [sess.contentId],
+  );
+  assert.ok(Math.abs(tier2[0].distance - 0.01) < 0.01);
+  closeDb(db);
+
+  // Pre-047 fallback without tier column
+  const dir = mkdtempSync(join(tmpdir(), 'robin-knn-pre047-'));
+  mkdirSync(join(dir, 'state', 'db'), { recursive: true });
+  const oldDb = openDb(join(dir, 'state', 'db', 'robin.sqlite'));
+  applyMigrations(
+    oldDb,
+    allMigrations.filter((m) => m.version < 47),
+  );
+  const oldDoc = ingest(oldDb, null, { kind: 'knowledge.doc', source: 'docs', content: 'old doc' });
+  writeLocalVec(oldDb, oldDoc.contentId as number, lvec(0.1, 0.02));
+  const fallback = knnLocal(oldDb, lvec(0.1, 0), 5, { tier: CURATED_TIER });
+  assert.equal(fallback.length, 1);
+  assert.equal(fallback[0].contentId, oldDoc.contentId);
+  closeDb(oldDb);
+});
+
+test('filterStaleBeliefHits queries belief_heads and preserves non-belief and topicless hits', () => {
+  const rawDb = freshDb();
+  const { db, queries } = spyPrepare(rawDb);
+
+  const b1 = believe(rawDb, null, {
+    topic: 'baking.yeast',
+    claim: 'Instant dry yeast',
+    date: '2026-06-01',
+  });
+  const b2 = believe(rawDb, null, {
+    topic: 'baking.yeast',
+    claim: 'Fresh cake yeast',
+    supersedes: b1.eventId,
+    date: '2026-06-02',
+  });
+  const bRetOld = believe(rawDb, null, {
+    topic: 'knitting.fiber',
+    claim: 'Acrylic yarn',
+    date: '2026-06-01',
+  });
+  const bRet = believe(rawDb, null, {
+    topic: 'knitting.fiber',
+    claim: 'Retracted fiber claim',
+    retracted: true,
+    supersedes: bRetOld.eventId,
+    date: '2026-06-02',
+  });
+  const topicless = ingest(rawDb, null, {
+    kind: 'belief.update',
+    source: 's',
+    content: 'Topicless belief note',
+    payload: {},
+  });
+  const doc = ingest(rawDb, null, {
+    kind: 'knowledge.doc',
+    source: 'docs',
+    content: 'Baking doc',
+  });
+
+  const mkHit = (eventId: number, contentId: number, body: string): RecallHit => ({
+    eventId,
+    contentId,
+    body,
+    score: 1,
+    source: 'lex',
+  });
+  const input: RecallHit[] = [
+    mkHit(b1.eventId, 1, 'Instant dry yeast'),
+    mkHit(b2.eventId, 2, 'Fresh cake yeast'),
+    mkHit(bRetOld.eventId, 3, 'Acrylic yarn'),
+    mkHit(bRet.eventId, 4, 'Retracted fiber claim'),
+    mkHit(topicless.eventId, topicless.contentId as number, 'Topicless belief note'),
+    mkHit(doc.eventId, doc.contentId as number, 'Baking doc'),
+  ];
+
+  queries.length = 0;
+  const out = filterStaleBeliefHits(db, input);
+  assert.deepEqual(
+    out.map((h) => h.eventId),
+    [b2.eventId, topicless.eventId, doc.eventId],
+  );
+  assert.ok(
+    queries.some((q) => q.sql.includes('belief_heads') && q.sql.includes('retracted = 0')),
+    'must query belief_heads',
+  );
+  assert.ok(
+    !queries.some((q) => /ROW_NUMBER\s*\(\s*\)\s*OVER/i.test(q.sql)),
+    'must not scan events with ROW_NUMBER() window',
+  );
+  closeDb(rawDb);
+});
+
+test('recall: pre-047 schema fallback works cleanly without migration 047 tables', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'robin-recall-pre047-'));
+  mkdirSync(join(dir, 'state', 'db'), { recursive: true });
+  const db = openDb(join(dir, 'state', 'db', 'robin.sqlite'));
+  applyMigrations(
+    db,
+    allMigrations.filter((m) => m.version < 47),
+  );
+  const llm = mockLLM(Q);
+
+  for (let i = 0; i < 10; i++) {
+    const s = ingest(db, null, {
+      kind: 'session.captured',
+      source: 's',
+      content: `sourdough transcript ${i}`,
+    });
+    db.prepare(`UPDATE events_content SET embedding = ? WHERE id = ?`).run(
+      Buffer.from([1]),
+      s.contentId,
+    );
+    db.prepare(`INSERT INTO events_vec(rowid, embedding) VALUES (?, vec_int8(?))`).run(
+      BigInt(s.contentId as number),
+      quantizeToInt8Json(vec2(0.25, 0.001 * (i + 1))),
+    );
+  }
+  const bOld = believe(db, null, {
+    topic: 'bread.salt',
+    claim: '1 percent sourdough salt',
+    date: '2026-06-01',
+  });
+  const bNew = believe(db, null, {
+    topic: 'bread.salt',
+    claim: '2 percent sourdough salt',
+    supersedes: bOld.eventId,
+    date: '2026-06-02',
+  });
+  const bNewRef = (
+    db.prepare(`SELECT content_ref FROM events WHERE id = ?`).get(bNew.eventId) as {
+      content_ref: number;
+    }
+  ).content_ref;
+  db.prepare(`UPDATE events_content SET embedding = ? WHERE id = ?`).run(Buffer.from([1]), bNewRef);
+  db.prepare(`INSERT INTO events_vec(rowid, embedding) VALUES (?, vec_int8(?))`).run(
+    BigInt(bNewRef),
+    quantizeToInt8Json(vec2(0.25, 0.05)),
+  );
+
+  const hits = await recall(db, llm, 'sourdough salt', {
+    mode: 'hybrid',
+    limit: 5,
+    kinds: [...CURATED_RECALL_KINDS],
+    query: { vec: Q, space: 'gemini' },
+  });
+  assert.equal(hits.length, 1);
+  assert.equal(hits[0].eventId, bNew.eventId);
+  assert.match(hits[0].body, /2 percent/);
+  closeDb(db);
+});
+
+test('recall: deferLog receives complete RecallLogEntry and writes 0 synchronous recall_log rows', async () => {
+  const db = freshDb();
+  const { llm } = spyLLM({ gemini: Q, local: LQ });
+  const doc = ingest(db, null, {
+    kind: 'knowledge.doc',
+    source: 'docs',
+    content: 'Sourdough starter feeding guide',
+  });
+  seedEmbedding(db, doc.contentId as number, vec2(0.25, 0.05));
+
+  const entries: RecallLogEntry[] = [];
+  const hits = await recall(db, llm, 'sourdough starter', {
+    mode: 'hybrid',
+    source: 'auto',
+    sessionId: 'sess-defer-1',
+    kinds: [...CURATED_RECALL_KINDS],
+    query: { vec: Q, space: 'gemini' },
+    deferLog: (entry) => entries.push(entry),
+  });
+  assert.equal(hits.length, 1);
+  assert.equal(
+    (db.prepare(`SELECT COUNT(*) AS n FROM recall_log`).get() as { n: number }).n,
+    0,
+    'must write 0 synchronous rows when deferLog is supplied',
+  );
+  assert.equal(entries.length, 1);
+  assert.equal(
+    entries[0].queryHash,
+    Buffer.from('sourdough starter').toString('base64').slice(0, 64),
+  );
+  assert.equal(entries[0].resultCount, 1);
+  assert.equal(entries[0].source, 'auto');
+  assert.equal(entries[0].outcome, 'answered');
+  assert.ok(entries[0].topScore !== null && Math.abs(entries[0].topScore - 0.95) < 0.02);
+  assert.equal(entries[0].sessionId, 'sess-defer-1');
+  assert.deepEqual(JSON.parse(entries[0].injectedContentIds), [doc.contentId]);
+  assert.equal(entries[0].space, 'gemini');
+  assert.ok(Date.parse(entries[0].ts) > 0);
+
+  // Miss in lex mode + throwing deferLog still returns cleanly
+  const missEntries: RecallLogEntry[] = [];
+  const missHits = await recall(db, null, 'nonexistent-quokka-xyz', {
+    mode: 'lex',
+    source: 'manual',
+    deferLog: (entry) => missEntries.push(entry),
+  });
+  assert.equal(missHits.length, 0);
+  assert.equal(missEntries.length, 1);
+  assert.equal(missEntries[0].resultCount, 0);
+  assert.equal(missEntries[0].outcome, 'miss');
+  assert.equal(missEntries[0].topScore, null);
+  assert.equal(missEntries[0].sessionId, null);
+  assert.equal(missEntries[0].injectedContentIds, '[]');
+  assert.equal(missEntries[0].space, 'lex');
+
+  const safeHits = await recall(db, null, 'sourdough starter', {
+    mode: 'lex',
+    deferLog: () => {
+      throw new Error('deferLog boom');
+    },
+  });
+  assert.equal(safeHits.length, 1);
+  assert.equal((db.prepare(`SELECT COUNT(*) AS n FROM recall_log`).get() as { n: number }).n, 0);
+
   closeDb(db);
 });

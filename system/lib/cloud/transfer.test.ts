@@ -16,7 +16,7 @@ import Database from 'better-sqlite3';
 import { closeDb, openDb, type RobinDb } from '../../brain/memory/db.ts';
 import { ingest } from '../../brain/memory/ingest.ts';
 import { allMigrations, applyMigrations } from '../../brain/memory/migrations/index.ts';
-import { writeLocalVec } from '../../brain/memory/vec-local.ts';
+import { contentTier, writeLocalVec } from '../../brain/memory/vec-local.ts';
 import { quantizeToInt8Json } from '../../brain/memory/vec-quantize.ts';
 import { dbFilePath } from '../paths.ts';
 import {
@@ -62,8 +62,9 @@ function fixture(): { userData: string; dbPath: string; db: RobinDb } {
 /** Mark a content row embedded the way the embedder does: sentinel + int8 vec row. */
 function embed(db: RobinDb, contentId: number): void {
   db.prepare(`UPDATE events_content SET embedding = x'01' WHERE id = ?`).run(contentId);
-  db.prepare(`INSERT INTO events_vec(rowid, embedding) VALUES (?, vec_int8(?))`).run(
+  db.prepare(`INSERT INTO events_vec(rowid, tier, embedding) VALUES (?, ?, vec_int8(?))`).run(
     BigInt(contentId),
+    contentTier(db, contentId),
     quantizeToInt8Json(new Array(3072).fill(0.05)),
   );
   writeLocalVec(db, contentId, new Array(1024).fill(0.03));

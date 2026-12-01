@@ -34,6 +34,13 @@ export function isNoSuchTable(err: unknown): boolean {
   return err instanceof Error && err.message.includes('no such table');
 }
 
+export function isNoSuchColumn(err: unknown, col?: string): boolean {
+  if (!(err instanceof Error)) return false;
+  return col
+    ? err.message.includes(`no such column: ${col}`)
+    : err.message.includes('no such column');
+}
+
 /** Check whether a table or virtual table exists in `sqlite_master`. */
 export function hasTable(db: RobinDb, name: string): boolean {
   return (
@@ -123,24 +130,49 @@ export function writeLocalVec(
   }
 }
 
+export interface KnnLocalOptions {
+  tier?: 1n | 2n;
+  scale?: number;
+}
+
 /** KNN over the local index; distances are float-equivalent (scale divided out). */
 export function knnLocal(
   db: RobinDb,
   vec: number[],
   k: number,
+  opts?: KnnLocalOptions,
 ): { contentId: number; distance: number }[] {
-  const rows = db
-    .prepare(
-      `SELECT rowid AS contentId, distance FROM events_vec_local
-        WHERE embedding MATCH vec_int8(?) AND k = ? ORDER BY distance`,
-    )
-    .all(quantizeToInt8Json(vec, LOCAL_VEC_SCALE), k) as Array<{
-    contentId: number;
-    distance: number;
-  }>;
+  const scale = opts?.scale ?? LOCAL_VEC_SCALE;
+  const q8 = quantizeToInt8Json(vec, scale);
+  const runQuery = (tier?: 1n | 2n) =>
+    (tier !== undefined
+      ? db
+          .prepare(
+            `SELECT rowid AS contentId, distance FROM events_vec_local
+              WHERE embedding MATCH vec_int8(?) AND k = ? AND tier = ? ORDER BY distance`,
+          )
+          .all(q8, k, tier)
+      : db
+          .prepare(
+            `SELECT rowid AS contentId, distance FROM events_vec_local
+              WHERE embedding MATCH vec_int8(?) AND k = ? ORDER BY distance`,
+          )
+          .all(q8, k)) as Array<{ contentId: number; distance: number }>;
+
+  let rows: Array<{ contentId: number; distance: number }>;
+  if (opts?.tier !== undefined) {
+    try {
+      rows = runQuery(opts.tier);
+    } catch (err) {
+      if (!isNoSuchColumn(err, 'tier')) throw err;
+      rows = runQuery(undefined);
+    }
+  } else {
+    rows = runQuery(undefined);
+  }
   return rows.map((r) => ({
     contentId: Number(r.contentId),
-    distance: int8DistanceToFloat(r.distance, LOCAL_VEC_SCALE),
+    distance: int8DistanceToFloat(r.distance, scale),
   }));
 }
 

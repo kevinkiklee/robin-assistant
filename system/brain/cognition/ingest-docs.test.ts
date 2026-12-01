@@ -15,7 +15,7 @@ import { closeDb, openDb, type RobinDb } from '../memory/db.ts';
 import { ingest } from '../memory/ingest.ts';
 import { allMigrations, applyMigrations } from '../memory/migrations/index.ts';
 import { recall } from '../memory/recall.ts';
-import { writeLocalVec } from '../memory/vec-local.ts';
+import { contentTier, writeLocalVec } from '../memory/vec-local.ts';
 import { quantizeToInt8Json } from '../memory/vec-quantize.ts';
 import {
   DOC_SECTION_KIND,
@@ -330,8 +330,9 @@ test('pruneDocEvents: a deleted doc leaves the index — event, content, vec, an
     Buffer.from([1]),
     dead.content_ref,
   );
-  db.prepare(`INSERT INTO events_vec(rowid, embedding) VALUES (?, vec_int8(?))`).run(
+  db.prepare(`INSERT INTO events_vec(rowid, tier, embedding) VALUES (?, ?, vec_int8(?))`).run(
     BigInt(dead.content_ref),
+    contentTier(db, dead.content_ref),
     quantizeToInt8Json(new Array(3072).fill(0.05)),
   );
   writeLocalVec(db, dead.content_ref, new Array(1024).fill(0.03));

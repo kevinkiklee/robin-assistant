@@ -4,7 +4,14 @@ import type { RobinDb } from './db.ts';
 import { buildFtsQuery, contentTerms } from './fts-query.ts';
 import { ageDaysFrom, type ProvenanceClass } from './provenance.ts';
 import { type EmbedSpace, embedQueryForRecall, type QueryEmbedding } from './query-embed.ts';
-import { knnLocal, LOCAL_VEC_SCALE } from './vec-local.ts';
+import {
+  ARCHIVE_TIER,
+  CURATED_TIER,
+  hasTable,
+  hasVecTierColumn,
+  knnLocal,
+  localVecScaleFor,
+} from './vec-local.ts';
 import { int8DistanceToFloat, quantizeToInt8Json, VEC_SCALE } from './vec-quantize.ts';
 
 /**
@@ -16,6 +23,77 @@ export const CURATED_RECALL_KINDS: ReadonlySet<string> = new Set([
   'knowledge.doc',
   'knowledge.doc.section',
 ]);
+
+/** True iff `kinds` specifies the exact `CURATED_RECALL_KINDS` set (order/duplicates ignored). */
+export function isExactCuratedKinds(kinds: readonly string[] | undefined): boolean {
+  if (!kinds || kinds.length < CURATED_RECALL_KINDS.size) return false;
+  const unique = new Set(kinds);
+  if (unique.size !== CURATED_RECALL_KINDS.size) return false;
+  for (const k of unique) {
+    if (!CURATED_RECALL_KINDS.has(k)) return false;
+  }
+  return true;
+}
+
+/**
+ * Partition key (`1n` curated, `2n` archive, or `undefined` for all tiers) matching
+ * the requested `kinds` filter.
+ */
+export function tierForKinds(kinds: readonly string[] | undefined): 1n | 2n | undefined {
+  if (!kinds || kinds.length === 0) return undefined;
+  let hasCurated = false;
+  let hasArchive = false;
+  for (const k of kinds) {
+    if (CURATED_RECALL_KINDS.has(k)) hasCurated = true;
+    else hasArchive = true;
+    if (hasCurated && hasArchive) return undefined;
+  }
+  return hasCurated ? CURATED_TIER : ARCHIVE_TIER;
+}
+
+interface SchemaCaps {
+  version: number | null;
+  curatedFts: boolean;
+  beliefHeads: boolean;
+  vecTier: boolean;
+  localVecTier: boolean;
+}
+
+const schemaCapsCache = new WeakMap<RobinDb, SchemaCaps>();
+
+function readSchemaVersion(db: RobinDb): number | null {
+  try {
+    if (typeof db.pragma !== 'function') return null;
+    const v = db.pragma('schema_version', { simple: true });
+    return typeof v === 'number' ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Detect migration-047 schema capabilities (`events_content_curated_fts`,
+ * `belief_heads`, partitioned `vec0`), cached per `db` and invalidated whenever
+ * `PRAGMA schema_version` changes so pre-047 DBs and live upgrades work seamlessly.
+ */
+function getSchemaCaps(db: RobinDb): SchemaCaps {
+  const version = readSchemaVersion(db);
+  const cached = schemaCapsCache.get(db);
+  if (cached && version !== null && cached.version === version) {
+    return cached;
+  }
+  const caps: SchemaCaps = {
+    version,
+    curatedFts: hasTable(db, 'events_content_curated_fts'),
+    beliefHeads: hasTable(db, 'belief_heads'),
+    vecTier: hasVecTierColumn(db, 'events_vec'),
+    localVecTier: hasVecTierColumn(db, 'events_vec_local'),
+  };
+  if (version !== null) {
+    schemaCapsCache.set(db, caps);
+  }
+  return caps;
+}
 
 /** Query is truncated to this many chars before embedding — bounds embed latency/cost on
  *  pathological prompts (a pasted file, a giant diff) without hurting recall quality.
@@ -88,6 +166,12 @@ export interface RecallOptions {
    */
   onLogged?: (logRowId: number) => void;
   /**
+   * When supplied, `recall()` skips the synchronous `INSERT INTO recall_log` and
+   * passes the constructed `RecallLogEntry` to `deferLog(entry)` instead. Best-effort:
+   * exceptions thrown by the callback are swallowed.
+   */
+  deferLog?: (entry: RecallLogEntry) => void;
+  /**
    * Restrict BOTH branches to events of these kinds, applied inside retrieval (the
    * FTS join and an over-fetched KNN) rather than after it — so a corpus dominated
    * by transcripts/telemetry can't crowd curated rows out of a fixed-size pool.
@@ -117,6 +201,19 @@ export interface RecallOptions {
    * row). Undefined → no floor.
    */
   lexMinTermScore?: number;
+}
+
+export interface RecallLogEntry {
+  ts: string;
+  queryHash: string;
+  resultCount: number;
+  source: 'auto' | 'manual';
+  outcome: string;
+  topScore: number | null;
+  sessionId: string | null;
+  injectedContentIds: string;
+  space: string;
+  keptJson?: string | null;
 }
 
 export interface RecallHit {
@@ -201,7 +298,7 @@ function enrichHits(db: RobinDb, hits: RecallHit[]): RecallHit[] {
  * bulk-retracted but never deleted would keep getting auto-recalled. Non-belief hits
  * pass through untouched. Best-effort: any error returns the hits unfiltered.
  */
-function filterStaleBeliefHits(db: RobinDb, hits: RecallHit[]): RecallHit[] {
+export function filterStaleBeliefHits(db: RobinDb, hits: RecallHit[]): RecallHit[] {
   if (hits.length === 0) return hits;
   try {
     const ids = hits.map((h) => h.eventId);
@@ -214,10 +311,24 @@ function filterStaleBeliefHits(db: RobinDb, hits: RecallHit[]): RecallHit[] {
       .all(...ids) as Array<{ id: number; topic: string | null }>;
     if (beliefRows.length === 0) return hits; // no belief hits → nothing to filter
 
+    const topicBeliefIds = beliefRows.filter((r) => !!r.topic).map((r) => r.id);
+    if (topicBeliefIds.length === 0) return hits; // only topic-less beliefs → keep all
+    const topicBeliefSet = new Set(topicBeliefIds);
+
+    if (getSchemaCaps(db).beliefHeads) {
+      const bph = topicBeliefIds.map(() => '?').join(',');
+      const liveRows = db
+        .prepare(
+          `SELECT head_event_id FROM belief_heads WHERE head_event_id IN (${bph}) AND retracted = 0`,
+        )
+        .all(...topicBeliefIds) as Array<{ head_event_id: number }>;
+      const liveSet = new Set(liveRows.map((r) => r.head_event_id));
+      return hits.filter((h) => !topicBeliefSet.has(h.eventId) || liveSet.has(h.eventId));
+    }
+
+    // Pre-047 fallback: window scan over `events` when `belief_heads` does not exist.
     const topicByEvent = new Map(beliefRows.map((r) => [r.id, r.topic]));
     const topics = [...new Set(beliefRows.map((r) => r.topic).filter((t): t is string => !!t))];
-    if (topics.length === 0) return hits;
-
     const tph = topics.map(() => '?').join(',');
     // Current head (+ retracted flag) per topic: the belief.update with the latest (ts,id).
     const heads = db
@@ -233,7 +344,11 @@ function filterStaleBeliefHits(db: RobinDb, hits: RecallHit[]): RecallHit[] {
             WHERE kind = 'belief.update' AND json_extract(payload,'$.topic') IN (${tph})
          ) WHERE rn = 1`,
       )
-      .all(...topics) as Array<{ topic: string; headId: number; retracted: number | null }>;
+      .all(...topics) as Array<{
+      topic: string;
+      headId: number;
+      retracted: number | string | null;
+    }>;
     const headByTopic = new Map(heads.map((h) => [h.topic, h]));
 
     return hits.filter((h) => {
@@ -241,7 +356,7 @@ function filterStaleBeliefHits(db: RobinDb, hits: RecallHit[]): RecallHit[] {
       const topic = topicByEvent.get(h.eventId);
       const head = topic ? headByTopic.get(topic) : undefined;
       if (!head) return true; // head unknown — don't over-filter
-      return h.eventId === head.headId && head.retracted !== 1;
+      return h.eventId === head.headId && head.retracted !== 1 && head.retracted !== 'true';
     });
   } catch {
     return hits;
@@ -312,12 +427,25 @@ function logRecall(
   source: 'auto' | 'manual',
   sessionId: string | undefined,
   onLogged: ((logRowId: number) => void) | undefined,
+  deferLog: ((entry: RecallLogEntry) => void) | undefined,
   space: RecallSpace,
 ): void {
   try {
-    const outcome = hits.length === 0 ? 'miss' : 'answered';
-    const topScore = topScoreOf(hits);
-    const contentIds = JSON.stringify(hits.map((h) => h.contentId));
+    const entry: RecallLogEntry = {
+      ts: clockIso(),
+      queryHash: queryHash(query),
+      resultCount: hits.length,
+      source,
+      outcome: hits.length === 0 ? 'miss' : 'answered',
+      topScore: topScoreOf(hits),
+      sessionId: sessionId ?? null,
+      injectedContentIds: JSON.stringify(hits.map((h) => h.contentId)),
+      space,
+    };
+    if (deferLog) {
+      deferLog(entry);
+      return;
+    }
     const info = db
       .prepare(
         `INSERT INTO recall_log
@@ -325,15 +453,15 @@ function logRecall(
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
-        clockIso(),
-        queryHash(query),
-        hits.length,
-        source,
-        outcome,
-        topScore,
-        sessionId ?? null,
-        contentIds,
-        space,
+        entry.ts,
+        entry.queryHash,
+        entry.resultCount,
+        entry.source,
+        entry.outcome,
+        entry.topScore,
+        entry.sessionId,
+        entry.injectedContentIds,
+        entry.space,
       );
     if (onLogged) {
       try {
@@ -384,6 +512,7 @@ function finalize(
   source: 'auto' | 'manual',
   sessionId: string | undefined,
   onLogged: ((logRowId: number) => void) | undefined,
+  deferLog: ((entry: RecallLogEntry) => void) | undefined,
   space: RecallSpace,
   limit?: number,
 ): RecallHit[] {
@@ -393,7 +522,7 @@ function finalize(
     source === 'manual' && limit !== undefined
       ? dedupeManualSessionHits(enriched, query, limit)
       : enriched;
-  logRecall(db, query, cleaned, source, sessionId, onLogged, space);
+  logRecall(db, query, cleaned, source, sessionId, onLogged, deferLog, space);
   return cleaned;
 }
 
@@ -404,6 +533,16 @@ function kindClause(
 ): { sql: string; params: string[] } {
   if (!kinds || kinds.length === 0) return { sql: '', params: [] };
   return { sql: ` AND ${col} IN (${kinds.map(() => '?').join(',')})`, params: [...kinds] };
+}
+
+/** Event-id lookup expression for live curated content rows (prefers `belief_heads`). */
+function curatedEventIdExpr(contentIdExpr: string, hasBeliefHeads: boolean): string {
+  return hasBeliefHeads
+    ? `COALESCE(
+         (SELECT bh.head_event_id FROM belief_heads bh WHERE bh.content_ref = ${contentIdExpr} AND bh.retracted = 0 LIMIT 1),
+         (SELECT id FROM events WHERE content_ref = ${contentIdExpr} AND kind IN ('knowledge.doc', 'knowledge.doc.section') LIMIT 1)
+       )`
+    : `(SELECT id FROM events WHERE content_ref = ${contentIdExpr} AND kind IN ('belief.update', 'knowledge.doc', 'knowledge.doc.section') LIMIT 1)`;
 }
 
 interface LexRow {
@@ -428,28 +567,45 @@ function geminiVecRows(
   vec: number[],
   limit: number,
   kinds: readonly string[] | undefined,
+  caps: SchemaCaps,
 ): VecRow[] {
   // events_vec stores int8-quantized vectors — quantize the query the same way.
   const q8 = quantizeToInt8Json(vec);
+  const exactCurated = isExactCuratedKinds(kinds);
+  const tier = caps.vecTier ? tierForKinds(kinds) : undefined;
   let rows: VecRow[];
-  if (kinds) {
-    // vec0 can only filter its own columns inside a KNN, so over-fetch k and apply the
-    // kind filter on the join (see VEC_KIND_OVERFETCH for the measurement).
-    const k = Math.min(limit * VEC_KIND_OVERFETCH, VEC_MAX_K);
+  if (exactCurated && tier !== undefined) {
+    // Partitioned curated scan (`tier = 1`) requires zero 8× over-fetch.
+    rows = db
+      .prepare(`
+        SELECT events_content.id AS contentId, events_content.body AS body, distance,
+               ${curatedEventIdExpr('events_content.id', caps.beliefHeads)} AS eventId
+          FROM events_vec
+          JOIN events_content ON events_content.id = events_vec.rowid
+         WHERE events_vec.embedding MATCH vec_int8(?) AND k = ? AND events_vec.tier = ?
+         ORDER BY distance
+      `)
+      .all(q8, limit, tier) as VecRow[];
+  } else if (kinds) {
+    // Custom subset (or pre-047 curated fallback): over-fetch k and filter on the join,
+    // restricting the vec0 scan to `tier` when all requested kinds share one partition.
+    const k = Math.max(Math.min(limit * VEC_KIND_OVERFETCH, VEC_MAX_K), limit);
     const kc = kindClause('kind', kinds);
+    const tierSql = tier !== undefined ? ' AND tier = ?' : '';
+    const tierParams = tier !== undefined ? [tier] : [];
     rows = db
       .prepare(`
         SELECT * FROM (
           SELECT knn.contentId AS contentId, events_content.body AS body, knn.distance AS distance,
                  (SELECT id FROM events WHERE content_ref = knn.contentId${kc.sql} LIMIT 1) AS eventId
             FROM (SELECT rowid AS contentId, distance FROM events_vec
-                   WHERE embedding MATCH vec_int8(?) AND k = ?) knn
+                   WHERE embedding MATCH vec_int8(?) AND k = ?${tierSql}) knn
             JOIN events_content ON events_content.id = knn.contentId
         ) WHERE eventId IS NOT NULL
          ORDER BY distance
          LIMIT ?
       `)
-      .all(...kc.params, q8, Math.max(k, limit), limit) as VecRow[];
+      .all(...kc.params, q8, k, ...tierParams, limit) as VecRow[];
   } else {
     rows = db
       .prepare(`
@@ -470,27 +626,47 @@ function geminiVecRows(
 
 /**
  * KNN over the local index (`events_vec_local` via `knnLocal`, distances already
- * float). Same shape and kind-filter semantics as the Gemini branch: with `kinds`,
- * over-fetch k, drop rows whose event isn't one of those kinds, then take `limit`.
+ * float). Uses `tier = 1` without over-fetch for exact curated recall, `tier` + 8×
+ * over-fetch for single-tier custom subsets, and untiered global KNN otherwise.
  */
 function localVecRows(
   db: RobinDb,
   vec: number[],
   limit: number,
   kinds: readonly string[] | undefined,
+  caps: SchemaCaps,
 ): VecRow[] {
-  const k = kinds ? Math.max(Math.min(limit * VEC_KIND_OVERFETCH, VEC_MAX_K), limit) : limit;
-  const knn = knnLocal(db, vec, k);
+  const exactCurated = isExactCuratedKinds(kinds);
+  const tier = caps.localVecTier ? tierForKinds(kinds) : undefined;
+  const k =
+    !kinds || (exactCurated && tier !== undefined)
+      ? limit
+      : Math.max(Math.min(limit * VEC_KIND_OVERFETCH, VEC_MAX_K), limit);
+  const scale = localVecScaleFor();
+  const knn = knnLocal(db, vec, k, tier !== undefined ? { tier, scale } : { scale });
   if (knn.length === 0) return [];
-  const kc = kindClause('kind', kinds);
-  const rows = db
-    .prepare(`
-      SELECT events_content.id AS contentId, events_content.body AS body,
-             (SELECT id FROM events WHERE content_ref = events_content.id${kc.sql} LIMIT 1) AS eventId
-        FROM events_content
-       WHERE events_content.id IN (${knn.map(() => '?').join(',')})
-    `)
-    .all(...kc.params, ...knn.map((r) => r.contentId)) as Array<Omit<VecRow, 'distance'>>;
+  const ph = knn.map(() => '?').join(',');
+  let rows: Array<Omit<VecRow, 'distance'>>;
+  if (exactCurated && tier !== undefined && caps.beliefHeads) {
+    rows = db
+      .prepare(`
+        SELECT events_content.id AS contentId, events_content.body AS body,
+               ${curatedEventIdExpr('events_content.id', true)} AS eventId
+          FROM events_content
+         WHERE events_content.id IN (${ph})
+      `)
+      .all(...knn.map((r) => r.contentId)) as Array<Omit<VecRow, 'distance'>>;
+  } else {
+    const kc = kindClause('kind', kinds);
+    rows = db
+      .prepare(`
+        SELECT events_content.id AS contentId, events_content.body AS body,
+               (SELECT id FROM events WHERE content_ref = events_content.id${kc.sql} LIMIT 1) AS eventId
+          FROM events_content
+         WHERE events_content.id IN (${ph})
+      `)
+      .all(...kc.params, ...knn.map((r) => r.contentId)) as Array<Omit<VecRow, 'distance'>>;
+  }
   const byId = new Map(rows.map((r) => [r.contentId, r]));
   const out: VecRow[] = [];
   for (const n of knn) {
@@ -499,7 +675,7 @@ function localVecRows(
     if (kinds && r.eventId === null) continue;
     out.push({ ...r, distance: n.distance });
   }
-  return kinds ? out.slice(0, limit) : out;
+  return kinds && !(exactCurated && tier !== undefined) ? out.slice(0, limit) : out;
 }
 
 /** Content ids (of `ids`) that have a vector in the local index. */
@@ -528,7 +704,7 @@ function directVecDistances(
   const out = new Map<number, number>();
   if (ids.length === 0) return out;
   const table = space === 'local' ? 'events_vec_local' : 'events_vec';
-  const scale = space === 'local' ? LOCAL_VEC_SCALE : VEC_SCALE;
+  const scale = space === 'local' ? localVecScaleFor() : VEC_SCALE;
   try {
     const q8 = quantizeToInt8Json(vec, scale);
     const ph = ids.map(() => '?').join(',');
@@ -570,6 +746,9 @@ export async function recall(
   const fetchLimit =
     source === 'manual' && mayHaveSessions ? Math.max(limit, Math.min(limit * 3, 100)) : limit;
 
+  const caps = getSchemaCaps(db);
+  const exactCurated = isExactCuratedKinds(kinds);
+
   // FTS5 reads punctuation, hyphens, colons, quotes and bare AND/OR/NOT/NEAR as syntax, so
   // a raw conversational prompt raised SQLITE_ERROR (72% of real prompts did, 2026-10-03).
   // buildFtsQuery reduces the text to quoted content terms that can never parse as syntax.
@@ -577,24 +756,48 @@ export async function recall(
   const ftsQuery = buildFtsQuery(query, opts.lexMatch ?? 'all');
   const termCount = Math.max(1, terms.length);
   const runLex = (matchExpr: string): LexRow[] => {
-    // The kind filter lives in the correlated event lookup (served by the
-    // events(content_ref) index, migration 038), so non-matching kinds drop out
-    // BEFORE the LIMIT instead of eating the pool.
+    if (exactCurated && caps.curatedFts) {
+      return db
+        .prepare(`
+        SELECT m.contentId AS contentId,
+               ec.body AS body,
+               m.rank AS rank,
+               ec.embedding IS NOT NULL AS embedded,
+               ${curatedEventIdExpr('m.contentId', caps.beliefHeads)} AS eventId
+          FROM (
+            SELECT rowid AS contentId, rank
+              FROM events_content_curated_fts
+             WHERE events_content_curated_fts MATCH ?
+             ORDER BY rank
+             LIMIT ?
+          ) m
+          JOIN events_content ec ON ec.id = m.contentId
+         ORDER BY m.rank
+      `)
+        .all(matchExpr, fetchLimit) as LexRow[];
+    }
+    // Single-lookup uncurated/custom FTS: filter on `(rowid, rank)` via EXISTS before
+    // joining `events_content` so large non-matching bodies are never touched.
     const kc = kindClause('kind', kinds);
     return db
       .prepare(`
-      SELECT * FROM (
-        SELECT events_content.id AS contentId, events_content.body AS body, rank,
-               events_content.embedding IS NOT NULL AS embedded,
-               (SELECT id FROM events WHERE content_ref = events_content.id${kc.sql} LIMIT 1) AS eventId
-          FROM events_content_fts
-          JOIN events_content ON events_content.id = events_content_fts.rowid
-         WHERE events_content_fts MATCH ?
-         ORDER BY rank
-      ) WHERE eventId IS NOT NULL
-       LIMIT ?
+      SELECT m.contentId AS contentId,
+             ec.body AS body,
+             m.rank AS rank,
+             ec.embedding IS NOT NULL AS embedded,
+             (SELECT id FROM events WHERE content_ref = m.contentId${kc.sql} LIMIT 1) AS eventId
+        FROM (
+          SELECT rowid AS contentId, rank
+            FROM events_content_fts
+           WHERE events_content_fts MATCH ?
+             AND EXISTS (SELECT 1 FROM events WHERE content_ref = events_content_fts.rowid${kc.sql})
+           ORDER BY rank
+           LIMIT ?
+        ) m
+        JOIN events_content ec ON ec.id = m.contentId
+       ORDER BY m.rank
     `)
-      .all(...kc.params, matchExpr, fetchLimit) as LexRow[];
+      .all(...kc.params, matchExpr, ...kc.params, fetchLimit) as LexRow[];
   };
   let lexRows: LexRow[] = [];
   if (ftsQuery) {
@@ -639,6 +842,7 @@ export async function recall(
       source,
       sessionId,
       opts.onLogged,
+      opts.deferLog,
       'lex',
       limit,
     );
@@ -679,8 +883,8 @@ export async function recall(
     // A vector is only ever scored against its own space's table.
     const vecRows =
       q.space === 'local'
-        ? localVecRows(db, q.vec, fetchLimit, kinds)
-        : geminiVecRows(db, q.vec, fetchLimit, kinds);
+        ? localVecRows(db, q.vec, fetchLimit, kinds, caps)
+        : geminiVecRows(db, q.vec, fetchLimit, kinds, caps);
     if (q.space === 'local') {
       // `events_content.embedding` marks the Gemini vector; the local index has its own rows.
       const local = locallyEmbedded(
@@ -711,7 +915,17 @@ export async function recall(
   }
 
   if (mode === 'vec') {
-    return finalize(db, query, vecHits, source, sessionId, opts.onLogged, q.space, limit);
+    return finalize(
+      db,
+      query,
+      vecHits,
+      source,
+      sessionId,
+      opts.onLogged,
+      opts.deferLog,
+      q.space,
+      limit,
+    );
   }
 
   // Lexical corroboration (lexMaxDistance): an embedded lex hit must also sit close in
@@ -745,5 +959,15 @@ export async function recall(
     const d = knnDistance.get(h.contentId);
     return h.distance === undefined && d !== undefined ? { ...h, distance: d } : h;
   });
-  return finalize(db, query, fused, source, sessionId, opts.onLogged, q.space, limit);
+  return finalize(
+    db,
+    query,
+    fused,
+    source,
+    sessionId,
+    opts.onLogged,
+    opts.deferLog,
+    q.space,
+    limit,
+  );
 }
