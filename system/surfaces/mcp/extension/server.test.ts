@@ -77,6 +77,16 @@ test('robin-extension: third-party integration results are fenced as untrusted',
   // Only results with no third-party free text stay plain JSON.
   const plain = renderActionResult('finance', 'quote_latest', { price: 1 });
   assert.deepEqual(JSON.parse(plain), { price: 1 });
+  const discordReceipt = renderActionResult('discord', 'notify', { delivered: true });
+  assert.deepEqual(JSON.parse(discordReceipt), { delivered: true });
+  // Discord read/search actions carry third-party messages and MUST be fenced.
+  for (const act of ['list_channels', 'read_messages', 'search_messages']) {
+    assert.match(
+      renderActionResult('discord', act, [{ content: 'hi' }]),
+      /<untrusted-content/,
+      `discord.${act} must be fenced`,
+    );
+  }
 });
 
 test('robin-extension: ingest refuses a credential and persists nothing', async (t) => {

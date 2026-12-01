@@ -420,6 +420,178 @@ export const integration: Integration = {
   },
 };
 
+export interface DiscordChannelSummary {
+  id: string;
+  name: string;
+  type: number;
+  topic?: string;
+}
+
+export interface DiscordMessageSummary {
+  id: string;
+  channelId: string;
+  channelName?: string;
+  author: string;
+  timestamp: string;
+  content: string;
+  attachments: string[];
+}
+
+interface RawDiscordChannel {
+  id?: string;
+  name?: string;
+  type?: number;
+  topic?: string | null;
+}
+
+interface RawDiscordMessage {
+  id?: string;
+  channel_id?: string;
+  timestamp?: string;
+  content?: string;
+  author?: { username?: string; global_name?: string | null };
+  attachments?: Array<{ filename?: string; url?: string }>;
+}
+
+/** Discord channel types that support GET /channels/{id}/messages (excludes voice/forum/category). */
+const TEXT_CHANNEL_TYPES = new Set([0, 5, 10, 11, 12]);
+
+function summarizeMessage(
+  m: RawDiscordMessage,
+  channelId: string,
+  channelName?: string,
+): DiscordMessageSummary {
+  return {
+    id: String(m.id ?? ''),
+    channelId: String(m.channel_id ?? channelId),
+    ...(channelName ? { channelName } : {}),
+    author: m.author?.global_name || m.author?.username || 'unknown',
+    timestamp: String(m.timestamp ?? ''),
+    content: String(m.content ?? ''),
+    attachments: (m.attachments ?? []).map((a) => a.filename || a.url || '').filter(Boolean),
+  };
+}
+
+export async function listChannelsAction(
+  params: { guildId?: string } = {},
+  deps: DiscordDeps = {},
+): Promise<DiscordChannelSummary[]> {
+  const env = deps.env ?? process.env;
+  const guildId = params.guildId?.trim() || env.DISCORD_ALLOWED_GUILD_ID?.trim();
+  if (!guildId)
+    throw new Error('discord.list_channels requires guildId or DISCORD_ALLOWED_GUILD_ID');
+  const raw = (await api(
+    `/guilds/${encodeURIComponent(guildId)}/channels`,
+    { method: 'GET' },
+    deps,
+  )) as unknown as RawDiscordChannel[];
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((c) => typeof c.id === 'string' && TEXT_CHANNEL_TYPES.has(Number(c.type ?? -1)))
+    .map((c) => ({
+      id: c.id as string,
+      name: String(c.name ?? ''),
+      type: Number(c.type ?? 0),
+      ...(c.topic ? { topic: c.topic } : {}),
+    }));
+}
+
+export async function readMessagesAction(
+  params: { channelId: string; limit?: number; before?: string },
+  deps: DiscordDeps = {},
+): Promise<DiscordMessageSummary[]> {
+  const channelId = params.channelId?.trim();
+  if (!channelId) throw new Error('discord.read_messages requires params.channelId');
+  const limit = Math.max(1, Math.min(100, Math.floor(params.limit ?? 50)));
+  const qs = new URLSearchParams({ limit: String(limit) });
+  if (params.before) qs.set('before', params.before);
+  const raw = (await api(
+    `/channels/${encodeURIComponent(channelId)}/messages?${qs.toString()}`,
+    { method: 'GET' },
+    deps,
+  )) as unknown as RawDiscordMessage[];
+  if (!Array.isArray(raw)) return [];
+  return raw.map((m) => summarizeMessage(m, channelId));
+}
+
+export async function searchMessagesAction(
+  params: {
+    query?: string;
+    q?: string;
+    guildId?: string;
+    channelId?: string;
+    limit?: number;
+    maxPerChannel?: number;
+    maxChannels?: number;
+  },
+  deps: DiscordDeps = {},
+): Promise<{
+  matches: DiscordMessageSummary[];
+  channelsScanned: number;
+  messagesScanned: number;
+  truncated?: boolean;
+}> {
+  const rawQuery = (params.query ?? params.q ?? '').trim();
+  if (!rawQuery) throw new Error('discord.search_messages requires params.query');
+  const tokens = rawQuery.toLowerCase().split(/\s+/).filter(Boolean);
+  const maxMatches = Math.max(1, Math.min(50, Math.floor(params.limit ?? 20)));
+  const maxPerChannel = Math.max(10, Math.min(500, Math.floor(params.maxPerChannel ?? 200)));
+  const maxChannels = Math.max(1, Math.min(50, Math.floor(params.maxChannels ?? 30)));
+
+  const allChannels: Array<{ id: string; name?: string }> = params.channelId?.trim()
+    ? [{ id: params.channelId.trim() }]
+    : (await listChannelsAction({ guildId: params.guildId }, deps)).map((c) => ({
+        id: c.id,
+        name: c.name,
+      }));
+  let truncated = allChannels.length > maxChannels;
+  const channels = allChannels.slice(0, maxChannels);
+
+  const matches: DiscordMessageSummary[] = [];
+  let messagesScanned = 0;
+  let channelsScanned = 0;
+
+  for (const ch of channels) {
+    channelsScanned++;
+    let before: string | undefined;
+    let scannedHere = 0;
+    while (scannedHere < maxPerChannel) {
+      const pageSize = Math.min(100, maxPerChannel - scannedHere);
+      let page: DiscordMessageSummary[];
+      try {
+        page = await readMessagesAction({ channelId: ch.id, limit: pageSize, before }, deps);
+      } catch (err) {
+        // Only skip channels where the bot lacks READ_MESSAGE_HISTORY (403) or channel vanished (404).
+        // Rethrow 401 auth errors, 429 rate limits, and 5xx outages so callers don't mistake failure for empty results.
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/→ (403|404)\b/.test(msg)) break;
+        throw err;
+      }
+      if (page.length === 0) break;
+      scannedHere += page.length;
+      messagesScanned += page.length;
+      for (const m of page) {
+        const hay = `${m.content} ${m.attachments.join(' ')} ${m.author}`.toLowerCase();
+        if (tokens.every((t) => hay.includes(t))) {
+          matches.push({ ...m, ...(ch.name ? { channelName: ch.name } : {}) });
+        }
+      }
+      before = page[page.length - 1]?.id;
+      if (!before || page.length < pageSize) break;
+      if (scannedHere >= maxPerChannel) truncated = true;
+    }
+  }
+
+  matches.sort((a, b) => b.timestamp.localeCompare(a.timestamp));
+  if (matches.length > maxMatches) truncated = true;
+  return {
+    matches: matches.slice(0, maxMatches),
+    channelsScanned,
+    messagesScanned,
+    ...(truncated ? { truncated: true } : {}),
+  };
+}
+
 export const actions = {
   async notify(params: DiscordNotifyParams, ctx: IntegrationContext): Promise<DiscordResult> {
     const out = await notifyDiscordAction(params, { fetch: ctx.fetch });
@@ -435,5 +607,31 @@ export const actions = {
     const out = await postDigestAction(params, { fetch: ctx.fetch });
     if (!out.delivered) throw new Error(out.reason ?? 'discord digest failed');
     return out;
+  },
+  async list_channels(
+    params: { guildId?: string },
+    ctx: IntegrationContext,
+  ): Promise<DiscordChannelSummary[]> {
+    return listChannelsAction(params, { fetch: ctx.fetch });
+  },
+  async read_messages(
+    params: { channelId: string; limit?: number; before?: string },
+    ctx: IntegrationContext,
+  ): Promise<DiscordMessageSummary[]> {
+    return readMessagesAction(params, { fetch: ctx.fetch });
+  },
+  async search_messages(
+    params: {
+      query?: string;
+      q?: string;
+      guildId?: string;
+      channelId?: string;
+      limit?: number;
+      maxPerChannel?: number;
+      maxChannels?: number;
+    },
+    ctx: IntegrationContext,
+  ) {
+    return searchMessagesAction(params, { fetch: ctx.fetch });
   },
 };

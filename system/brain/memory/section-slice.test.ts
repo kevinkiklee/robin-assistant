@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { hasSliceableSections, sliceToRelevantSection } from './section-slice.ts';
+import {
+  chunkMarkdownSections,
+  hasSliceableSections,
+  sliceToRelevantSection,
+} from './section-slice.ts';
 
 /** Build a doc big enough to clear the default 1500-char min-body gate. */
 function bigDoc(): string {
@@ -160,4 +164,46 @@ test('a keyword-rich heading outweighs a section that scores higher on body toke
   const out = sliceToRelevantSection(doc, 'sluggish starter revival');
   assert.match(out, /Storage & revival/);
   assert.doesNotMatch(out, /warmer water/);
+});
+
+test('chunkMarkdownSections: splits large sectioned markdown and preserves sensitive frontmatter', () => {
+  const short = '# Small\n## A\nfoo\n## B\nbar';
+  assert.deepEqual(chunkMarkdownSections(short), [], 'short docs stay unchunked');
+
+  const bigSensitive = [
+    '---',
+    'title: "Baking Club Ledger"',
+    'sensitive: true',
+    '---',
+    '# Baking Club Ledger',
+    '',
+    '## Ovens',
+    `Deck oven calibration notes. ${'a'.repeat(2200)}`,
+    '',
+    '## Members',
+    `Nora Rivera, treasurer code 555-0142. ${'b'.repeat(2200)}`,
+  ].join('\n');
+
+  const chunks = chunkMarkdownSections(bigSensitive);
+  assert.equal(chunks.length, 2);
+  assert.equal(chunks[0].heading, 'Ovens');
+  assert.equal(chunks[1].heading, 'Members');
+  assert.match(chunks[0].content, /^---\nsensitive: true\n---/);
+  assert.match(chunks[1].content, /# Baking Club Ledger › Members/);
+  assert.match(chunks[1].content, /Nora Rivera/);
+});
+
+test('sliceToRelevantSection: expands synonyms so "social security" locates an SSN section', () => {
+  const doc = [
+    '# Club Roster',
+    '',
+    '## Bylaws',
+    `Meeting schedule and quorum rules. ${'a'.repeat(1600)}`,
+    '',
+    '## Member Records',
+    'Sam Rivera — SSN 000-00-0009, active member.',
+  ].join('\n');
+  const sliced = sliceToRelevantSection(doc, "what is sam's social security number");
+  assert.match(sliced, /Member Records/);
+  assert.match(sliced, /000-00-0009/);
 });

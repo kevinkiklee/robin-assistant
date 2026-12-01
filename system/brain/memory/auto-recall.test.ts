@@ -1523,3 +1523,31 @@ test('composeAutoRecall: a closer agent correction cannot push an operator one o
   );
   closeDb(db);
 });
+
+test('composeAutoRecall: dedupes a parent knowledge.doc and its knowledge.doc.section child by docPath', async () => {
+  const { db, userData } = makeEnv();
+  padCorpus(db);
+  const path = 'content/knowledge/sourdough-guide.md';
+  ingest(db, null, {
+    kind: 'knowledge.doc.section',
+    source: 'docs',
+    content: '# Sourdough Guide › Hydration\nKeep rye dough at 78% hydration.',
+    payload: { external_id: `doc:${path}#sec:0`, path, section_index: 0 },
+  });
+  ingest(db, null, {
+    kind: 'knowledge.doc',
+    source: 'docs',
+    content: '# Sourdough Guide\n\n## Hydration\nKeep rye dough at 78% hydration.',
+    payload: { external_id: `doc:${path}`, path },
+  });
+  const out = await composeAutoRecall({
+    db,
+    llm: null,
+    prompt: 'what hydration percentage for rye sourdough dough?',
+    userData,
+  });
+  assert.ok(out);
+  const matches = out.match(/78% hydration/g) ?? [];
+  assert.equal(matches.length, 1, 'same doc path must not inject both parent and section');
+  closeDb(db);
+});

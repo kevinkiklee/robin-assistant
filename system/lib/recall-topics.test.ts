@@ -194,3 +194,24 @@ test('matchTopics: model-number terms do not cross-fire (word-boundary)', () => 
     ['needle-us8'],
   );
 });
+
+test('matchTopics: require_any blocks rules when only non-required terms match', () => {
+  const ud = makeUserData();
+  writeYaml(
+    ud,
+    `topics:
+  - id: member-ids
+    require_any: [ssn, "social security", ein]
+    match: [ssn, "social security", ein, sam, nora, bakery]
+    docs: [content/knowledge/member-ids.md]
+`,
+  );
+  const rules = loadRecallTopics(ud);
+  assert.equal(rules.length, 1);
+  // Two person/org names without any required ID term must NEVER fire.
+  assert.deepEqual(matchTopics('Tell Sam about the bakery with Nora', rules), []);
+  // Person name + required ID term fires and counts 2 distinct match terms.
+  const hit = matchTopics("What is Sam's social security number?", rules);
+  assert.equal(hit.length, 1);
+  assert.equal(countTopicTermHits("What is Sam's social security number?", hit[0]), 2);
+});

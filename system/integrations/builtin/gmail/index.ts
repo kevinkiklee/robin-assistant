@@ -162,13 +162,16 @@ export const actions = {
   request_send: requestSend,
   undo: undoGmailAction,
   async search(
-    params: { q: string; max?: number },
+    params: { q?: string; query?: string; max?: number; maxResults?: number },
     ctx: IntegrationContext,
   ): Promise<MessageListItem[]> {
+    const q = (params.q ?? params.query ?? '').trim();
+    if (!q) throw new Error('gmail.search requires params.q (Gmail search query)');
+    const max = params.max ?? params.maxResults ?? 25;
     const token = await getGoogleAccessToken(ctx, 'GMAIL');
     const list = await gmailGet<ListResponse>(
       ctx,
-      `/messages?q=${encodeURIComponent(params.q)}&maxResults=${params.max ?? 25}`,
+      `/messages?q=${encodeURIComponent(q)}&maxResults=${max}`,
       token,
     );
     return list.messages ?? [];
@@ -177,6 +180,7 @@ export const actions = {
     params: { id: string },
     ctx: IntegrationContext,
   ): Promise<{ id: string; messages: Message[] }> {
+    if (!params.id) throw new Error('gmail.get_thread requires params.id (thread id)');
     const token = await getGoogleAccessToken(ctx, 'GMAIL');
     const thread = await gmailGet<{ id: string; messages: Message[] }>(
       ctx,
@@ -186,13 +190,16 @@ export const actions = {
     return thread;
   },
   async preview(
-    params: { q: string },
+    params: { q?: string; query?: string; max?: number; maxResults?: number },
     ctx: IntegrationContext,
   ): Promise<Array<{ id: string; from: string; subject: string; snippet: string }>> {
+    const q = (params.q ?? params.query ?? '').trim();
+    if (!q) throw new Error('gmail.preview requires params.q (Gmail search query)');
+    const max = Math.min(params.max ?? params.maxResults ?? 10, 25);
     const token = await getGoogleAccessToken(ctx, 'GMAIL');
     const list = await gmailGet<ListResponse>(
       ctx,
-      `/messages?q=${encodeURIComponent(params.q)}&maxResults=10`,
+      `/messages?q=${encodeURIComponent(q)}&maxResults=${max}`,
       token,
     );
     const out: Array<{ id: string; from: string; subject: string; snippet: string }> = [];

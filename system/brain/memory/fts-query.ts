@@ -55,10 +55,124 @@ export function contentTerms(text: string): string[] {
   return out;
 }
 
+/**
+ * Bidirectional synonym/acronym groups for high-value reference terms that are
+ * routinely written one way in notes ("SSN", "DOB", "EIN") and asked another way
+ * in natural speech ("social security", "date of birth", "tax id"). Each group
+ * lists interchangeable phrases (arrays of lowercase tokens matched adjacently,
+ * skipping at most one stopword like "of" inside "date of birth").
+ */
+const SYNONYM_GROUPS: readonly (readonly (readonly string[])[])[] = [
+  [['ssn'], ['social', 'security']],
+  [['dob'], ['date', 'of', 'birth'], ['date', 'birth'], ['birthday'], ['birthdate']],
+  [['ein'], ['tax', 'id'], ['employer', 'identification']],
+  [['dl'], ['drivers', 'license'], ['driver', 's', 'license'], ['driver', 'license']],
+];
+
+/** Cap scanned words for synonym matching so giant pasted prompts stay cheap. */
+const MAX_SYNONYM_SCAN_WORDS = 200;
+
+function formatPhrase(phrase: readonly string[]): string {
+  const words = phrase.filter((w) => w.length >= 2 && w !== 'of');
+  if (words.length === 0) return '';
+  return words.length === 1 ? `"${words[0]}"` : `(${words.map((w) => `"${w}"`).join(' AND ')})`;
+}
+
+/** Ordered lowercased word tokens (normalizing curly apostrophes, capped). */
+function rawWordList(text: string): string[] {
+  const normalized = text.replace(/[\u2018\u2019]/g, "'").toLowerCase();
+  const words: string[] = [];
+  for (const m of normalized.matchAll(/[\p{L}\p{N}]+/gu)) {
+    words.push(m[0]);
+    if (words.length >= MAX_SYNONYM_SCAN_WORDS) break;
+  }
+  return words;
+}
+
+/** True when `phrase` occurs as a contiguous token sequence inside `words`. */
+function hasAdjacentPhrase(words: readonly string[], phrase: readonly string[]): boolean {
+  if (phrase.length === 0 || phrase.length > words.length) return false;
+  for (let i = 0; i <= words.length - phrase.length; i++) {
+    let ok = true;
+    for (let j = 0; j < phrase.length; j++) {
+      if (words[i + j] !== phrase[j]) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) return true;
+  }
+  return false;
+}
+
+/**
+ * Content terms plus any non-stopword synonym tokens matched as adjacent phrases
+ * from `SYNONYM_GROUPS` (e.g. `"social security"` adds `"ssn"`). Stopwords like
+ * `"id"` are omitted so snippet centering and section slicing never match noise.
+ */
+export function expandQueryTokens(text: string): string[] {
+  const base = contentTerms(text);
+  const words = rawWordList(text);
+  const seen = new Set(base);
+  const out = [...base];
+  for (const group of SYNONYM_GROUPS) {
+    if (!group.some((phrase) => hasAdjacentPhrase(words, phrase))) continue;
+    for (const phrase of group) {
+      for (const w of phrase) {
+        if (w.length >= 2 && !STOPWORDS.has(w) && !seen.has(w)) {
+          seen.add(w);
+          out.push(w);
+        }
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Expand extracted content terms with synonym groups.
+ * - `all`: replaces any matched token/phrase with an OR group of its equivalents
+ *   (e.g. `["sam", "social", "security"]` → `("ssn" OR ("social" AND "security")) AND "sam"`),
+ *   so an AND query matches whichever form the document used.
+ * - `any`: appends the alternate tokens/phrases to the OR list.
+ */
 export function buildFtsQuery(text: string, match: 'all' | 'any' = 'all'): string {
   const terms = contentTerms(text);
   if (terms.length === 0) return '';
-  // Tokens are [\p{L}\p{N}]+ only, so they can't contain a double quote; quoting
-  // makes reserved words (AND/OR/NOT/NEAR) plain terms.
-  return terms.map((t) => `"${t}"`).join(match === 'any' ? ' OR ' : ' ');
+  const words = rawWordList(text);
+
+  if (match === 'any') {
+    const clauses: string[] = terms.map((t) => `"${t}"`);
+    const seen = new Set(clauses);
+    for (const group of SYNONYM_GROUPS) {
+      const matched = group.some((phrase) => hasAdjacentPhrase(words, phrase));
+      if (!matched) continue;
+      for (const phrase of group) {
+        const expr = formatPhrase(phrase);
+        if (expr && !seen.has(expr)) {
+          seen.add(expr);
+          clauses.push(expr);
+        }
+      }
+    }
+    return clauses.join(' OR ');
+  }
+
+  // `all` mode: consume matched phrase tokens into a single OR-group clause so
+  // every required concept must match in at least one equivalent form.
+  const consumed = new Set<string>();
+  const clauses: string[] = [];
+  let hasGroup = false;
+  for (const group of SYNONYM_GROUPS) {
+    const hits = group.filter((phrase) => hasAdjacentPhrase(words, phrase));
+    if (hits.length === 0) continue;
+    hasGroup = true;
+    for (const phrase of hits) for (const w of phrase) consumed.add(w);
+    const exprs = [...new Set(group.map(formatPhrase).filter(Boolean))];
+    clauses.push(`(${exprs.join(' OR ')})`);
+  }
+  for (const t of terms) {
+    if (!consumed.has(t)) clauses.push(`"${t}"`);
+  }
+  return clauses.join(hasGroup ? ' AND ' : ' ');
 }

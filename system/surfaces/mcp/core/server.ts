@@ -51,7 +51,7 @@ import { ingest } from '../../../brain/memory/ingest.ts';
 import { allMigrations, applyMigrations } from '../../../brain/memory/migrations/index.ts';
 import { resolveOrigin, type WriteOrigin } from '../../../brain/memory/origin.ts';
 import { recallPrefersLocal } from '../../../brain/memory/query-embed.ts';
-import { recall } from '../../../brain/memory/recall.ts';
+import { CURATED_RECALL_KINDS, recall } from '../../../brain/memory/recall.ts';
 import type { Logger } from '../../../integrations/_runtime/types.ts';
 import { loadModels, loadPolicies } from '../../../kernel/config/load.ts';
 import {
@@ -307,18 +307,34 @@ export function buildToolCallbacks(deps: ToolCallbackDeps): Map<string, ToolCall
   add(
     'recall',
     {
-      description: 'Search memory by query (lexical + vector hybrid). Returns ranked snippets.',
+      description:
+        'Search memory by query (lexical + vector hybrid). Returns ranked snippets. Pass curated:true to restrict to beliefs and knowledge docs.',
       inputSchema: z.object({
         query: z.string().describe('Search query'),
         limit: z.number().int().optional().describe('Max results (default 10)'),
         mode: z.enum(['lex', 'vec', 'hybrid']).optional().describe('Search mode'),
+        curated: z
+          .boolean()
+          .optional()
+          .describe('When true, restrict to curated beliefs and knowledge docs'),
+        kinds: z
+          .array(z.string())
+          .optional()
+          .describe('Optional explicit event kinds filter (overrides curated)'),
       }),
     },
-    async ({ query, limit, mode }) => {
+    async ({ query, limit, mode, curated, kinds }) => {
       // Offline (or unreachable) → embed straight into the local space. The policy is
       // read per call so a mode flip takes effect without restarting the server.
       const preferLocal = userData ? recallPrefersLocal(userData) : false;
-      const hits = await recall(db, llm, query, { limit, mode, preferLocal });
+      const effectiveKinds =
+        kinds && kinds.length > 0 ? kinds : curated ? [...CURATED_RECALL_KINDS] : undefined;
+      const hits = await recall(db, llm, query, {
+        limit,
+        mode,
+        preferLocal,
+        ...(effectiveKinds ? { kinds: effectiveKinds } : {}),
+      });
       return { content: [{ type: 'text' as const, text: renderMemoryRows(hits, ['body']) }] };
     },
   );

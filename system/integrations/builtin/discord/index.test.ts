@@ -4,9 +4,12 @@ import {
   chunkContent,
   dmDiscordAction,
   formatMessage,
+  listChannelsAction,
   mdTablesToDiscord,
   notifyDiscordAction,
   postDigestAction,
+  readMessagesAction,
+  searchMessagesAction,
 } from './index.ts';
 
 const ENV = {
@@ -289,4 +292,83 @@ test('digest converts tables before chunking', async () => {
     { fetch: fetchImpl, env: ENV },
   );
   assert.ok(!JSON.parse(String(calls[0].init.body)).content.includes('|'));
+});
+
+test('listChannelsAction filters to text channels and searchMessagesAction scans guild channels', async () => {
+  const { fetchImpl } = recorder([
+    {
+      body: [
+        { id: 'CH_TEXT', name: 'recipes', type: 0, topic: 'baking' },
+        { id: 'CH_VOICE', name: 'lounge', type: 2 },
+      ],
+    },
+    {
+      body: [
+        {
+          id: 'M2',
+          channel_id: 'CH_TEXT',
+          timestamp: '2026-06-02T10:00:00Z',
+          content: 'Sourdough hydration is 78 percent',
+          author: { username: 'nora' },
+        },
+        {
+          id: 'M1',
+          channel_id: 'CH_TEXT',
+          timestamp: '2026-06-01T10:00:00Z',
+          content: 'Coffee beans arrived',
+          author: { username: 'sam' },
+        },
+      ],
+    },
+  ]);
+  const res = await searchMessagesAction({ query: 'sourdough 78' }, { fetch: fetchImpl, env: ENV });
+  assert.equal(res.channelsScanned, 1);
+  assert.equal(res.messagesScanned, 2);
+  assert.equal(res.matches.length, 1);
+  assert.equal(res.matches[0].id, 'M2');
+  assert.equal(res.matches[0].channelName, 'recipes');
+
+  const chRec = recorder([
+    {
+      body: [
+        { id: 'CH1', name: 'general', type: 0 },
+        { id: 'CH2', name: 'voice', type: 2 },
+      ],
+    },
+  ]);
+  const channels = await listChannelsAction({}, { fetch: chRec.fetchImpl, env: ENV });
+  assert.deepEqual(
+    channels.map((c) => c.id),
+    ['CH1'],
+  );
+
+  const msgRec = recorder([
+    {
+      body: [
+        {
+          id: 'M9',
+          channel_id: 'CH1',
+          timestamp: '2026-06-03T12:00:00Z',
+          content: 'Oven timer set',
+          author: { global_name: 'Sam' },
+        },
+      ],
+    },
+  ]);
+  const msgs = await readMessagesAction(
+    { channelId: 'CH1', limit: 10 },
+    { fetch: msgRec.fetchImpl, env: ENV },
+  );
+  assert.equal(msgs.length, 1);
+  assert.equal(msgs[0].author, 'Sam');
+
+  // 403 per-channel permission denial is skipped; 401 auth failure is rethrown.
+  const err401 = recorder([
+    { body: [{ id: 'CH1', name: 'general', type: 0 }] },
+    { status: 401, body: { message: 'Unauthorized' } },
+  ]);
+  await assert.rejects(
+    searchMessagesAction({ query: 'oven' }, { fetch: err401.fetchImpl, env: ENV }),
+    /401/,
+  );
 });

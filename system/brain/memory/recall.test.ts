@@ -815,3 +815,85 @@ test('recall: space=gemini is strict — no local fallback, and a local query ve
   assert.deepEqual(spaces, ['lex', 'lex']);
   closeDb(db);
 });
+
+test('recall: lexMaxDistance checks direct vector distance when an embedded FTS hit falls outside top-K KNN', async () => {
+  const db = freshDb();
+  const { llm } = spyLLM({ local: LQ });
+  // Fill top-2 KNN slots with unrelated rows slightly closer than `target`, so `target`
+  // ranks #3 and is excluded from the limit=2 KNN pool.
+  for (let i = 0; i < 3; i++) {
+    const filler = ingest(db, null, {
+      kind: 'knowledge.doc',
+      source: 's',
+      content: `filler bread log ${i}`,
+    });
+    writeLocalVec(db, filler.contentId as number, lvec(0.1, 0.01));
+  }
+  const target = ingest(db, null, {
+    kind: 'knowledge.doc',
+    source: 's',
+    content: 'sourdough starter hydration note',
+  });
+  writeLocalVec(db, target.contentId as number, lvec(0.1, 0.06));
+  const tooFar = ingest(db, null, {
+    kind: 'knowledge.doc',
+    source: 's',
+    content: 'sourdough distant archive note',
+  });
+  writeLocalVec(db, tooFar.contentId as number, lvec(0.1, 0.3));
+
+  const hits = await recall(db, llm, 'sourdough hydration', {
+    limit: 2,
+    source: 'auto',
+    kinds: ['knowledge.doc'],
+    query: { vec: LQ, space: 'local' },
+    maxDistance: 0.05, // filler rows are within 0.05; target (0.06) is outside vec floor
+    lexMaxDistance: 0.08, // target (0.06) passes direct corroboration; tooFar (0.3) fails
+    lexMatch: 'any',
+  });
+  assert.ok(
+    hits.some((h) => h.contentId === target.contentId),
+    'expected FTS hit outside top-K KNN to be rescued via direct vector distance',
+  );
+  assert.ok(
+    !hits.some((h) => h.contentId === tooFar.contentId),
+    'expected distant FTS hit to remain filtered out',
+  );
+  closeDb(db);
+});
+
+test('recall: manual recall falls back to OR when strict AND hits nothing, and dedupes noisy session captures', async () => {
+  const db = freshDb();
+  ingest(db, null, {
+    kind: 'knowledge.doc',
+    source: 'docs',
+    content: 'Sam Rivera cycling club card SSN 000-00-0002',
+  });
+  // Multiple identical-prefix session captures + harness caveat echoes should not crowd out curated docs.
+  for (let i = 0; i < 4; i++) {
+    ingest(db, null, {
+      kind: 'session.captured',
+      source: 'claude-code',
+      content: `[USER] <local-command-caveat> echo ${i} about sam cycling`,
+    });
+    ingest(db, null, {
+      kind: 'session.captured',
+      source: 'claude-code',
+      content: `[USER] repeated cycling session header about sam ${'x'.repeat(140)} tail ${i}`,
+    });
+  }
+
+  // "number" is absent from the doc, so strict AND returns 0 and triggers OR fallback.
+  const hits = await recall(db, null, 'sam social security number', { mode: 'lex', limit: 5 });
+  assert.ok(
+    hits.some((h) => h.kind === 'knowledge.doc'),
+    'OR fallback should find the doc',
+  );
+  assert.ok(
+    !hits.some((h) => h.body.includes('<local-command-caveat>')),
+    'harness caveat captures should be excluded',
+  );
+  const sessionHits = hits.filter((h) => h.kind === 'session.captured');
+  assert.ok(sessionHits.length <= 1, 'duplicate-prefix session captures should collapse to 1');
+  closeDb(db);
+});

@@ -17,7 +17,12 @@ import { allMigrations, applyMigrations } from '../memory/migrations/index.ts';
 import { recall } from '../memory/recall.ts';
 import { writeLocalVec } from '../memory/vec-local.ts';
 import { quantizeToInt8Json } from '../memory/vec-quantize.ts';
-import { excludedPrefixes, ingestContentDocs, pruneDocEvents } from './ingest-docs.ts';
+import {
+  DOC_SECTION_KIND,
+  excludedPrefixes,
+  ingestContentDocs,
+  pruneDocEvents,
+} from './ingest-docs.ts';
 
 /**
  * Temp user-data dir with a fresh DB and a couple of fixture docs under
@@ -479,4 +484,86 @@ test('excludedPrefixes: the voice exemplars are always out; the rest comes from 
     'content/profile/rules.md',
     'content/knowledge/old/',
   ]);
+});
+
+test('ingestContentDocs: large sectioned markdown emits knowledge.doc.section chunks, updates, and prunes cleanly', () => {
+  const { db, dir } = fixtureRoot();
+  const rel = 'content/knowledge/bakery-manual.md';
+  const bigDoc = [
+    '# Bakery Manual',
+    '',
+    '## Flour Ratios',
+    `Rye and spelt hydration table. ${'a'.repeat(2200)}`,
+    '',
+    '## Ovens',
+    `Steam injection timing. ${'b'.repeat(2200)}`,
+    '',
+    '## Contacts',
+    `Mill vendor Sam Rivera 555-0142. ${'c'.repeat(500)}`,
+  ].join('\n');
+  const full = writeDoc(dir, rel, bigDoc);
+
+  const first = ingestContentDocs(db, null, { userDataDir: dir });
+  assert.equal(first.ingested, 1);
+
+  const sections = db
+    .prepare(
+      `SELECT e.id, e.content_ref, json_extract(e.payload, '$.heading') AS heading, c.body
+         FROM events e JOIN events_content c ON c.id = e.content_ref
+        WHERE e.kind = ? ORDER BY json_extract(e.payload, '$.section_index')`,
+    )
+    .all(DOC_SECTION_KIND) as Array<{
+    id: number;
+    content_ref: number;
+    heading: string;
+    body: string;
+  }>;
+  assert.equal(sections.length, 3);
+  assert.deepEqual(
+    sections.map((s) => s.heading),
+    ['Flour Ratios', 'Ovens', 'Contacts'],
+  );
+  assert.match(sections[2].body, /# Bakery Manual › Contacts/);
+  assert.match(sections[2].body, /Sam Rivera/);
+
+  // Attach a local vector to the third section so we prove shrink/prune clears it via dropVectors.
+  writeLocalVec(db, sections[2].content_ref, Array(1024).fill(0.01));
+
+  // Second run with no change skips cleanly.
+  const second = ingestContentDocs(db, null, { userDataDir: dir });
+  assert.deepEqual(second, { ingested: 0, skipped: 1, updated: 0 });
+
+  // Shrink doc to 2 sections — third section + its local vector must be pruned.
+  const smallerDoc = [
+    '# Bakery Manual',
+    '',
+    '## Flour Ratios',
+    `Updated ratios. ${'a'.repeat(2200)}`,
+    '',
+    '## Ovens',
+    `Updated steam notes. ${'b'.repeat(2200)}`,
+  ].join('\n');
+  writeDoc(dir, rel, smallerDoc);
+  const third = ingestContentDocs(db, null, { userDataDir: dir });
+  assert.equal(third.updated, 1);
+
+  const afterShrink = db
+    .prepare(`SELECT COUNT(*) AS n FROM events WHERE kind = ?`)
+    .get(DOC_SECTION_KIND) as { n: number };
+  assert.equal(afterShrink.n, 2);
+  const leftoverVec = db
+    .prepare(`SELECT rowid FROM events_vec_local WHERE rowid = ?`)
+    .get(BigInt(sections[2].content_ref));
+  assert.equal(leftoverVec, undefined, 'removed section vector must be dropped');
+
+  // Deleting the file + running pruneDocEvents removes both parent and section chunks.
+  rmSync(full);
+  const pruned = pruneDocEvents(db, { userDataDir: dir });
+  assert.equal(pruned.pruned, 3, 'parent + 2 section rows pruned');
+  const remaining = db
+    .prepare(`SELECT COUNT(*) AS n FROM events WHERE kind IN ('knowledge.doc', ?)`)
+    .get(DOC_SECTION_KIND) as { n: number };
+  assert.equal(remaining.n, 0);
+
+  closeDb(db);
 });

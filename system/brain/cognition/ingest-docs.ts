@@ -7,11 +7,16 @@ import { resolveUserDataDir } from '../../lib/paths.ts';
 import type { LLMDispatcher } from '../llm/dispatcher.ts';
 import type { RobinDb } from '../memory/db.ts';
 import { ingest } from '../memory/ingest.ts';
+import { chunkMarkdownSections, SECTION_CHUNK_MIN_CHARS } from '../memory/section-slice.ts';
 import { dropVectors } from '../memory/vec-local.ts';
 
 /** kind written for every doc event; source scopes the external_id namespace. */
 const DOC_KIND = 'knowledge.doc';
+/** Per-H2-section child events for large markdown docs (> SECTION_CHUNK_MIN_CHARS). */
+export const DOC_SECTION_KIND = 'knowledge.doc.section';
 const DOC_SOURCE = 'docs';
+/** Bump to trigger a one-time backfill of section chunks for existing large docs. */
+const SECTION_CHUNK_VERSION = 1;
 
 /** Content subdirs scanned for `*.md`, any subfolder included (docs marked sensitive
  *  are still recall-local). */
@@ -92,6 +97,79 @@ function collectDocs(dir: string): string[] {
  * Embedding is deferred to the embedder cognition job (see `ingest()`); huge bodies are
  * truncated only for the embedding vector — the full markdown is always stored.
  */
+/**
+ * Sync per-section child events (`knowledge.doc.section`) for a markdown doc and
+ * prune any excess section rows if the doc shrank or lost sections. Deleting stale
+ * sections goes through `dropVectors()` so both Gemini and local vec indexes stay clean.
+ */
+function syncDocSections(
+  db: RobinDb,
+  llm: LLMDispatcher | null,
+  rel: string,
+  parentExternalId: string,
+  body: string,
+  sha: string,
+): number {
+  const chunks = chunkMarkdownSections(body);
+  // Load existing section shas so editing one section of a large doc doesn't drop
+  // and re-embed unchanged sibling sections.
+  const existingSections = db
+    .prepare(
+      `SELECT id, content_ref,
+              json_extract(payload, '$.section_index') AS idx,
+              json_extract(payload, '$.section_sha') AS sectionSha
+         FROM events
+        WHERE kind = ? AND source = ? AND json_extract(payload, '$.path') = ?`,
+    )
+    .all(DOC_SECTION_KIND, DOC_SOURCE, rel) as Array<{
+    id: number;
+    content_ref: number | null;
+    idx: number | null;
+    sectionSha: string | null;
+  }>;
+  const shaByIdx = new Map<number, string>();
+  for (const s of existingSections) {
+    if (s.idx !== null && s.sectionSha) shaByIdx.set(s.idx, s.sectionSha);
+  }
+
+  for (let i = 0; i < chunks.length; i++) {
+    const c = chunks[i];
+    const sectionSha = hashBody(c.content);
+    if (shaByIdx.get(i) === sectionSha) continue;
+    ingest(db, llm, {
+      kind: DOC_SECTION_KIND,
+      source: DOC_SOURCE,
+      content: c.content,
+      payload: {
+        external_id: `${parentExternalId}#sec:${i}`,
+        parent_external_id: parentExternalId,
+        path: rel,
+        section_index: i,
+        heading: c.heading,
+        section_sha: sectionSha,
+        sha,
+      },
+    });
+  }
+
+  // Remove stale excess section rows (e.g. doc shrank or sections were removed).
+  const stale = existingSections.filter((r) => r.idx === null || r.idx >= chunks.length);
+  if (stale.length > 0) {
+    const delEvent = db.prepare(`DELETE FROM events WHERE id = ?`);
+    const delContent = db.prepare(`DELETE FROM events_content WHERE id = ?`);
+    db.transaction(() => {
+      for (const s of stale) {
+        delEvent.run(s.id);
+        if (s.content_ref !== null) {
+          delContent.run(s.content_ref);
+          dropVectors(db, s.content_ref, { nullEmbedding: false });
+        }
+      }
+    })();
+  }
+  return chunks.length;
+}
+
 export function ingestContentDocs(
   db: RobinDb,
   llm: LLMDispatcher | null,
@@ -112,7 +190,8 @@ export function ingestContentDocs(
     `SELECT id,
             json_extract(payload, '$.sha') AS sha,
             json_extract(payload, '$.mtime') AS mtime,
-            json_extract(payload, '$.size') AS size
+            json_extract(payload, '$.size') AS size,
+            json_extract(payload, '$.section_v') AS sectionV
        FROM events
       WHERE source = ? AND json_extract(payload, '$.external_id') = ?
       ORDER BY id DESC LIMIT 1`,
@@ -121,6 +200,11 @@ export function ingestContentDocs(
   // refresh the stored stat so the next scan takes the fast path.
   const refreshStat = db.prepare(
     `UPDATE events SET payload = json_set(payload, '$.mtime', ?, '$.size', ?) WHERE id = ?`,
+  );
+  // Stamp section_v after a one-time section backfill without touching the parent body
+  // or its embedding (so biographer does not re-extract already-processed docs).
+  const stampSectionVersion = db.prepare(
+    `UPDATE events SET payload = json_set(payload, '$.section_v', ?, '$.section_count', ?) WHERE id = ?`,
   );
 
   for (const subdir of SCAN_SUBDIRS) {
@@ -134,12 +218,23 @@ export function ingestContentDocs(
       }
       const externalId = `doc:${rel}`;
       const st = statSync(file);
+      const isMd = file.endsWith('.md');
       const existing = priorSha.get(DOC_SOURCE, externalId) as
-        | { id: number; sha: string | null; mtime: number | null; size: number | null }
+        | {
+            id: number;
+            sha: string | null;
+            mtime: number | null;
+            size: number | null;
+            sectionV: number | null;
+          }
         | undefined;
+      const needsSectionBackfill =
+        isMd && st.size > SECTION_CHUNK_MIN_CHARS && existing?.sectionV !== SECTION_CHUNK_VERSION;
+
       if (
         existing?.sha &&
         existing.mtime != null &&
+        !needsSectionBackfill &&
         // Sub-ms tolerance: SQLite's json_set re-serializes REALs to 15 significant
         // digits, so a refreshed 1791024778572.999 reads back as 1791024778573.
         Math.abs(existing.mtime - st.mtimeMs) < 1 &&
@@ -153,9 +248,19 @@ export function ingestContentDocs(
       const sha = hashBody(body);
       if (existing && existing.sha === sha) {
         refreshStat.run(st.mtimeMs, st.size, existing.id);
+        if (needsSectionBackfill) {
+          const sectionCount = syncDocSections(db, llm, rel, externalId, body, sha);
+          stampSectionVersion.run(SECTION_CHUNK_VERSION, sectionCount, existing.id);
+          if (sectionCount > 0) {
+            result.updated++;
+            continue;
+          }
+        }
         result.skipped++;
         continue;
       }
+
+      const sectionCount = isMd ? syncDocSections(db, llm, rel, externalId, body, sha) : 0;
 
       ingest(db, llm, {
         kind: DOC_KIND,
@@ -168,6 +273,7 @@ export function ingestContentDocs(
           mtime: st.mtimeMs,
           size: st.size,
           sha,
+          ...(isMd ? { section_v: SECTION_CHUNK_VERSION, section_count: sectionCount } : {}),
         },
       });
 
@@ -206,9 +312,9 @@ export function pruneDocEvents(
   const rows = db
     .prepare(
       `SELECT id, content_ref, json_extract(payload, '$.path') AS path
-         FROM events WHERE kind = ? AND source = ?`,
+         FROM events WHERE kind IN (?, ?) AND source = ?`,
     )
-    .all(DOC_KIND, DOC_SOURCE) as Array<{
+    .all(DOC_KIND, DOC_SECTION_KIND, DOC_SOURCE) as Array<{
     id: number;
     content_ref: number | null;
     path: string | null;

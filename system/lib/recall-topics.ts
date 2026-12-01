@@ -6,6 +6,10 @@ import { hasSliceableSections } from '../brain/memory/section-slice.ts';
 export interface TopicRule {
   id: string;
   match: string[];
+  /** Optional gate: when non-empty, at least one of these terms must also match
+   *  for the rule to fire (prevents two person names in a sensitive rule from
+   *  clearing SENSITIVE_MIN_TERM_HITS without an actual sensitive keyword). */
+  require_any?: string[];
   docs: string[];
 }
 
@@ -48,11 +52,19 @@ export function loadRecallTopics(userData: string): TopicRule[] {
       const match = Array.isArray(r.match)
         ? r.match.filter((m): m is string => typeof m === 'string')
         : [];
+      const requireAny = Array.isArray(r.require_any)
+        ? r.require_any.filter((m): m is string => typeof m === 'string')
+        : [];
       const docs = Array.isArray(r.docs)
         ? r.docs.filter((d): d is string => typeof d === 'string')
         : [];
       if (match.length === 0 || docs.length === 0) continue;
-      rules.push({ id: r.id, match, docs });
+      rules.push({
+        id: r.id,
+        match,
+        ...(requireAny.length > 0 ? { require_any: requireAny } : {}),
+        docs,
+      });
     }
     return rules;
   } catch (err) {
@@ -76,16 +88,27 @@ function escapeRegExp(s: string): string {
 export function matchTopics(prompt: string, rules: TopicRule[]): TopicRule[] {
   const hits: TopicRule[] = [];
   for (const rule of rules) {
+    if (
+      rule.require_any &&
+      rule.require_any.length > 0 &&
+      !rule.require_any.some((term) => termHits(prompt, term))
+    ) {
+      continue;
+    }
     const hit = rule.match.some((term) => termHits(prompt, term));
     if (hit) hits.push(rule);
   }
   return hits;
 }
 
+function normalizeQuotes(s: string): string {
+  return s.replace(/[\u2018\u2019]/g, "'");
+}
+
 function termHits(prompt: string, term: string): boolean {
-  const t = term.trim();
+  const t = normalizeQuotes(term).trim();
   if (!t) return false;
-  return new RegExp(`\\b${escapeRegExp(t)}\\b`, 'i').test(prompt);
+  return new RegExp(`\\b${escapeRegExp(t)}\\b`, 'i').test(normalizeQuotes(prompt));
 }
 
 /**

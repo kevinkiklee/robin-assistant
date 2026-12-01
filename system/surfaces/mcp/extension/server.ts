@@ -97,20 +97,28 @@ interface IntegrationActions {
 }
 
 /**
- * Integration results are fenced as untrusted by default: email, calendar invites,
- * fetched pages, Linear comments from teammates, external activity notes — most
- * carry text someone else wrote, so an agent reading them can't be steered by it.
- * Only results with no third-party free text are exempt. A new or user extension
- * is fenced unless added here.
+ * Integration actions exempted from untrusted fencing: only results with zero
+ * third-party free text (market quotes, and Discord outbound send receipts).
+ * Discord READ actions (`list_channels`, `read_messages`, `search_messages`)
+ * carry third-party messages and MUST be fenced.
  */
 const FIRST_PARTY_RESULT_INTEGRATIONS: ReadonlySet<string> = new Set([
   'finance', // market quotes
-  'discord', // send receipts for Robin's own posts
+]);
+const FIRST_PARTY_RESULT_ACTIONS: ReadonlySet<string> = new Set([
+  'discord.notify',
+  'discord.dm',
+  'discord.digest',
 ]);
 
 export function renderActionResult(integration: string, action: string, out: unknown): string {
   const json = JSON.stringify(out, null, 2);
-  if (FIRST_PARTY_RESULT_INTEGRATIONS.has(integration)) return json;
+  if (
+    FIRST_PARTY_RESULT_INTEGRATIONS.has(integration) ||
+    FIRST_PARTY_RESULT_ACTIONS.has(`${integration}.${action}`)
+  ) {
+    return json;
+  }
   return `${UNTRUSTED_NOTE}\n${wrapUntrusted(json, { source: `${integration}.${action}`, trust: 'untrusted' })}`;
 }
 
@@ -136,6 +144,7 @@ export function makeIntegrationTool(
   actions: IntegrationActions,
   actionNames: string[],
   description: string,
+  paramsDescription?: string,
 ): void {
   server.registerTool(
     name,
@@ -148,7 +157,7 @@ export function makeIntegrationTool(
         params: z
           .record(z.string(), z.unknown())
           .optional()
-          .describe('Parameters specific to the action'),
+          .describe(paramsDescription ?? 'Parameters specific to the action'),
       },
     },
     async ({ action, params }) => {
@@ -245,6 +254,7 @@ export function buildExtensionServer(rawDeps: ExtensionServerDeps): McpServer {
     gmailActions as unknown as IntegrationActions,
     ['search', 'get_thread', 'preview', 'create_draft', 'request_send', 'undo'],
     'Gmail: search, fetch threads, preview, operator-only drafts and send requests (a send needs dashboard approval)',
+    'Action params — search: { q, max? }; preview: { q, max? }; get_thread: { id }; create_draft: { to: string[], subject, body, cc?: string[], threadId? }; request_send: { draftId, reason? }; undo: { actionId }',
   );
   makeIntegrationTool(
     server,
@@ -253,6 +263,7 @@ export function buildExtensionServer(rawDeps: ExtensionServerDeps): McpServer {
     gcalActions as unknown as IntegrationActions,
     ['list_events', 'get_event', 'create_event', 'undo'],
     'Google Calendar: list upcoming events, fetch event details, operator-only holds (no attendees)',
+    'Action params — list_events: { timeMin?, timeMax?, calendarId?, maxResults? }; get_event: { eventId, calendarId? }; create_event: { summary, start, end, description?, location?, calendarId? }; undo: { actionId }',
   );
   const allLinearActions = { ...linearActions, ...linearWriteActions };
   makeIntegrationTool(
@@ -262,6 +273,7 @@ export function buildExtensionServer(rawDeps: ExtensionServerDeps): McpServer {
     allLinearActions as unknown as IntegrationActions,
     ['active_issues', 'get_issue', 'create_issue', 'update_issue', 'transition', 'comment'],
     'Linear: read issues + create/update/transition/comment',
+    'Action params — active_issues: {}; get_issue: { identifier }; create_issue: { team, title, description?, priority?, project_id?, robin_ref? }; update_issue: { ref, title?, description?, priority? }; transition: { ref, intent }; comment: { ref, body, robin_ref? }',
   );
   makeIntegrationTool(
     server,
@@ -270,14 +282,16 @@ export function buildExtensionServer(rawDeps: ExtensionServerDeps): McpServer {
     financeActions as unknown as IntegrationActions,
     ['quote_latest', 'history'],
     'Yahoo Finance quotes + history',
+    'Action params — quote_latest: { symbols: string[] }; history: { symbol, range? }',
   );
   makeIntegrationTool(
     server,
     deps,
     'discord',
     discordActions as unknown as IntegrationActions,
-    ['notify', 'dm', 'digest'],
-    "Ping the operator on Discord: 'notify' posts to the alerts channel (mentions the operator by default), 'dm' sends a direct message, 'digest' posts a long document as consecutive chunked messages in the channel (never a thread). Pass silent:true to deliver without a push notification. Use for things worth interrupting them for, not routine output.",
+    ['notify', 'dm', 'digest', 'list_channels', 'read_messages', 'search_messages'],
+    "Discord: send alerts/DMs/digests ('notify', 'dm', 'digest' — pass silent:true for no push) OR read/search guild channels ('list_channels', 'read_messages', 'search_messages').",
+    'Action params — notify/dm: { message, title?, link?, mention?, silent?, channelId? }; digest: { body, title?, silent?, channelId? }; list_channels: { guildId? }; read_messages: { channelId, limit?, before? }; search_messages: { query, guildId?, channelId?, limit?, maxPerChannel?, maxChannels? }',
   );
 
   // Operational tools
@@ -584,7 +598,10 @@ function registerUserExtensionActions(server: McpServer, deps: ExtensionServerDe
     void (async () => {
       try {
         const url = `file://${resolvePath(entryFile)}`;
-        const mod = (await import(url)) as { actions?: Record<string, unknown> };
+        const mod = (await import(url)) as {
+          actions?: Record<string, unknown>;
+          actionsDescription?: string;
+        };
         const actions = mod.actions;
         if (!actions || typeof actions !== 'object') return;
         const names = Object.keys(actions).filter((k) => typeof actions[k] === 'function');
@@ -596,6 +613,7 @@ function registerUserExtensionActions(server: McpServer, deps: ExtensionServerDe
           actions as unknown as IntegrationActions,
           names,
           `User-extension ${entry}: ${names.join(', ')}`,
+          typeof mod.actionsDescription === 'string' ? mod.actionsDescription : undefined,
         );
       } catch {
         // best-effort — fail silently on broken extensions

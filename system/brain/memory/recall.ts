@@ -4,8 +4,18 @@ import type { RobinDb } from './db.ts';
 import { buildFtsQuery, contentTerms } from './fts-query.ts';
 import { ageDaysFrom, type ProvenanceClass } from './provenance.ts';
 import { type EmbedSpace, embedQueryForRecall, type QueryEmbedding } from './query-embed.ts';
-import { knnLocal } from './vec-local.ts';
-import { int8DistanceToFloat, quantizeToInt8Json } from './vec-quantize.ts';
+import { knnLocal, LOCAL_VEC_SCALE } from './vec-local.ts';
+import { int8DistanceToFloat, quantizeToInt8Json, VEC_SCALE } from './vec-quantize.ts';
+
+/**
+ * Curated, durable memory kinds — shared by auto-recall and the `--curated` /
+ * `curated: true` filter on manual CLI/MCP recall.
+ */
+export const CURATED_RECALL_KINDS: ReadonlySet<string> = new Set([
+  'belief.update',
+  'knowledge.doc',
+  'knowledge.doc.section',
+]);
 
 /** Query is truncated to this many chars before embedding — bounds embed latency/cost on
  *  pathological prompts (a pasted file, a giant diff) without hurting recall quality.
@@ -123,6 +133,8 @@ export interface RecallHit {
   confidence?: number | null;
   /** Provenance class — belief.update hits only. */
   provenance?: ProvenanceClass;
+  /** Relative path under user-data — knowledge.doc / knowledge.doc.section hits only. */
+  docPath?: string;
   /**
    * Float L2 distance between the query and this row's embedding, when known (every
    * vec hit; lex hits corroborated by the vector branch). The honest relevance signal —
@@ -159,6 +171,16 @@ function enrichHits(db: RobinDb, hits: RecallHit[]): RecallHit[] {
           if (typeof p.verified_at === 'string') enriched.ageDays = ageDaysFrom(p.verified_at);
         } catch {
           // malformed payload — leave confidence/provenance absent
+        }
+      } else if (
+        (row.kind === 'knowledge.doc' || row.kind === 'knowledge.doc.section') &&
+        row.payload
+      ) {
+        try {
+          const p = JSON.parse(row.payload) as Record<string, unknown>;
+          if (typeof p.path === 'string' && p.path) enriched.docPath = p.path;
+        } catch {
+          // malformed payload — leave docPath absent
         }
       }
       return enriched;
@@ -326,6 +348,31 @@ function logRecall(
 }
 
 /**
+ * Manual-recall cleanup for noisy raw transcripts: drop harness-echo captures
+ * (`[USER] <local-command-caveat>…`) unless explicitly queried, and collapse
+ * duplicate snapshots of the same captured session (same leading 140 normalized
+ * chars) so one transcript can't crowd out curated hits. Non-session hits and
+ * auto-recall pass through untouched.
+ */
+function dedupeManualSessionHits(hits: RecallHit[], query: string, limit: number): RecallHit[] {
+  const wantCaveat = /local-command-caveat/i.test(query);
+  const seenPrefix = new Set<string>();
+  const out: RecallHit[] = [];
+  for (const h of hits) {
+    if (h.kind === 'session.captured') {
+      const compact = h.body.replace(/\s+/g, ' ').trim();
+      if (!wantCaveat && /^\[USER\]\s*<local-command-caveat>/i.test(compact)) continue;
+      const prefix = compact.slice(0, 140).toLowerCase();
+      if (seenPrefix.has(prefix)) continue;
+      seenPrefix.add(prefix);
+    }
+    out.push(h);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+/**
  * Shared tail for every recall return path: drop stale beliefs, enrich, log, return.
  * Filtering before enrichment keeps a retracted/superseded belief out of both the
  * returned hits and the recall_log content-id set.
@@ -338,11 +385,16 @@ function finalize(
   sessionId: string | undefined,
   onLogged: ((logRowId: number) => void) | undefined,
   space: RecallSpace,
+  limit?: number,
 ): RecallHit[] {
   const live = filterStaleBeliefHits(db, hits);
   const enriched = enrichHits(db, live);
-  logRecall(db, query, enriched, source, sessionId, onLogged, space);
-  return enriched;
+  const cleaned =
+    source === 'manual' && limit !== undefined
+      ? dedupeManualSessionHits(enriched, query, limit)
+      : enriched;
+  logRecall(db, query, cleaned, source, sessionId, onLogged, space);
+  return cleaned;
 }
 
 /** Placeholders + params for an optional `kind IN (…)` clause on the given column. */
@@ -461,6 +513,46 @@ function locallyEmbedded(db: RobinDb, ids: number[]): Set<number> {
   return new Set(rows.map((r) => Number(r.id)));
 }
 
+/**
+ * Direct float L2 distances for specific contentIds that matched FTS but fell
+ * outside the top-K vector KNN window. Without this, `lexMaxDistance` silently
+ * drops any embedded lexical hit ranked past K even when its true vector distance
+ * sits comfortably under the corroboration floor.
+ */
+function directVecDistances(
+  db: RobinDb,
+  space: EmbedSpace,
+  vec: number[],
+  ids: number[],
+): Map<number, number> {
+  const out = new Map<number, number>();
+  if (ids.length === 0) return out;
+  const table = space === 'local' ? 'events_vec_local' : 'events_vec';
+  const scale = space === 'local' ? LOCAL_VEC_SCALE : VEC_SCALE;
+  try {
+    const q8 = quantizeToInt8Json(vec, scale);
+    const ph = ids.map(() => '?').join(',');
+    const rows = db
+      .prepare(
+        `SELECT rowid AS contentId, vec_distance_L2(embedding, vec_int8(?)) AS distance
+           FROM ${table}
+          WHERE rowid IN (${ph})`,
+      )
+      .all(q8, ...ids.map((id) => BigInt(id))) as Array<{
+      contentId: number | bigint;
+      distance: number;
+    }>;
+    for (const r of rows) {
+      if (typeof r.distance === 'number' && Number.isFinite(r.distance)) {
+        out.set(Number(r.contentId), int8DistanceToFloat(r.distance, scale));
+      }
+    }
+  } catch {
+    // Best-effort — missing vec table or sqlite-vec error leaves map empty.
+  }
+  return out;
+}
+
 export async function recall(
   db: RobinDb,
   llm: LLMDispatcher | null,
@@ -472,21 +564,25 @@ export async function recall(
   const source = opts.source ?? 'manual';
   const sessionId = opts.sessionId;
   const kinds = opts.kinds && opts.kinds.length > 0 ? opts.kinds : undefined;
+  // Over-fetch on manual recall when session.captured is eligible so deduping noisy
+  // duplicate session snapshots still returns up to `limit` distinct hits (never shrink >100).
+  const mayHaveSessions = !kinds || kinds.includes('session.captured');
+  const fetchLimit =
+    source === 'manual' && mayHaveSessions ? Math.max(limit, Math.min(limit * 3, 100)) : limit;
 
   // FTS5 reads punctuation, hyphens, colons, quotes and bare AND/OR/NOT/NEAR as syntax, so
   // a raw conversational prompt raised SQLITE_ERROR (72% of real prompts did, 2026-10-03).
   // buildFtsQuery reduces the text to quoted content terms that can never parse as syntax.
+  const terms = contentTerms(query);
   const ftsQuery = buildFtsQuery(query, opts.lexMatch ?? 'all');
-  const termCount = Math.max(1, contentTerms(query).length);
-  let lexRows: LexRow[] = [];
-  if (ftsQuery) {
-    try {
-      // The kind filter lives in the correlated event lookup (served by the
-      // events(content_ref) index, migration 038), so non-matching kinds drop out
-      // BEFORE the LIMIT instead of eating the pool.
-      const kc = kindClause('kind', kinds);
-      lexRows = db
-        .prepare(`
+  const termCount = Math.max(1, terms.length);
+  const runLex = (matchExpr: string): LexRow[] => {
+    // The kind filter lives in the correlated event lookup (served by the
+    // events(content_ref) index, migration 038), so non-matching kinds drop out
+    // BEFORE the LIMIT instead of eating the pool.
+    const kc = kindClause('kind', kinds);
+    return db
+      .prepare(`
       SELECT * FROM (
         SELECT events_content.id AS contentId, events_content.body AS body, rank,
                events_content.embedding IS NOT NULL AS embedded,
@@ -498,7 +594,21 @@ export async function recall(
       ) WHERE eventId IS NOT NULL
        LIMIT ?
     `)
-        .all(...kc.params, ftsQuery, limit) as LexRow[];
+      .all(...kc.params, matchExpr, fetchLimit) as LexRow[];
+  };
+  let lexRows: LexRow[] = [];
+  if (ftsQuery) {
+    try {
+      lexRows = runLex(ftsQuery);
+      // Manual recall defaults to strict AND (`opts.lexMatch === undefined`). When an
+      // extra query term prevents any doc from matching ALL words (e.g. a multi-word
+      // question against a terse note), fall back to OR ranked by BM25.
+      if (lexRows.length === 0 && opts.lexMatch === undefined && terms.length >= 2) {
+        const orQuery = buildFtsQuery(query, 'any');
+        if (orQuery && orQuery !== ftsQuery) {
+          lexRows = runLex(orQuery);
+        }
+      }
     } catch {
       // Defensive: buildFtsQuery output always parses, but a corrupt FTS index must not
       // take recall down — treat as zero lex hits and let vec carry the load.
@@ -522,7 +632,16 @@ export async function recall(
   const embeddedById = new Map(lexRows.map((r) => [r.contentId, r.embedded === 1]));
   /** Lexical-only result: lex mode, no dispatcher, no query vector, or a failed KNN. */
   const lexOnly = (): RecallHit[] =>
-    finalize(db, query, lexHits.filter(passesTermFloor), source, sessionId, opts.onLogged, 'lex');
+    finalize(
+      db,
+      query,
+      lexHits.filter(passesTermFloor),
+      source,
+      sessionId,
+      opts.onLogged,
+      'lex',
+      limit,
+    );
 
   if (mode === 'lex' || !llm) {
     return lexOnly();
@@ -560,8 +679,8 @@ export async function recall(
     // A vector is only ever scored against its own space's table.
     const vecRows =
       q.space === 'local'
-        ? localVecRows(db, q.vec, limit, kinds)
-        : geminiVecRows(db, q.vec, limit, kinds);
+        ? localVecRows(db, q.vec, fetchLimit, kinds)
+        : geminiVecRows(db, q.vec, fetchLimit, kinds);
     if (q.space === 'local') {
       // `events_content.embedding` marks the Gemini vector; the local index has its own rows.
       const local = locallyEmbedded(
@@ -592,13 +711,23 @@ export async function recall(
   }
 
   if (mode === 'vec') {
-    return finalize(db, query, vecHits, source, sessionId, opts.onLogged, q.space);
+    return finalize(db, query, vecHits, source, sessionId, opts.onLogged, q.space, limit);
   }
 
   // Lexical corroboration (lexMaxDistance): an embedded lex hit must also sit close in
   // vector space; an un-embedded one (embedder lag) falls back to the bm25 term floor.
+  // Compute direct L2 distance for embedded FTS hits that weren't in the top-K KNN window
+  // so strong lexical matches aren't dropped simply for ranking #K+1 in vector search.
   let lexKept = lexHits;
   if (opts.lexMaxDistance !== undefined) {
+    const missingIds = lexHits
+      .filter((h) => !knnDistance.has(h.contentId) && isEmbedded(h.contentId))
+      .map((h) => h.contentId);
+    if (missingIds.length > 0) {
+      for (const [id, dist] of directVecDistances(db, q.space, q.vec, missingIds)) {
+        knnDistance.set(id, dist);
+      }
+    }
     const maxD = opts.lexMaxDistance;
     lexKept = [];
     for (const h of lexHits) {
@@ -612,9 +741,9 @@ export async function recall(
 
   // Carry the vector distance onto the fused hit whichever list it came from first, so
   // downstream floors (sensitive docs) and top_score see it.
-  const fused = fuseRRF([lexKept, vecHits], limit).map((h) => {
+  const fused = fuseRRF([lexKept, vecHits], fetchLimit).map((h) => {
     const d = knnDistance.get(h.contentId);
     return h.distance === undefined && d !== undefined ? { ...h, distance: d } : h;
   });
-  return finalize(db, query, fused, source, sessionId, opts.onLogged, q.space);
+  return finalize(db, query, fused, source, sessionId, opts.onLogged, q.space, limit);
 }

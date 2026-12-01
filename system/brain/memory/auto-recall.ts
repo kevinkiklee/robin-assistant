@@ -18,7 +18,7 @@ import { isOperatorOrigin, selectRelevantCorrections } from './correction-recall
 import type { RobinDb } from './db.ts';
 import { contentTerms } from './fts-query.ts';
 import { embedQueryForRecall, type QueryEmbedding } from './query-embed.ts';
-import { MAX_EMBED_QUERY_CHARS, recall } from './recall.ts';
+import { CURATED_RECALL_KINDS, MAX_EMBED_QUERY_CHARS, recall } from './recall.ts';
 import { injectionOutcome, type KeptSet } from './recall-outcome.ts';
 import { sliceToRelevantSection } from './section-slice.ts';
 
@@ -111,7 +111,8 @@ const LOCAL_SENSITIVE_MAX_DISTANCE = 0.98;
  * beliefs/docs, which ARE surfaced. Allowlist (not denylist) so a new event kind fails
  * safe: excluded until explicitly trusted, never injected as truth by default.
  */
-const CURATED_RECALL_KINDS = new Set(['belief.update', 'knowledge.doc']);
+// Curated kinds live in recall.ts (`CURATED_RECALL_KINDS`: belief.update, knowledge.doc,
+// knowledge.doc.section) so auto-recall, CLI `--curated`, and MCP `curated: true` stay in step.
 
 /**
  * Inline-display budget for a Layer-1 canonical doc. At or below this, the whole doc is
@@ -363,28 +364,44 @@ export async function composeAutoRecall(input: AutoRecallInput): Promise<string 
     });
     poolSize = hits.length;
     let kept = 0;
+    // Prevent a whole knowledge.doc and its own knowledge.doc.section child (or a
+    // Layer-1 canonical doc already injected above) from consuming two snippet slots.
+    const keptDocPaths = new Set<string>(keptDocs);
     for (const hit of hits) {
       if (kept >= SNIPPET_KEEP) break;
       // Inject ONLY curated/durable memory — raw transcripts and telemetry replay superseded
       // or unverified content as if current. recall() already filtered by kind; this check
       // is the fail-safe backstop (unknown kinds excluded by default).
       if (!hit.kind || !CURATED_RECALL_KINDS.has(hit.kind)) continue;
-      // Sensitive docs need strong VECTOR evidence — never a lexical match alone.
+      // Sensitive docs (whole or section-chunked) need strong VECTOR evidence — never lexical alone.
+      const isDocKind = hit.kind === 'knowledge.doc' || hit.kind === 'knowledge.doc.section';
       if (
-        hit.kind === 'knowledge.doc' &&
+        isDocKind &&
         isSensitiveDoc(hit.body) &&
         !(hit.distance !== undefined && hit.distance <= sensitiveMaxDistance)
+      ) {
+        continue;
+      }
+      if (
+        isDocKind &&
+        hit.docPath &&
+        (keptDocPaths.has(hit.docPath) || seen.has(`doc:${hit.docPath}`))
       ) {
         continue;
       }
       const key = `c:${hit.contentId}`;
       if (seen.has(key)) continue;
       seen.add(key);
+      if (isDocKind && hit.docPath) keptDocPaths.add(hit.docPath);
       // For whole-doc hits, slice to the section matching the prompt instead of taking the
       // file's top-of-doc preamble — otherwise truncation returns the least query-specific
-      // part. Non-doc hits (beliefs, captures) are already focused; pass them straight through.
+      // part. Section chunks are already focused (strip any carried frontmatter guard).
       const raw =
-        hit.kind === 'knowledge.doc' ? sliceToRelevantSection(hit.body, prompt) : hit.body;
+        hit.kind === 'knowledge.doc'
+          ? sliceToRelevantSection(hit.body, prompt)
+          : hit.kind === 'knowledge.doc.section'
+            ? hit.body.replace(/^﻿?---\r?\n[\s\S]*?\r?\n---\r?\n?/, '').trim()
+            : hit.body;
       const compact = raw.replace(/\s+/g, ' ').trim();
       const text =
         compact.length > SNIPPET_BODY_CHARS ? `${compact.slice(0, SNIPPET_BODY_CHARS)}…` : compact;

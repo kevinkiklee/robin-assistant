@@ -14,7 +14,7 @@ permissions:
   network:
     - 'discord.com'
 mcp:
-  description: 'Send Robin notifications to Discord: channel post or DM'
+  description: 'Discord notifications (channel post, DM, digest) and guild channel read/search'
   actions:
     notify:
       description: 'Post a notification to a Discord channel (defaults to DISCORD_NOTIFY_CHANNEL_ID, mentions the operator)'
@@ -49,3 +49,30 @@ mcp:
           mention: { type: boolean }
           channelId: { type: string }
         required: [body]
+    list_channels:
+      description: 'List readable text channels in a Discord guild (defaults to DISCORD_ALLOWED_GUILD_ID)'
+      input_schema:
+        type: object
+        properties:
+          guildId: { type: string }
+    read_messages:
+      description: 'Read recent messages from a Discord channel'
+      input_schema:
+        type: object
+        properties:
+          channelId: { type: string }
+          limit: { type: number }
+          before: { type: string }
+        required: [channelId]
+    search_messages:
+      description: 'Search recent messages across a Discord guild or channel'
+      input_schema:
+        type: object
+        properties:
+          query: { type: string }
+          guildId: { type: string }
+          channelId: { type: string }
+          limit: { type: number }
+          maxPerChannel: { type: number }
+          maxChannels: { type: number }
+        required: [query]

@@ -60,3 +60,32 @@ test('buildFtsQuery: real prompt shapes that crashed FTS5 now parse and match', 
   }
   closeDb(db);
 });
+
+test('buildFtsQuery: expands acronym/phrase synonyms bidirectionally in all and any modes', () => {
+  const db = freshDb();
+  ingest(db, null, {
+    kind: 'knowledge.doc',
+    source: 'docs',
+    content: 'Sam Rivera bakery license record — SSN 000-00-0001, DOB 1990-05-01, EIN 00-0000001',
+  });
+  for (const prompt of ['sam social security', 'sam birthday', 'bakery tax id', 'sam ssn']) {
+    for (const mode of ['all', 'any'] as const) {
+      const q = buildFtsQuery(prompt, mode);
+      assert.ok(q, `expected FTS query for ${prompt}`);
+      const rows = db
+        .prepare('SELECT rowid FROM events_content_fts WHERE events_content_fts MATCH ?')
+        .all(q);
+      assert.equal(
+        rows.length,
+        1,
+        `expected match for ${JSON.stringify(prompt)} (${mode}) -> ${q}`,
+      );
+    }
+  }
+  assert.equal(
+    buildFtsQuery('social club security guard'),
+    '"social" "club" "security" "guard"',
+    'non-adjacent words must not trigger phrase synonyms',
+  );
+  closeDb(db);
+});

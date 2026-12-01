@@ -1,3 +1,5 @@
+import { expandQueryTokens } from './fts-query.ts';
+
 /**
  * Read-time section slicing for oversized markdown-doc recall hits.
  *
@@ -72,12 +74,16 @@ interface Section {
   body: string;
 }
 
-/** Lowercase topical tokens from the query (deduped, stopworded, length-gated). */
+/** Lowercase topical tokens from the query (deduped, stopworded, length-gated, synonym-expanded). */
 function queryTokens(query: string): string[] {
   const seen = new Set<string>();
   for (const raw of query.toLowerCase().split(/[^a-z0-9]+/)) {
     if (raw.length < MIN_TOKEN_LEN || STOPWORDS.has(raw)) continue;
     seen.add(raw);
+  }
+  // Synonym acronyms (e.g. "ssn", "dob", "ein", "dl") may be 2 chars; keep them when expanded.
+  for (const syn of expandQueryTokens(query)) {
+    if (syn.length >= 2 && !STOPWORDS.has(syn)) seen.add(syn);
   }
   return [...seen];
 }
@@ -195,4 +201,61 @@ export function sliceToRelevantSection(
     used += addition;
   }
   return pieces.join('\n\n');
+}
+
+/**
+ * Minimum doc size (chars) before ingest-time section chunking kicks in. Shorter
+ * docs already fit comfortably inside one embedding vector with no dilution.
+ */
+export const SECTION_CHUNK_MIN_CHARS = 4_000;
+
+export interface DocSectionChunk {
+  heading: string;
+  content: string;
+}
+
+/**
+ * Split a large markdown doc into embed-ready `##` section chunks.
+ *
+ * Returns `[]` when the doc is under `minChars` or has fewer than 2 sections
+ * (nothing to split). Each chunk carries a `# <Doc Title> › <Heading>` header so
+ * its vector and FTS entry stay self-locating; if the source doc's frontmatter
+ * marks `sensitive: true`, each chunk preserves a minimal `sensitive: true`
+ * frontmatter header so auto-recall's sensitivity gate applies per chunk.
+ */
+export function chunkMarkdownSections(
+  md: string,
+  minChars: number = SECTION_CHUNK_MIN_CHARS,
+): DocSectionChunk[] {
+  if (md.length <= minChars) return [];
+
+  const fmMatch = /^﻿?---\r?\n([\s\S]*?)\r?\n---\r?\n?/.exec(md);
+  const sensitive = fmMatch ? /^\s*sensitive:\s*(true|yes)\s*$/im.test(fmMatch[1]) : false;
+  const fmTitle = fmMatch
+    ? (/^\s*title:\s*["']?(.+?)["']?\s*$/m.exec(fmMatch[1])?.[1]?.trim() ?? '')
+    : '';
+  const bodyWithoutFm = fmMatch ? md.slice(fmMatch[0].length) : md;
+
+  const sections = splitSections(bodyWithoutFm);
+  // Require at least two H2 sections (or preamble + >=2 H2s) to justify splitting.
+  const h2Count = sections.filter((s) => s.heading.length > 0).length;
+  if (h2Count < 2) return [];
+
+  const h1 = bodyWithoutFm.match(/^#\s+(.+)$/m)?.[1]?.trim() || fmTitle;
+  const sensitivePrefix = sensitive ? '---\nsensitive: true\n---\n' : '';
+
+  const chunks: DocSectionChunk[] = [];
+  for (const s of sections) {
+    // Skip empty or tiny YAML-only preambles; keep substantive H2 sections + intro.
+    const cleanBody = s.heading ? s.body : s.body.replace(/^#\s+.+$/m, '').trim();
+    if (!s.heading && cleanBody.length < 120) continue;
+    if (!cleanBody && !s.heading) continue;
+    const label = [h1, s.heading].filter(Boolean).join(' › ');
+    const header = label ? `# ${label}\n\n` : '';
+    chunks.push({
+      heading: s.heading || '(intro)',
+      content: `${sensitivePrefix}${header}${cleanBody}`.trim(),
+    });
+  }
+  return chunks.length >= 2 ? chunks : [];
 }
