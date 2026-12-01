@@ -17,8 +17,15 @@ import type { LLMDispatcher } from '../llm/dispatcher.ts';
 import { isOperatorOrigin, selectRelevantCorrections } from './correction-recall.ts';
 import type { RobinDb } from './db.ts';
 import { contentTerms } from './fts-query.ts';
-import { embedQueryForRecall, type QueryEmbedding } from './query-embed.ts';
-import { CURATED_RECALL_KINDS, MAX_EMBED_QUERY_CHARS, recall } from './recall.ts';
+import type { QueryEmbedding } from './query-embed.ts';
+import { type QueryEmbedCache, startCachedQueryEmbed } from './query-embed-cache.ts';
+import {
+  CURATED_RECALL_KINDS,
+  MAX_EMBED_QUERY_CHARS,
+  type RecallLogEntry,
+  recall,
+} from './recall.ts';
+import type { RecallLogQueue } from './recall-log-queue.ts';
 import { injectionOutcome, type KeptSet } from './recall-outcome.ts';
 import { sliceToRelevantSection } from './section-slice.ts';
 
@@ -223,6 +230,8 @@ export interface AutoRecallInput {
   sessionId?: string;
   cwd?: string;
   userData: string;
+  embedCache?: QueryEmbedCache;
+  logQueue?: RecallLogQueue;
 }
 
 /**
@@ -257,6 +266,7 @@ export async function composeAutoRecall(input: AutoRecallInput): Promise<string 
   // INJECTED. Track the survivors — Layer-1 by doc path, Layer-2 by contentId — and
   // write them back to the recall_log row (rowid via onLogged) after composing.
   let logRowId: number | undefined;
+  let deferredLog: RecallLogEntry | undefined;
   let poolSize = 0;
   const keptDocs: string[] = [];
   const keptSnippets: number[] = [];
@@ -271,6 +281,16 @@ export async function composeAutoRecall(input: AutoRecallInput): Promise<string 
     policies = null;
   }
 
+  // Launch the turn query embed BEFORE synchronous Layer-1 / habit-gate work (or resolve
+  // synchronously from embedCache) so network/Ollama I/O overlaps with Layer-1 disk reads
+  // and section slicing. `startCachedQueryEmbed` attaches `.catch(() => null)` so errors
+  // before `await` never produce an unhandledRejection.
+  const embedText = prompt.slice(0, MAX_EMBED_QUERY_CHARS);
+  const preferLocal = policies ? isOfflineNetwork(policies.network) : false;
+  const embedHandle = llm
+    ? startCachedQueryEmbed(llm, embedText, { preferLocal }, input.embedCache)
+    : undefined;
+
   // Habit-injection gate (design §9): resolve the policy + whether any embedded
   // soft/graduated habit even exists. Decides only whether the habit slice runs.
   let wantHabits = false;
@@ -284,21 +304,6 @@ export async function composeAutoRecall(input: AutoRecallInput): Promise<string 
   } catch {
     wantHabits = false; // policy load / habit query failure → behave exactly as today
   }
-
-  // Pre-embed the turn query ONCE and share it with factual recall, the corrections slice
-  // and the habit slice — one embed attempt per turn. The exact input recall() embeds
-  // (query.slice(0, MAX_EMBED_QUERY_CHARS)), so the factual result is identical. Offline
-  // (or unreachable) it goes straight to the local model; online it tries Gemini, then the
-  // local model. Total failure → null, and recall is told so (`query: null`) — it goes
-  // lexical-only instead of waiting on a second embed, and the embedding-ranked slices skip.
-  let queryEmbedding: QueryEmbedding | null = null;
-  if (llm) {
-    queryEmbedding = await embedQueryForRecall(llm, prompt.slice(0, MAX_EMBED_QUERY_CHARS), {
-      preferLocal: policies ? isOfflineNetwork(policies.network) : false,
-    });
-  }
-  const localSpace = queryEmbedding?.space === 'local';
-  const sensitiveMaxDistance = localSpace ? LOCAL_SENSITIVE_MAX_DISTANCE : SENSITIVE_MAX_DISTANCE;
 
   // ── Layer 1: canonical docs (keyword map, no embedding) ──
   const rules = matchTopics(prompt, loadRecallTopics(userData));
@@ -338,9 +343,17 @@ export async function composeAutoRecall(input: AutoRecallInput): Promise<string 
     }
   }
 
+  // Await the shared pre-embed only when Layer 2 starts, then share it with factual recall,
+  // corrections, and habits — one embed attempt per turn.
+  const queryEmbedding: QueryEmbedding | null = embedHandle
+    ? (embedHandle.hit ?? (embedHandle.promise ? await embedHandle.promise : null))
+    : null;
+  const localSpace = queryEmbedding?.space === 'local';
+  const sensitiveMaxDistance = localSpace ? LOCAL_SENSITIVE_MAX_DISTANCE : SENSITIVE_MAX_DISTANCE;
+
   // ── Layer 2: recall snippets (vector/lex, best-effort) ──
   try {
-    const hits = await recall(db, llm, prompt.slice(0, 2000), {
+    const hits = await recall(db, llm, embedText, {
       limit: SNIPPET_RECALL_LIMIT,
       maxDistance: localSpace ? LOCAL_AUTO_RECALL_MAX_DISTANCE : AUTO_RECALL_MAX_DISTANCE,
       // Curated kinds only, filtered inside retrieval so transcripts can't fill the pool.
@@ -354,11 +367,18 @@ export async function composeAutoRecall(input: AutoRecallInput): Promise<string 
       lexMinTermScore: AUTO_RECALL_LEX_MIN_TERM_SCORE,
       source: 'auto',
       sessionId,
-      // Fires inside logRecall's try after a successful INSERT; a logging failure just
-      // leaves logRowId undefined and the kept-set write below degrades silently.
-      onLogged: (id) => {
-        logRowId = id;
-      },
+      // When logQueue is supplied, defer logging so recall() performs zero synchronous writes
+      // and we enqueue one complete row (with kept_json + final outcome) below.
+      onLogged: input.logQueue
+        ? undefined
+        : (id) => {
+            logRowId = id;
+          },
+      deferLog: input.logQueue
+        ? (entry) => {
+            deferredLog = entry;
+          }
+        : undefined,
       // Reuse the single pre-embed (or its failure) — recall never embeds again.
       query: queryEmbedding,
     });
@@ -511,7 +531,7 @@ export async function composeAutoRecall(input: AutoRecallInput): Promise<string 
   // every empty turn look like 'answered' with no kept set). This is what recall-audit
   // reads. Best-effort: no rowid (recall threw or logging failed) → skip; a failed
   // UPDATE must never break the injection.
-  if (logRowId !== undefined) {
+  if ((input.logQueue && deferredLog) || (!input.logQueue && logRowId !== undefined)) {
     const kept: KeptSet = {
       docs: keptDocs,
       snippets: keptSnippets,
@@ -519,14 +539,26 @@ export async function composeAutoRecall(input: AutoRecallInput): Promise<string 
       habits: habitLines.length,
       loops: loopLines.length,
     };
-    try {
-      db.prepare(`UPDATE recall_log SET kept_json = ?, outcome = ? WHERE id = ?`).run(
-        JSON.stringify(kept),
-        injectionOutcome(kept, poolSize),
-        logRowId,
-      );
-    } catch {
-      // Instrumentation only — the composed block always wins.
+    const keptJson = JSON.stringify(kept);
+    const outcome = injectionOutcome(kept, poolSize);
+    if (input.logQueue && deferredLog) {
+      deferredLog.keptJson = keptJson;
+      deferredLog.outcome = outcome;
+      try {
+        input.logQueue.enqueue(deferredLog);
+      } catch {
+        // Instrumentation only — the composed block always wins.
+      }
+    } else if (logRowId !== undefined) {
+      try {
+        db.prepare(`UPDATE recall_log SET kept_json = ?, outcome = ? WHERE id = ?`).run(
+          keptJson,
+          outcome,
+          logRowId,
+        );
+      } catch {
+        // Instrumentation only — the composed block always wins.
+      }
     }
   }
 

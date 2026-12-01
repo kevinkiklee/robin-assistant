@@ -3,7 +3,8 @@ import type { LLMDispatcher } from '../llm/dispatcher.ts';
 import type { RobinDb } from './db.ts';
 import { buildFtsQuery, contentTerms } from './fts-query.ts';
 import { ageDaysFrom, type ProvenanceClass } from './provenance.ts';
-import { type EmbedSpace, embedQueryForRecall, type QueryEmbedding } from './query-embed.ts';
+import type { EmbedSpace, QueryEmbedding } from './query-embed.ts';
+import { type QueryEmbedCache, startCachedQueryEmbed } from './query-embed-cache.ts';
 import {
   ARCHIVE_TIER,
   CURATED_TIER,
@@ -171,6 +172,11 @@ export interface RecallOptions {
    * exceptions thrown by the callback are swallowed.
    */
   deferLog?: (entry: RecallLogEntry) => void;
+  /**
+   * Optional bounded LRU/TTL cache for query embeddings, used when `recall()` embeds
+   * itself (`supplied === undefined`, `mode !== 'lex'`).
+   */
+  embedCache?: QueryEmbedCache;
   /**
    * Restrict BOTH branches to events of these kinds, applied inside retrieval (the
    * FTS join and an over-fetched KNN) rather than after it — so a corpus dominated
@@ -746,6 +752,29 @@ export async function recall(
   const fetchLimit =
     source === 'manual' && mayHaveSessions ? Math.max(limit, Math.min(limit * 3, 100)) : limit;
 
+  // At most one embed per recall, and none when the caller already embedded (or already
+  // failed to: `query: null`). Launch BEFORE synchronous FTS5 so embed network/Ollama I/O
+  // overlaps with lexical search. `startCachedQueryEmbed` attaches `.catch(() => null)` so
+  // synchronous errors before `await` never produce an unhandledRejection.
+  const supplied: QueryEmbedding | null | undefined =
+    opts.query !== undefined
+      ? opts.query
+      : opts.queryEmbedding !== undefined
+        ? { vec: opts.queryEmbedding, space: 'gemini' }
+        : undefined;
+  const embedHandle =
+    mode !== 'lex' && llm && supplied === undefined
+      ? startCachedQueryEmbed(
+          llm,
+          query.slice(0, MAX_EMBED_QUERY_CHARS),
+          {
+            preferLocal: opts.preferLocal ?? false,
+            ...(opts.space ? { only: opts.space } : {}),
+          },
+          opts.embedCache,
+        )
+      : undefined;
+
   const caps = getSchemaCaps(db);
   const exactCurated = isExactCuratedKinds(kinds);
 
@@ -851,25 +880,12 @@ export async function recall(
     return lexOnly();
   }
 
-  // At most one embed per recall, and none when the caller already embedded (or already
-  // failed to: `query: null`). Truncate before embedding — a pasted file or giant diff
-  // shouldn't blow up embed latency/cost, and the leading 2k chars carry the topical
-  // signal recall needs.
-  const supplied: QueryEmbedding | null | undefined =
-    opts.query !== undefined
-      ? opts.query
-      : opts.queryEmbedding !== undefined
-        ? { vec: opts.queryEmbedding, space: 'gemini' }
-        : undefined;
   const q: QueryEmbedding | null =
     supplied !== undefined
       ? supplied && (!opts.space || supplied.space === opts.space)
         ? supplied
         : null
-      : await embedQueryForRecall(llm, query.slice(0, MAX_EMBED_QUERY_CHARS), {
-          preferLocal: opts.preferLocal ?? false,
-          ...(opts.space ? { only: opts.space } : {}),
-        });
+      : (embedHandle?.hit ?? (embedHandle?.promise ? await embedHandle.promise : null));
   if (!q) {
     return lexOnly();
   }

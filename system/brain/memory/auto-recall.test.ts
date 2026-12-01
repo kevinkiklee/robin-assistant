@@ -18,6 +18,8 @@ import {
 import { closeDb, openDb } from './db.ts';
 import { ingest } from './ingest.ts';
 import { allMigrations, applyMigrations } from './migrations/index.ts';
+import { embedCacheKey, QueryEmbedCache } from './query-embed-cache.ts';
+import { RecallLogQueue } from './recall-log-queue.ts';
 import { LOCAL_VEC_DIMS, writeLocalVec } from './vec-local.ts';
 
 // Fixtures name the operator "Sam"; pin the profile so the name-aware topic and
@@ -1556,5 +1558,296 @@ test('composeAutoRecall: dedupes a parent knowledge.doc and its knowledge.doc.se
   assert.ok(out);
   const matches = out.match(/78% hydration/g) ?? [];
   assert.equal(matches.length, 1, 'same doc path must not inject both parent and section');
+  closeDb(db);
+});
+
+// ── Deferred logQueue, QueryEmbedCache, and Layer-1 embed overlap (fast-recall T4) ──
+
+test('composeAutoRecall: logQueue writes 0 synchronous rows and enqueues complete kept_json + outcome', async () => {
+  __resetAutoRecallCache();
+  const { userData, db } = makeEnv();
+  writeDoc(userData, 'content/knowledge/knitting.md', '# Knitting\nAcme X1, Acme Tote');
+  writeYaml(userData, KNIT_YAML);
+  const belief = ingest(db, null, {
+    kind: 'belief.update',
+    source: 's',
+    content: 'yarn lisbon food trip — curated belief fact',
+    payload: { topic: 'lisbon-trip' },
+  });
+  ingest(db, null, {
+    kind: 'knowledge.doc',
+    source: 's',
+    content: '---\nsensitive: true\n---\nsensitive sourdough medical note',
+  });
+
+  const logQueue = new RecallLogQueue(db, { flushIntervalMs: 60_000, maxBatch: 32 });
+  const enqueued: import('./recall.ts').RecallLogEntry[] = [];
+  const origEnqueue = logQueue.enqueue.bind(logQueue);
+  logQueue.enqueue = (entry) => {
+    enqueued.push(entry);
+    origEnqueue(entry);
+  };
+
+  // 1. Injected turn (Layer-1 doc + Layer-2 snippet)
+  const out = await composeAutoRecall({
+    db,
+    llm: null,
+    prompt: 'yarn lisbon food trip',
+    sessionId: 'sess-lq-1',
+    userData,
+    logQueue,
+  });
+  assert.ok(out && /Acme Tote/.test(out) && /curated belief fact/.test(out));
+  assert.equal(
+    (db.prepare('SELECT COUNT(*) AS n FROM recall_log').get() as { n: number }).n,
+    0,
+    'must write 0 synchronous rows when logQueue is passed',
+  );
+  assert.equal(enqueued.length, 1);
+  assert.equal(enqueued[0].outcome, 'injected');
+  assert.equal(enqueued[0].sessionId, 'sess-lq-1');
+  const kept1 = JSON.parse(enqueued[0].keptJson ?? '{}');
+  assert.deepEqual(kept1.docs, ['content/knowledge/knitting.md']);
+  assert.deepEqual(kept1.snippets, [belief.contentId]);
+
+  // 2. Filtered turn (sensitive doc excluded lex-only) and miss turn
+  const filtered = await composeAutoRecall({
+    db,
+    llm: null,
+    prompt: 'sensitive sourdough medical note',
+    userData,
+    logQueue,
+  });
+  assert.equal(filtered, null);
+  const miss = await composeAutoRecall({
+    db,
+    llm: null,
+    prompt: 'zanzibar quokka bicycle',
+    userData,
+    logQueue,
+  });
+  assert.equal(miss, null);
+
+  assert.equal(enqueued.length, 3);
+  assert.equal(enqueued[1].outcome, 'filtered');
+  assert.equal(enqueued[2].outcome, 'miss');
+  assert.equal((db.prepare('SELECT COUNT(*) AS n FROM recall_log').get() as { n: number }).n, 0);
+
+  // Flush writes all 3 rows in one batch with kept_json and outcome intact.
+  assert.equal(logQueue.flush(), 3);
+  const rows = db
+    .prepare('SELECT outcome, kept_json, session_id FROM recall_log ORDER BY id')
+    .all() as Array<{ outcome: string; kept_json: string | null; session_id: string | null }>;
+  assert.equal(rows.length, 3);
+  assert.deepEqual(
+    rows.map((r) => r.outcome),
+    ['injected', 'filtered', 'miss'],
+  );
+  assert.equal(rows[0].session_id, 'sess-lq-1');
+  assert.deepEqual(JSON.parse(rows[0].kept_json ?? '{}').docs, ['content/knowledge/knitting.md']);
+
+  logQueue.close();
+  closeDb(db);
+});
+
+test('composeAutoRecall: warmed embedCache triggers 0 llm.embed calls on repeat prompt and isolates space/model', async () => {
+  __resetAutoRecallCache();
+  const { userData, db } = makeEnv();
+  writeYaml(userData, TOPIC_YAML_NOMATCH);
+  seedFactual(db);
+
+  const calls = { gemini: 0, local: 0 };
+  let gemFail = false;
+  let localModel = 'qwen3-embedding:0.6b';
+  const mk = (space: 'gemini' | 'local'): LLMProvider => ({
+    name: space,
+    capabilities: new Set(['embed']),
+    meta: { contextWindow: 0, inputPricePerM: 0, outputPricePerM: 0 },
+    get embedModelId() {
+      return space === 'local' ? localModel : 'gemini-embed-001';
+    },
+    invoke: async () => {
+      throw new Error('no invoke');
+    },
+    embed: async () => {
+      calls[space]++;
+      if (space === 'gemini' && gemFail) throw new Error('down');
+      return [space === 'gemini' ? FIXED_VEC : localOneHot()];
+    },
+  });
+  const llm = new LLMDispatcher();
+  llm.register('g', mk('gemini'));
+  llm.register('l', mk('local'));
+  llm.assign('embed', 'g');
+  llm.assign('embed-local', 'l');
+
+  const embedCache = new QueryEmbedCache();
+
+  // First call warms the cache.
+  const first = await composeAutoRecall({
+    db,
+    llm,
+    prompt: 'lisbon food trip',
+    userData,
+    embedCache,
+  });
+  assert.ok(first && /lisbon food trip/.test(first));
+  assert.deepEqual(calls, { gemini: 1, local: 0 });
+
+  // Repeat prompt with a new session hits embedCache -> 0 llm.embed calls.
+  const second = await composeAutoRecall({
+    db,
+    llm,
+    prompt: 'lisbon food trip',
+    sessionId: 'sess-repeat',
+    userData,
+    embedCache,
+  });
+  assert.ok(second && /lisbon food trip/.test(second));
+  assert.deepEqual(calls, { gemini: 1, local: 0 });
+
+  // Offline (local space) misses Gemini cache and embeds once locally.
+  writePolicies(userData, OFFLINE_POLICY);
+  await composeAutoRecall({
+    db,
+    llm,
+    prompt: 'lisbon food trip',
+    sessionId: 'sess-local-1',
+    userData,
+    embedCache,
+  });
+  assert.deepEqual(calls, { gemini: 1, local: 1 });
+
+  // Changing local embedModelId misses 0.6b cache entry.
+  localModel = 'qwen3-embedding:4b';
+  await composeAutoRecall({
+    db,
+    llm,
+    prompt: 'lisbon food trip',
+    sessionId: 'sess-local-2',
+    userData,
+    embedCache,
+  });
+  assert.deepEqual(calls, { gemini: 1, local: 2 });
+
+  // Fallback never caches wrong-space entry: Gemini failure falling back to local stores
+  // under ('local', localModel), never under ('gemini', ...).
+  gemFail = true;
+  writePolicies(userData, 'network:\n  mode: online\n');
+  await composeAutoRecall({
+    db,
+    llm,
+    prompt: 'sourdough fallback check',
+    userData,
+    embedCache,
+  });
+  assert.equal(
+    embedCache.get(embedCacheKey('gemini', 'gemini-embed-001', 'sourdough fallback check')),
+    undefined,
+    'fallback local vector must never be cached under gemini key',
+  );
+  assert.equal(
+    embedCache.get(embedCacheKey('local', localModel, 'sourdough fallback check'))?.space,
+    'local',
+  );
+
+  // Total embed failure returns null and is never cached (retried on repeat prompt).
+  const failCalls = { gemini: 0, local: 0 };
+  const failLlm = new LLMDispatcher();
+  failLlm.register('bad-g', {
+    name: 'bad-g',
+    capabilities: new Set(['embed']),
+    meta: { contextWindow: 0, inputPricePerM: 0, outputPricePerM: 0 },
+    invoke: async () => {
+      throw new Error('no invoke');
+    },
+    embed: async () => {
+      failCalls.gemini++;
+      throw new Error('gemini down');
+    },
+  });
+  failLlm.register('bad-l', {
+    name: 'bad-l',
+    capabilities: new Set(['embed']),
+    meta: { contextWindow: 0, inputPricePerM: 0, outputPricePerM: 0 },
+    invoke: async () => {
+      throw new Error('no invoke');
+    },
+    embed: async () => {
+      failCalls.local++;
+      throw new Error('local down');
+    },
+  });
+  failLlm.assign('embed', 'bad-g');
+  failLlm.assign('embed-local', 'bad-l');
+  const sizeBefore = embedCache.size;
+  await composeAutoRecall({
+    db,
+    llm: failLlm,
+    prompt: 'uncached pastry question',
+    userData,
+    embedCache,
+  });
+  await composeAutoRecall({
+    db,
+    llm: failLlm,
+    prompt: 'uncached pastry question',
+    userData,
+    embedCache,
+  });
+  assert.equal(embedCache.size, sizeBefore, 'failed embed must not be cached');
+  assert.deepEqual(failCalls, { gemini: 2, local: 2 }, 'repeat prompt retries failed embed');
+
+  closeDb(db);
+});
+
+test('composeAutoRecall: Layer 1 executes synchronously while embed Promise is still pending', async () => {
+  __resetAutoRecallCache();
+  const { userData, db } = makeEnv();
+  writeDoc(userData, 'content/knowledge/knitting.md', '# Knitting\nVersion ONE before embed');
+  writeYaml(userData, KNIT_YAML);
+
+  let embedStarted = false;
+  let embedResolved = false;
+  const llm = new LLMDispatcher();
+  llm.register('slow', {
+    name: 'slow',
+    capabilities: new Set(['embed']),
+    meta: { contextWindow: 0, inputPricePerM: 0, outputPricePerM: 0 },
+    invoke: async () => {
+      throw new Error('no invoke');
+    },
+    embed: () => {
+      embedStarted = true;
+      return new Promise((resolve) => {
+        queueMicrotask(() => {
+          // Mutate the Layer-1 file right before the embed Promise resolves.
+          // If Layer 1 already ran synchronously while embed was pending, it read Version ONE;
+          // if Layer 1 waited for await embedQueryForRecall(), it would see Version TWO.
+          writeDoc(
+            userData,
+            'content/knowledge/knitting.md',
+            '# Knitting\nVersion TWO after embed',
+          );
+          embedResolved = true;
+          resolve([FIXED_VEC]);
+        });
+      });
+    },
+  });
+  llm.assign('embed', 'slow');
+
+  const out = await composeAutoRecall({
+    db,
+    llm,
+    prompt: 'which yarn should I use tonight',
+    userData,
+  });
+  assert.equal(embedStarted, true);
+  assert.equal(embedResolved, true);
+  assert.ok(out, 'expected Layer-1 doc output');
+  assert.match(out, /Version ONE before embed/, 'Layer 1 must read doc while embed is pending');
+  assert.doesNotMatch(out, /Version TWO after embed/);
+
   closeDb(db);
 });
