@@ -260,7 +260,17 @@ export const EVENT_REFERENCE_EXEMPT: Readonly<Record<string, string>> = {
   'recommendations.action_event_id':
     'the rec was made elsewhere; the FK (ON DELETE SET NULL) unlinks a Mac-only fulfilling event',
   'habits.evidence_event_ids': 'a JSON list of ids, no event text',
+  'belief_heads.head_event_id':
+    'materialized cache maintained automatically by SQLite triggers on events delete/restore',
 };
+
+/** Whether `table` exists in `sqlite_master`. */
+function hasTable(db: RobinDb, table: string): boolean {
+  return (
+    db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?`).get(table) !==
+    undefined
+  );
+}
 
 /** The derived-row columns that exist in this DB (older schemas lack some tables). */
 function refColumns(db: RobinDb): Array<readonly [string, string]> {
@@ -297,6 +307,25 @@ export function scrubMacOnlyRows(
     const r = scrubRows(db, sources);
     if (r.removed + r.derived > 0) {
       db.exec(`INSERT INTO events_content_fts(events_content_fts) VALUES ('rebuild')`);
+      if (hasTable(db, 'events_content_curated_fts')) {
+        if (hasTable(db, 'belief_heads')) {
+          db.exec(`
+            DELETE FROM events_content_curated_fts;
+            INSERT INTO events_content_curated_fts(rowid, body)
+            SELECT ec.id, ec.body
+              FROM events_content ec
+             WHERE EXISTS (
+               SELECT 1 FROM belief_heads bh WHERE bh.content_ref = ec.id AND bh.retracted = 0
+             )
+                OR EXISTS (
+               SELECT 1 FROM events e WHERE e.content_ref = ec.id AND e.kind IN ('knowledge.doc', 'knowledge.doc.section')
+             );
+          `);
+        }
+        db.exec(
+          `INSERT INTO events_content_curated_fts(events_content_curated_fts) VALUES ('rebuild')`,
+        );
+      }
       rebuildVecIndex(db);
       rebuildLocalVecIndex(db);
       db.exec('VACUUM');

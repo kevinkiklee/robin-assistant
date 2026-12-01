@@ -44,6 +44,7 @@ import { migration043 } from './043-trust-gate.ts';
 import { migration044 } from './044-recommendation-kind.ts';
 import { migration045 } from './045-action-ledger.ts';
 import { migration046 } from './046-relation-validity.ts';
+import { migration047 } from './047-fast-recall-indexes.ts';
 import type { Migration } from './types.ts';
 
 export const allMigrations: Migration[] = [
@@ -93,6 +94,7 @@ export const allMigrations: Migration[] = [
   migration044,
   migration045,
   migration046,
+  migration047,
 ];
 export { applyMigrations } from './runner.ts';
 export type { Migration } from './types.ts';
