@@ -31,13 +31,13 @@ function parsePort(raw: string | undefined): number | undefined {
 }
 
 /**
- * Resolve the daemon's loopback HTTP port from `ROBIN_HTTP_PORT`, falling back
- * to `ROBIN_DAEMON_HTTP_PORT` and then `41273`.
+ * Resolve the daemon's loopback HTTP port from `ROBIN_DAEMON_HTTP_PORT`,
+ * falling back to `ROBIN_HTTP_PORT` and then `41273`.
  */
 export function resolveDaemonHttpPort(env: NodeJS.ProcessEnv = process.env): number {
   return (
-    parsePort(env.ROBIN_HTTP_PORT) ??
     parsePort(env.ROBIN_DAEMON_HTTP_PORT) ??
+    parsePort(env.ROBIN_HTTP_PORT) ??
     DEFAULT_DAEMON_HTTP_PORT
   );
 }

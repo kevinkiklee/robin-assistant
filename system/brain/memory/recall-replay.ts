@@ -406,7 +406,9 @@ export interface HeadToHeadReport {
     sweep: CorrectionSweepRow[];
   };
   localAutoDistanceSweep: ThresholdRow[];
+  attemptedJudges: number;
   judgeFailures: number;
+  attemptedCorrectionJudges: number;
   correctionJudgeFailures: number;
 }
 
@@ -746,10 +748,12 @@ async function evaluateGeneralPrompt(
   locManual: RecallHit[];
   relMap: Map<number, boolean>;
   judgedPairs: number;
+  judgeAttempted: boolean;
   judgeFailed: boolean;
   wideHits: JudgedHit[];
   localCorrsByFloor: Map<number, RelevantCorrection[]>;
   corrRelMap: Map<number, boolean>;
+  correctionJudgeAttempted: boolean;
   correctionJudgeFailed: boolean;
   gemHabitCount: number;
   locHabitCount: number;
@@ -836,6 +840,7 @@ async function evaluateGeneralPrompt(
   }
   const sortedUnion = [...byId.values()].sort((a, b) => a.contentId - b.contentId);
   const shuffledUnion = shuffleDeterministic(sortedUnion, prompt);
+  const judgeAttempted = shuffledUnion.length > 0;
   let judgeFailed = false;
   const judgedUnion = await judgeHits(llm, prompt, shuffledUnion, {
     onError: () => {
@@ -864,8 +869,9 @@ async function evaluateGeneralPrompt(
     }
   }
   let corrRelMap = new Map<number, boolean>();
+  const correctionJudgeAttempted = corrUnion.size > 0;
   let correctionJudgeFailed = false;
-  if (corrUnion.size > 0) {
+  if (correctionJudgeAttempted) {
     const bodies = loadCorrectionBodies(db, [...corrUnion.keys()]);
     const candidates = [...corrUnion.values()]
       .sort((a, b) => a.id - b.id)
@@ -924,10 +930,12 @@ async function evaluateGeneralPrompt(
     locManual: locManual.slice(0, MANUAL_RECALL_LIMIT),
     relMap,
     judgedPairs: judgedUnion.length,
+    judgeAttempted,
     judgeFailed,
     wideHits,
     localCorrsByFloor,
     corrRelMap,
+    correctionJudgeAttempted,
     correctionJudgeFailed,
     gemHabitCount: gemHabits.length,
     locHabitCount: locHabits.length,
@@ -1065,7 +1073,9 @@ export async function runHeadToHeadReplay(
   let localHabitMatchedPrompts = 0;
   let overlapHabitPrompts = 0;
   let judgedPairs = 0;
+  let attemptedJudges = 0;
   let judgeFailures = 0;
+  let attemptedCorrectionJudges = 0;
   let correctionJudgeFailures = 0;
 
   for (const item of generalEmbedded) {
@@ -1084,7 +1094,9 @@ export async function runHeadToHeadReplay(
     generalCorrRelevantMaps.push(res.corrRelMap);
 
     judgedPairs += res.judgedPairs;
+    if (res.judgeAttempted) attemptedJudges += 1;
     if (res.judgeFailed) judgeFailures += 1;
+    if (res.correctionJudgeAttempted) attemptedCorrectionJudges += 1;
     if (res.correctionJudgeFailed) correctionJudgeFailures += 1;
     if (res.gemHabitCount > 0) geminiHabitMatchedPrompts += 1;
     if (res.locHabitCount > 0) localHabitMatchedPrompts += 1;
@@ -1221,7 +1233,9 @@ export async function runHeadToHeadReplay(
       sweep: corrResult.sweep,
     },
     localAutoDistanceSweep,
+    attemptedJudges,
     judgeFailures,
+    attemptedCorrectionJudges,
     correctionJudgeFailures,
   };
 }

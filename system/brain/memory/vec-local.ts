@@ -237,6 +237,53 @@ export function dropVectors(db: RobinDb, contentId: number, opts: DropVectorsOpt
 }
 
 /**
+ * Drop vectors for a belief content row only when no live (non-retracted)
+ * `belief_heads` row and no non-belief event still reference it.
+ */
+export function dropStaleBeliefVectors(db: RobinDb, contentId: number | null | undefined): number {
+  if (contentId == null) return 0;
+  try {
+    const stillLive = db
+      .prepare(`SELECT 1 FROM belief_heads WHERE content_ref = ? AND retracted = 0 LIMIT 1`)
+      .get(contentId);
+    if (stillLive) return 0;
+  } catch (err) {
+    if (!isNoSuchTable(err)) throw err;
+  }
+  const sharedNonBelief = db
+    .prepare(`SELECT 1 FROM events WHERE content_ref = ? AND kind != 'belief.update' LIMIT 1`)
+    .get(contentId);
+  if (sharedNonBelief) return 0;
+  return dropVectors(db, contentId);
+}
+
+/**
+ * Drop stale vectors for a superseded belief event's `content_ref` and (when
+ * provided) a newly ingested retracted tombstone row's `contentId`.
+ */
+export function dropBeliefVectorsOnSupersede(
+  db: RobinDb,
+  supersededEventId: number | null | undefined,
+  retractedContentId?: number | null,
+): number {
+  let dropped = 0;
+  let oldRef: number | null = null;
+  if (supersededEventId != null) {
+    const oldRow = db
+      .prepare(`SELECT content_ref FROM events WHERE id = ?`)
+      .get(supersededEventId) as { content_ref: number | null } | undefined;
+    if (oldRow?.content_ref != null) {
+      oldRef = oldRow.content_ref;
+      dropped += dropStaleBeliefVectors(db, oldRef);
+    }
+  }
+  if (retractedContentId != null && retractedContentId !== oldRef) {
+    dropped += dropStaleBeliefVectors(db, retractedContentId);
+  }
+  return dropped;
+}
+
+/**
  * Bulk equivalent for the local index (reindex --force, model change). Also resets
  * the local pass's cursors and wrap state, so the refill starts from the first row
  * instead of waiting for its hourly wrap.

@@ -4,6 +4,7 @@ import type { LLMDispatcher } from '../llm/dispatcher.ts';
 import { canonicalizeTopic, normalizeTopic } from '../memory/belief.ts';
 import type { RobinDb } from '../memory/db.ts';
 import { ingest } from '../memory/ingest.ts';
+import { dropBeliefVectorsOnSupersede } from '../memory/vec-local.ts';
 
 /**
  * Topic-key hygiene: collapse belief topics that are different keys for the SAME
@@ -395,7 +396,7 @@ export async function runTopicHygiene(
     // doc for why believe() must not write this). Supersedes the dupe's head so
     // history stays one chain; external_id keyed like believe's supersede writes.
     retiredThisRun.add(dupe.topic);
-    ingest(db, null, {
+    const r = ingest(db, null, {
       kind: BELIEF_KIND,
       source: 'belief',
       content: `Merged into topic '${survivor.topic}' (topic-hygiene ${date}): both keys held the same fact. Current truth lives under '${survivor.topic}'.`, // Robin's own merge note, in memory by design. privacy-scan:allow
@@ -411,6 +412,7 @@ export async function runTopicHygiene(
         external_id: `belief:${date}:${dupe.topic}:s${dupe.headId}`,
       },
     });
+    dropBeliefVectorsOnSupersede(db, dupe.headId, r.contentId);
     report.merged++;
   }
   return report;

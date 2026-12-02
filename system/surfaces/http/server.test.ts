@@ -1487,3 +1487,64 @@ test('http: POST /recall passes offline separately from policies.recall.preferLo
     rmSync(userData, { recursive: true, force: true });
   }
 });
+
+test('http: POST /recall clamps limit to [1, 200] so huge limits cannot trip vec0 KNN limits', async () => {
+  const { userData, db } = freshUserData();
+  const qv = new Array(LOCAL_VEC_DIMS).fill(0);
+  qv[0] = 0.5;
+  const llm = new LLMDispatcher();
+  llm.register('l', {
+    name: 'local',
+    capabilities: new Set(['embed', 'embed-local']),
+    meta: { contextWindow: 0, inputPricePerM: 0, outputPricePerM: 0 },
+    invoke: async () => {
+      throw new Error('no invoke');
+    },
+    embed: async () => [qv],
+  });
+  llm.assign('embed-local', 'l');
+  for (let i = 0; i < 205; i++) {
+    const doc = ingest(db, null, {
+      kind: 'knowledge.doc',
+      source: 'docs',
+      content: `Sourdough autolyse batch #${i} rests flour and water for 45 minutes.`,
+    });
+    writeLocalVec(db, doc.contentId as number, qv, { tier: 1n });
+  }
+  const h = await startHttpServer({ db, llm, userData, port: 0, isHealthy: () => true });
+  try {
+    // Unclamped limit=50000 would exceed sqlite-vec k limit (4096); clamp enforces [1, 200].
+    const huge = await fetch(`http://${h.host}:${h.port}/recall`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        query: 'autolyse',
+        mode: 'vec',
+        space: 'local',
+        curated: true,
+        limit: 50_000,
+      }),
+    });
+    assert.equal(huge.status, 200);
+    const hugeBody = (await huge.json()) as { hits: RecallHit[] };
+    assert.equal(hugeBody.hits.length, 200);
+
+    // Fractional limit 0.5 clamps to 1 (not 0).
+    const frac = await fetch(`http://${h.host}:${h.port}/recall`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        query: 'autolyse',
+        mode: 'lex',
+        limit: 0.5,
+      }),
+    });
+    assert.equal(frac.status, 200);
+    const fracBody = (await frac.json()) as { hits: RecallHit[] };
+    assert.equal(fracBody.hits.length, 1);
+  } finally {
+    await h.close();
+    closeDb(db);
+    rmSync(userData, { recursive: true, force: true });
+  }
+});

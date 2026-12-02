@@ -6,6 +6,8 @@ import { test } from 'node:test';
 import { closeDb, openDb } from '../memory/db.ts';
 import { addRelation, upsertEntity } from '../memory/entity.ts';
 import { allMigrations, applyMigrations } from '../memory/migrations/index.ts';
+import { ARCHIVE_TIER, CURATED_TIER, LOCAL_VEC_DIMS, writeLocalVec } from '../memory/vec-local.ts';
+import { quantizeToInt8Json } from '../memory/vec-quantize.ts';
 import { loadNoiseBlocklist, runHygiene } from './hygiene.ts';
 
 function freshDb() {
@@ -412,5 +414,63 @@ test('runHygiene dedupe: an end date with nothing newer after it keeps the survi
   const rows = relDates(db);
   assert.equal(rows.length, 1);
   assert.equal(rows[0].t, '2026-11-28');
+  closeDb(db);
+});
+
+test('hygiene: sweeps bypassed stale/retracted belief vectors while preserving live beliefs', () => {
+  const db = freshDb();
+  const addBelief = (ts: string, topic: string, body: string, retracted: boolean) => {
+    const cid = Number(
+      db.prepare(`INSERT INTO events_content (ts, body) VALUES (?, ?)`).run(ts, body)
+        .lastInsertRowid,
+    );
+    db.prepare(
+      `INSERT INTO events (ts, kind, source, status, payload, content_ref) VALUES (?, 'belief.update', 'test', 'ok', ?, ?)`,
+    ).run(ts, JSON.stringify({ topic, retracted }), cid);
+    return cid;
+  };
+  const staleCid = addBelief('2026-05-01T10:00:00Z', 'yarn-weight', 'Fingering weight', false);
+  addBelief('2026-05-02T10:00:00Z', 'yarn-weight', 'Retracted', true);
+  const liveCid = addBelief('2026-05-02T10:00:00Z', 'loom-reed', 'Uses 10-dent reed', false);
+
+  const gem = new Array(3072).fill(0.05);
+  const loc = new Array(LOCAL_VEC_DIMS).fill(0.03);
+  for (const cid of [staleCid, liveCid]) {
+    db.prepare(`UPDATE events_content SET embedding = ? WHERE id = ?`).run(Buffer.from([1]), cid);
+    db.prepare(`INSERT INTO events_vec(rowid, tier, embedding) VALUES (?, ?, vec_int8(?))`).run(
+      BigInt(cid),
+      cid === liveCid ? CURATED_TIER : ARCHIVE_TIER,
+      quantizeToInt8Json(gem),
+    );
+    writeLocalVec(db, cid, loc, { tier: cid === liveCid ? CURATED_TIER : CURATED_TIER });
+  }
+
+  runHygiene(db);
+
+  assert.equal(
+    db.prepare(`SELECT 1 FROM events_vec WHERE rowid = ?`).get(BigInt(staleCid)),
+    undefined,
+  );
+  assert.equal(
+    db.prepare(`SELECT 1 FROM events_vec_local WHERE rowid = ?`).get(BigInt(staleCid)),
+    undefined,
+  );
+  assert.equal(
+    (
+      db.prepare(`SELECT embedding FROM events_content WHERE id = ?`).get(staleCid) as {
+        embedding: unknown;
+      }
+    ).embedding,
+    null,
+  );
+
+  assert.notEqual(
+    db.prepare(`SELECT 1 FROM events_vec WHERE rowid = ?`).get(BigInt(liveCid)),
+    undefined,
+  );
+  assert.notEqual(
+    db.prepare(`SELECT 1 FROM events_vec_local WHERE rowid = ?`).get(BigInt(liveCid)),
+    undefined,
+  );
   closeDb(db);
 });

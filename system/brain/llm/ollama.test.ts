@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
 import { test } from 'node:test';
 import { z } from 'zod';
 import { startMockServer } from './_test-server.ts';
@@ -278,6 +279,61 @@ test('ollama: outputSchema throws structured output validation failed on invalid
       /structured output validation failed/,
     );
   } finally {
+    server.close();
+  }
+});
+
+test('ollama: embed wires opts.timeoutMs to AbortSignal and aborts hanging requests', async () => {
+  const realFetch = globalThis.fetch;
+  let seenSignal: AbortSignal | undefined;
+  try {
+    globalThis.fetch = ((_input: unknown, init?: RequestInit) => {
+      seenSignal = init?.signal ?? undefined;
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener(
+          'abort',
+          () => reject(init.signal?.reason ?? new Error('aborted')),
+          { once: true },
+        );
+      });
+    }) as typeof fetch;
+
+    const p = new OllamaProvider({ chatModel: 'm', embedModel: 'e' });
+    await assert.rejects(() => p.embed('sourdough starter', { timeoutMs: 25 }), /timed out/i);
+    assert.ok(seenSignal, 'embed fetch should receive an AbortSignal');
+    assert.equal(seenSignal.aborted, true);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+
+  // Verify against a real hanging HTTP socket that the client aborts the connection promptly.
+  let serverSawClose = false;
+  const openSockets = new Set<import('node:http').ServerResponse>();
+  const server = createServer((req, res) => {
+    req.resume();
+    openSockets.add(res);
+    req.on('close', () => {
+      serverSawClose = true;
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  assert.ok(addr && typeof addr !== 'string');
+  try {
+    const p = new OllamaProvider({
+      baseUrl: `http://127.0.0.1:${addr.port}`,
+      chatModel: 'm',
+      embedModel: 'e',
+    });
+    const t0 = performance.now();
+    await assert.rejects(() => p.embed('sourdough starter', { timeoutMs: 40 }));
+    const elapsed = performance.now() - t0;
+    assert.ok(elapsed < 500, `expected abort well under 500ms, took ${elapsed.toFixed(1)}ms`);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(serverSawClose, true, 'hanging request should be aborted on timeout');
+  } finally {
+    for (const res of openSockets) res.destroy();
+    server.closeAllConnections?.();
     server.close();
   }
 });

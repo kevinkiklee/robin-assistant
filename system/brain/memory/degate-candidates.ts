@@ -6,6 +6,7 @@ import { isLowQualityClaim } from './belief-quality.ts';
 import type { RobinDb } from './db.ts';
 import { isPersonalDomain, PERSONAL_DOMAINS } from './domains.ts';
 import { ingest } from './ingest.ts';
+import { dropBeliefVectorsOnSupersede } from './vec-local.ts';
 
 /**
  * Render a Date in SQLite's `datetime('now')` format (`YYYY-MM-DD HH:MM:SS`,
@@ -245,7 +246,7 @@ export async function degateHeads(
 
   const cull = (id: number, topic: string, claim: string, reason: string): void => {
     if (opts.apply) {
-      ingest(db, null, {
+      const r = ingest(db, null, {
         kind: 'belief.update',
         source: 'belief',
         content: `Retracted by degate (${date}, ${reason}): an engineering artifact, not a fact about ${operatorName()}'s life.`,
@@ -261,6 +262,7 @@ export async function degateHeads(
           external_id: `belief:${date}:${topic}:s${id}`,
         },
       });
+      dropBeliefVectorsOnSupersede(db, id, r.contentId);
     }
     result.culled++;
     result.samples.push({ id, topic, claim, reason });

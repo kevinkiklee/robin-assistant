@@ -10,6 +10,8 @@ import { closeDb, openDb } from './db.ts';
 import { degateCandidates, degateHeads } from './degate-candidates.ts';
 import { ingest } from './ingest.ts';
 import { allMigrations, applyMigrations } from './migrations/index.ts';
+import { CURATED_TIER, LOCAL_VEC_DIMS, writeLocalVec } from './vec-local.ts';
+import { quantizeToInt8Json } from './vec-quantize.ts';
 
 function freshDb() {
   const dir = mkdtempSync(join(tmpdir(), 'robin-degate-'));
@@ -325,6 +327,69 @@ test('degateHeads onlyIds: retracts exactly the reviewed ids, skips ones no long
   assert.deepEqual(
     (recallBelief(db, {}) as BeliefRecord[]).map((b) => b.topic),
     ['b-topic'],
+  );
+  closeDb(db);
+});
+
+test('degateHeads: drops tier=1 vectors for retracted head and preserves kept head vectors', async () => {
+  const db = freshDb();
+  const devHead = ingest(db, null, {
+    kind: 'belief.update',
+    source: 'belief',
+    content: 'Robin stores its database at state/db/robin.sqlite.',
+    payload: { topic: 'robin-db-path', external_id: 'legacy:robin-db-path' },
+  });
+  const keepHead = believe(db, null, {
+    topic: 'home-city',
+    claim: 'Sam lives in Harbortown.',
+    date: '2026-05-23',
+  });
+  const keepCid = (
+    db.prepare(`SELECT content_ref FROM events WHERE id = ?`).get(keepHead.eventId) as {
+      content_ref: number;
+    }
+  ).content_ref;
+  const devCid = devHead.contentId as number;
+
+  const gem = new Array(3072).fill(0.05);
+  const loc = new Array(LOCAL_VEC_DIMS).fill(0.03);
+  for (const cid of [devCid, keepCid]) {
+    db.prepare(`UPDATE events_content SET embedding = ? WHERE id = ?`).run(Buffer.from([1]), cid);
+    db.prepare(`INSERT INTO events_vec(rowid, tier, embedding) VALUES (?, ?, vec_int8(?))`).run(
+      BigInt(cid),
+      CURATED_TIER,
+      quantizeToInt8Json(gem),
+    );
+    writeLocalVec(db, cid, loc, { tier: CURATED_TIER });
+  }
+
+  const r = await degateHeads(db, null, { apply: true, now: new Date('2026-10-02T12:00:00Z') });
+  assert.equal(r.culled, 1);
+
+  assert.equal(
+    db.prepare(`SELECT 1 FROM events_vec WHERE rowid = ?`).get(BigInt(devCid)),
+    undefined,
+  );
+  assert.equal(
+    db.prepare(`SELECT 1 FROM events_vec_local WHERE rowid = ?`).get(BigInt(devCid)),
+    undefined,
+  );
+  assert.equal(
+    (
+      db.prepare(`SELECT embedding FROM events_content WHERE id = ?`).get(devCid) as {
+        embedding: unknown;
+      }
+    ).embedding,
+    null,
+  );
+
+  assert.notEqual(
+    db.prepare(`SELECT 1 FROM events_vec WHERE rowid = ?`).get(BigInt(keepCid)),
+    undefined,
+  );
+  assert.notEqual(
+    db.prepare(`SELECT 1 FROM events_vec_local WHERE rowid = ?`).get(BigInt(keepCid)),
+    undefined,
   );
   closeDb(db);
 });

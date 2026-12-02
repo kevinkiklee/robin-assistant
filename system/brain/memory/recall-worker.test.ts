@@ -350,3 +350,30 @@ test('RecallReadWorker: close() terminates cleanly and rejects subsequent reques
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('RecallReadWorker: synchronous postMessage throw cleans up pending entry and unrefs worker', async () => {
+  const { dir, dbPath, db } = createTempWalDb();
+  const worker = new RecallReadWorker(dbPath);
+  try {
+    await worker.runRecall({ query: 'sourdough', mode: 'lex' });
+    // Passing a function inside queryEmbedding causes Worker.postMessage to throw DataCloneError synchronously.
+    await assert.rejects(
+      () =>
+        worker.runRecall({
+          query: 'sourdough',
+          mode: 'lex',
+          queryEmbedding: { vec: [1], space: 'local', bad: () => {} } as never,
+        }),
+      /could not be cloned|DataCloneError/i,
+    );
+    const pendingMap = (worker as unknown as { pending: Map<number, unknown> }).pending;
+    assert.equal(pendingMap.size, 0, 'failed postMessage must delete pending entry');
+    // Subsequent valid request still succeeds cleanly.
+    const res = await worker.runRecall({ query: 'sourdough', mode: 'lex' });
+    assert.ok(res.hits.length >= 1);
+  } finally {
+    await worker.close();
+    closeDb(db);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -8,7 +8,7 @@ import type { LLMDispatcher } from '../llm/dispatcher.ts';
 import { closeDb, openDb } from '../memory/db.ts';
 import { ingest } from '../memory/ingest.ts';
 import { allMigrations, applyMigrations } from '../memory/migrations/index.ts';
-import { contentTier } from '../memory/vec-local.ts';
+import { contentTier, LOCAL_VEC_DIMS, writeLocalVec } from '../memory/vec-local.ts';
 import { quantizeToInt8Json } from '../memory/vec-quantize.ts';
 import { runTopicHygiene, topicTokens } from './topic-hygiene.ts';
 
@@ -260,5 +260,82 @@ test('topic-hygiene: embedProbes 0 falls back to lexical-only nomination', async
   embedHead(db, 'workplace', 0, 0.05);
   const report = await runTopicHygiene(db, fakeJudge([]), { embedProbes: 0 });
   assert.equal(report.pairsConsidered, 0);
+  closeDb(db);
+});
+
+test('topic-hygiene: merge drops vectors for retracted dupe head and preserves survivor + shared non-belief', async () => {
+  const db = freshDb();
+  seedBelief(db, 'employer', 'Sam works at Acme.', 0);
+  seedBelief(db, 'workplace', "Sam's employer is Acme.", 1);
+  seedBelief(db, 'shared-hobby', 'Sam bakes sourdough on Sundays.', 2);
+  seedBelief(db, 'baking-hobby', 'Sam bakes sourdough on Sundays.', 3);
+
+  const refOf = (topic: string) =>
+    (
+      db
+        .prepare(
+          `SELECT content_ref AS ref FROM events
+            WHERE kind = 'belief.update' AND json_extract(payload,'$.topic') = ?
+            ORDER BY id DESC LIMIT 1`,
+        )
+        .get(topic) as { ref: number }
+    ).ref;
+
+  const employerRef = refOf('employer');
+  const workplaceRef = refOf('workplace');
+  const sharedDupeRef = refOf('baking-hobby');
+  // Attach a non-belief event sharing `sharedDupeRef` so we verify shared content is preserved.
+  db.prepare(
+    `INSERT INTO events (ts, kind, source, status, payload, content_ref)
+     VALUES ('2026-06-01T00:00:00Z', 'knowledge.doc', 'docs', 'ok', '{}', ?)`,
+  ).run(sharedDupeRef);
+
+  const loc = new Array(LOCAL_VEC_DIMS).fill(0);
+  loc[0] = 0.5;
+  for (const [topic, axis, jitter] of [
+    ['employer', 0, 0],
+    ['workplace', 0, 0.05],
+    ['shared-hobby', 10, 0],
+    ['baking-hobby', 10, 0.05],
+  ] as const) {
+    embedHead(db, topic, axis, jitter);
+    const r = refOf(topic);
+    db.prepare(`UPDATE events_content SET embedding = ? WHERE id = ?`).run(Buffer.from([1]), r);
+    writeLocalVec(db, r, loc, { tier: 1n });
+  }
+
+  // Merge workplace -> employer and baking-hobby -> shared-hobby (keeping 'a' = earlier id).
+  const report = await runTopicHygiene(
+    db,
+    fakeJudge([
+      { pair: 0, same_fact: true, keep: 'a' },
+      { pair: 1, same_fact: true, keep: 'a' },
+    ]),
+    { probeOffset: 0 },
+  );
+  assert.equal(report.merged, 2);
+
+  const hasGem = (id: number) =>
+    db.prepare(`SELECT 1 FROM events_vec WHERE rowid = ?`).get(BigInt(id)) !== undefined;
+  const hasLoc = (id: number) =>
+    db.prepare(`SELECT 1 FROM events_vec_local WHERE rowid = ?`).get(BigInt(id)) !== undefined;
+  const hasEmb = (id: number) =>
+    (
+      db.prepare(`SELECT embedding FROM events_content WHERE id = ?`).get(id) as {
+        embedding: Buffer | null;
+      }
+    ).embedding !== null;
+
+  assert.equal(hasGem(workplaceRef), false, 'retracted dupe Gemini vector dropped');
+  assert.equal(hasLoc(workplaceRef), false, 'retracted dupe local vector dropped');
+  assert.equal(hasEmb(workplaceRef), false, 'retracted dupe embedding nulled');
+
+  assert.equal(hasGem(employerRef), true, 'survivor Gemini vector kept');
+  assert.equal(hasLoc(employerRef), true, 'survivor local vector kept');
+  assert.equal(hasEmb(employerRef), true, 'survivor embedding kept');
+
+  assert.equal(hasGem(sharedDupeRef), true, 'shared non-belief Gemini vector kept');
+  assert.equal(hasLoc(sharedDupeRef), true, 'shared non-belief local vector kept');
+  assert.equal(hasEmb(sharedDupeRef), true, 'shared non-belief embedding kept');
   closeDb(db);
 });

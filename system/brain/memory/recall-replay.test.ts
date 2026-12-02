@@ -1133,3 +1133,211 @@ test('runHeadToHeadReplay: calibrates recommendedFloors.maxDistance across >= 5 
   assert.equal(report.gatePassed, true);
   closeDb(db);
 });
+
+test('runHeadToHeadReplay + CLI --compare: exits 1 when every invoked hit judge fails even with a 0-hit prompt', async () => {
+  const db = freshDb();
+  // Prompt 1: has a matching memory hit (invokes hit judge).
+  insertConversation(db, 'session.captured', hoursAgo(1), `[USER]\n${TOPICS[0].prompt}`);
+  insertIndexedMemory(db, {
+    kind: 'belief.update',
+    ts: hoursAgo(10),
+    body: TOPICS[0].belief,
+    topic: 'baking.sourdough.flour',
+    geminiVec: blockVec(3072, [[1, 1]]),
+    localVec: blockVec(LOCAL_VEC_DIMS, [[1, 1]]),
+  });
+  // Prompt 2: session starts with a caveat turn so dedupeManualSessionHits drops the session row
+  // itself while samplePrompts extracts turn 2 -> 0 hits across both spaces.
+  insertConversation(
+    db,
+    'session.captured',
+    hoursAgo(2),
+    '[USER]\n<local-command-caveat>startup notice</local-command-caveat>\n\n[ASSISTANT]\nok\n\n[USER]\nWhich telescope eyepiece magnification suits planetary Saturn rings?',
+  );
+
+  const d = new LLMDispatcher();
+  d.register('gem-chat', {
+    name: 'gem-chat',
+    capabilities: new Set(['classify']),
+    meta: { contextWindow: 8000, inputPricePerM: 0, outputPricePerM: 0 },
+    invoke: async () => {
+      throw new Error('classify unreachable');
+    },
+  });
+  d.register('gem-embed', {
+    name: 'gem-embed',
+    capabilities: new Set(['embed']),
+    meta: { contextWindow: 8000, inputPricePerM: 0, outputPricePerM: 0 },
+    embedModelId: 'gemini-embedding-001',
+    invoke: async () => {
+      throw new Error('not chat');
+    },
+    embed: async (texts) => {
+      const arr = Array.isArray(texts) ? texts : [texts];
+      return arr.map((t) => {
+        if (/telescope|saturn/i.test(t)) throw new Error('embed skipped for prompt 2');
+        return embedTopic(3072, t);
+      });
+    },
+  });
+  d.register('loc-embed', {
+    name: 'loc-embed',
+    capabilities: new Set(['embed']),
+    meta: { contextWindow: 8000, inputPricePerM: 0, outputPricePerM: 0 },
+    embedModelId: 'qwen3-embedding:4b',
+    invoke: async () => {
+      throw new Error('not chat');
+    },
+    embed: async (texts) => {
+      const arr = Array.isArray(texts) ? texts : [texts];
+      return arr.map((t) => {
+        if (/telescope|saturn/i.test(t)) throw new Error('embed skipped for prompt 2');
+        return embedTopic(LOCAL_VEC_DIMS, t);
+      });
+    },
+  });
+  d.assign('classify', 'gem-chat');
+  d.assign('embed', 'gem-embed');
+  d.assign('embed-local', 'loc-embed');
+
+  const report = await runHeadToHeadReplay(db, d, { generalLimit: 5, correctionLimit: 1 });
+  assert.equal(report.general.samples, 2);
+  assert.equal(report.attemptedJudges, 1, '0-hit prompt never invokes hit judge');
+  assert.equal(report.judgeFailures, 1);
+
+  const outDir = mkdtempSync(join(tmpdir(), 'robin-replay-fail-'));
+  const outPath = join(outDir, 'gate.json');
+  const stdouts: string[] = [];
+  const stderrs: string[] = [];
+  const code = await runRecallReplayCli(['--compare', '--limit', '5', '--out', outPath], {
+    db,
+    llm: d,
+    stdout: (s) => stdouts.push(s),
+    stderr: (s) => stderrs.push(s),
+  });
+  assert.equal(code, 1, 'total hit-judge failure over attemptedJudges must exit 1');
+  assert.match(stdouts.join('\n'), /judgeFailures=1\/1/);
+  assert.match(stdouts.join('\n'), /correctionJudgeFailures=0\/0/);
+  assert.match(stderrs.join('\n'), /every hit judge call failed/i);
+  closeDb(db);
+});
+
+test('runHeadToHeadReplay + CLI --compare: surfaces correctionJudgeFailures, warns on partial, exits 1 when all fail', async () => {
+  const db = freshDb();
+  insertConversation(db, 'session.captured', hoursAgo(1), `[USER]\n${TOPICS[0].prompt}`);
+  insertConversation(db, 'session.captured', hoursAgo(2), `[USER]\n${TOPICS[1].prompt}`);
+  insertIndexedMemory(db, {
+    kind: 'belief.update',
+    ts: hoursAgo(10),
+    body: TOPICS[0].belief,
+    topic: 'baking.sourdough.flour',
+    geminiVec: blockVec(3072, [[1, 1]]),
+    localVec: blockVec(LOCAL_VEC_DIMS, [[1, 1]]),
+  });
+  insertIndexedMemory(db, {
+    kind: 'belief.update',
+    ts: hoursAgo(11),
+    body: TOPICS[1].belief,
+    topic: 'cycling.gravel.tires',
+    geminiVec: blockVec(3072, [[2, 1]]),
+    localVec: blockVec(LOCAL_VEC_DIMS, [[2, 1]]),
+  });
+
+  let failCorrections: 'all' | 'first-only' = 'all';
+  let corrJudgeCalls = 0;
+  const d = new LLMDispatcher();
+  d.register('gem-chat', {
+    name: 'gem-chat',
+    capabilities: new Set(['classify']),
+    meta: { contextWindow: 8000, inputPricePerM: 0, outputPricePerM: 0 },
+    invoke: async (req) => {
+      const content = req.messages.map((m) => m.content).join('\n');
+      if (content.includes('[correction]')) {
+        corrJudgeCalls++;
+        if (failCorrections === 'all' || corrJudgeCalls === 1) {
+          throw new Error('correction judge failed');
+        }
+        return {
+          text: '{"relevant":[1]}',
+          usage: { inputTokens: 0, outputTokens: 0 },
+          costUsd: 0,
+          latencyMs: 0,
+          provider: 'gem-chat',
+        };
+      }
+      return {
+        text: '{"relevant":[1]}',
+        usage: { inputTokens: 0, outputTokens: 0 },
+        costUsd: 0,
+        latencyMs: 0,
+        provider: 'gem-chat',
+      };
+    },
+  });
+  d.register('gem-embed', {
+    name: 'gem-embed',
+    capabilities: new Set(['embed']),
+    meta: { contextWindow: 8000, inputPricePerM: 0, outputPricePerM: 0 },
+    embedModelId: 'gemini-embedding-001',
+    invoke: async () => {
+      throw new Error('not chat');
+    },
+    embed: async (texts) =>
+      (Array.isArray(texts) ? texts : [texts]).map((t) => embedTopic(3072, t)),
+  });
+  d.register('loc-embed', {
+    name: 'loc-embed',
+    capabilities: new Set(['embed']),
+    meta: { contextWindow: 8000, inputPricePerM: 0, outputPricePerM: 0 },
+    embedModelId: 'qwen3-embedding:4b',
+    invoke: async () => {
+      throw new Error('not chat');
+    },
+    embed: async (texts) =>
+      (Array.isArray(texts) ? texts : [texts]).map((t) => embedTopic(LOCAL_VEC_DIMS, t)),
+  });
+  d.assign('classify', 'gem-chat');
+  d.assign('embed', 'gem-embed');
+  d.assign('embed-local', 'loc-embed');
+
+  await seedCorrections(db, d, [
+    { what: 'Robin pitched cold sourdough proofing', correction: 'Never proof sourdough cold.' },
+    { what: 'Robin pitched narrow 23mm tires', correction: 'Always use 32mm or wider.' },
+  ]);
+
+  // 1. All correction judge calls fail -> exit 1 + stderr error + stdout summary shows 2/2.
+  const stdoutsAll: string[] = [];
+  const stderrsAll: string[] = [];
+  const outDir = mkdtempSync(join(tmpdir(), 'robin-replay-corr-fail-'));
+  const codeAll = await runRecallReplayCli(
+    ['--compare', '--limit', '5', '--out', join(outDir, 'all.json')],
+    {
+      db,
+      llm: d,
+      stdout: (s) => stdoutsAll.push(s),
+      stderr: (s) => stderrsAll.push(s),
+    },
+  );
+  assert.equal(codeAll, 1);
+  assert.match(stdoutsAll.join('\n'), /correctionJudgeFailures=2\/2/);
+  assert.match(stderrsAll.join('\n'), /every correction judge call failed/i);
+
+  // 2. Partial correction judge failure (1/2) -> exit 0 with clear warning on stderr.
+  failCorrections = 'first-only';
+  corrJudgeCalls = 0;
+  const stdoutsPartial: string[] = [];
+  const stderrsPartial: string[] = [];
+  const codePartial = await runRecallReplayCli(['--compare', '--limit', '5'], {
+    db,
+    llm: d,
+    stdout: (s) => stdoutsPartial.push(s),
+    stderr: (s) => stderrsPartial.push(s),
+  });
+  assert.equal(codePartial, 0);
+  const parsed = JSON.parse(stdoutsPartial.join('')) as Record<string, unknown>;
+  assert.equal(parsed.attemptedCorrectionJudges, 2);
+  assert.equal(parsed.correctionJudgeFailures, 1);
+  assert.match(stderrsPartial.join('\n'), /correctionJudgeFailures=1\/2/);
+  assert.match(stderrsPartial.join('\n'), /WARNING.*correction judge/i);
+  closeDb(db);
+});

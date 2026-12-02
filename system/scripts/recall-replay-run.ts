@@ -87,6 +87,7 @@ function formatCompareLines(report: HeadToHeadReport): string[] {
     `  corrections (pool=${correctionPool.samples}, items=${correctionPool.totalGeminiItems}): recall=${formatPct(correctionPool.recallAtRecommended)} @ minSim=${correctionPool.recommendedFloor.toFixed(2)} | general FP prompt rate: gemini=${formatPct(general.corrections.gemini.fpPromptRate)} local=${formatPct(general.corrections.localAtRecommended.fpPromptRate)}`,
     `  recommendedFloors: maxDistance=${recommendedFloors.maxDistance} lexMaxDistance=${recommendedFloors.lexMaxDistance} sensitiveMaxDistance=${recommendedFloors.sensitiveMaxDistance} correctionMinSim=${recommendedFloors.correctionMinSim}`,
     `  habits (informational, non-gating): gemini=${general.habits.geminiMatchedPrompts}/${general.samples} local=${general.habits.localMatchedPrompts}/${general.samples} overlap=${general.habits.overlapPrompts}`,
+    `  judges: judgeFailures=${report.judgeFailures}/${report.attemptedJudges} correctionJudgeFailures=${report.correctionJudgeFailures}/${report.attemptedCorrectionJudges}`,
   ];
   for (const m of general.habits.matches) {
     const gemSummary =
@@ -132,15 +133,38 @@ export async function runRecallReplayCli(
       if (out) {
         await writeFile(out, json);
         for (const line of formatCompareLines(report)) stdout(line);
-        stdout(`  report → ${out} (judgeFailures=${report.judgeFailures})`);
+        stdout(
+          `  report → ${out} (judgeFailures=${report.judgeFailures}/${report.attemptedJudges}, correctionJudgeFailures=${report.correctionJudgeFailures}/${report.attemptedCorrectionJudges})`,
+        );
       } else {
         if (deps.stdout) deps.stdout(json);
         else process.stdout.write(json);
         for (const line of formatCompareLines(report)) stderr(line);
       }
-      if (report.general.samples > 0 && report.judgeFailures >= report.general.samples) {
+      const allHitJudgesFailed =
+        report.attemptedJudges > 0 && report.judgeFailures >= report.attemptedJudges;
+      const allCorrJudgesFailed =
+        report.attemptedCorrectionJudges > 0 &&
+        report.correctionJudgeFailures >= report.attemptedCorrectionJudges;
+      if (report.correctionJudgeFailures > 0 && !allCorrJudgesFailed) {
         stderr(
-          'replay: EVERY judge call failed — the comparison is all-false garbage, not a measurement. Check the classify role assignment in models.yaml.',
+          `replay: WARNING — ${report.correctionJudgeFailures}/${report.attemptedCorrectionJudges} correction judge call(s) failed; unjudged items default to false-positive and may distort correctionsPassed.`,
+        );
+      }
+      if (allHitJudgesFailed || allCorrJudgesFailed) {
+        const reasons: string[] = [];
+        if (allHitJudgesFailed) {
+          reasons.push(
+            `every hit judge call failed (${report.judgeFailures}/${report.attemptedJudges})`,
+          );
+        }
+        if (allCorrJudgesFailed) {
+          reasons.push(
+            `every correction judge call failed (${report.correctionJudgeFailures}/${report.attemptedCorrectionJudges})`,
+          );
+        }
+        stderr(
+          `replay: ${reasons.join('; ')} — the comparison is all-false garbage, not a measurement. Check the classify role assignment in models.yaml.`,
         );
         return 1;
       }

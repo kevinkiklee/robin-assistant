@@ -71,10 +71,11 @@ export function pruneNoiseVectors(db: RobinDb): PruneResult {
  */
 export function pruneStaleBeliefVectors(db: RobinDb): PruneResult {
   if (!hasTable(db, 'belief_heads')) return { deletedVectors: 0, nulledContent: 0 };
+  const hasGem = hasTable(db, 'events_vec');
   const hasLocal = hasTable(db, 'events_vec_local');
   const vecExists = [
     `ec.embedding IS NOT NULL`,
-    `EXISTS (SELECT 1 FROM events_vec v WHERE v.rowid = ec.id)`,
+    ...(hasGem ? [`EXISTS (SELECT 1 FROM events_vec v WHERE v.rowid = ec.id)`] : []),
     ...(hasLocal ? [`EXISTS (SELECT 1 FROM events_vec_local vl WHERE vl.rowid = ec.id)`] : []),
   ].join(' OR ');
 

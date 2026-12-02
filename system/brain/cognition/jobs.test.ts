@@ -13,6 +13,8 @@ import {
 import { currentSha, recordRepairFailure } from '../../kernel/runtime/repair-breaker.ts';
 import { closeDb, openDb } from '../memory/db.ts';
 import { allMigrations, applyMigrations } from '../memory/migrations/index.ts';
+import { CURATED_TIER, LOCAL_VEC_DIMS, writeLocalVec } from '../memory/vec-local.ts';
+import { quantizeToInt8Json } from '../memory/vec-quantize.ts';
 import { COGNITION_JOBS, registerCognitionJobs, runDoctorInvariants } from './jobs.ts';
 
 function freshDb() {
@@ -113,6 +115,63 @@ test('cognition jobs: retention.run prunes stale terminal job rows every day, no
       rows.map((r) => `${r.state}:${r.recent ? 'recent' : 'stale'}`),
       ['completed:recent', 'pending:stale'],
       'stale terminal rows pruned; recent terminal + non-terminal rows kept',
+    );
+  } finally {
+    if (prevUserData === undefined) delete process.env.ROBIN_USER_DATA_DIR;
+    else process.env.ROBIN_USER_DATA_DIR = prevUserData;
+    closeDb(db);
+  }
+});
+
+test('cognition jobs: retention.run sweeps stale belief vectors', async () => {
+  const { db, userData } = freshDbWithUserData();
+  const prevUserData = process.env.ROBIN_USER_DATA_DIR;
+  process.env.ROBIN_USER_DATA_DIR = userData;
+  try {
+    const staleCid = Number(
+      db
+        .prepare(`INSERT INTO events_content (ts, body, embedding) VALUES (?, ?, ?)`)
+        .run('2026-05-01T10:00:00Z', 'Rides 52cm frame', Buffer.from([1])).lastInsertRowid,
+    );
+    db.prepare(
+      `INSERT INTO events (ts, kind, source, status, payload, content_ref) VALUES (?, 'belief.update', 'test', 'ok', ?, ?)`,
+    ).run(
+      '2026-05-01T10:00:00Z',
+      JSON.stringify({ topic: 'bike-size', retracted: false }),
+      staleCid,
+    );
+    db.prepare(
+      `INSERT INTO events (ts, kind, source, status, payload) VALUES (?, 'belief.update', 'test', 'ok', ?)`,
+    ).run('2026-05-02T10:00:00Z', JSON.stringify({ topic: 'bike-size', retracted: true }));
+    db.prepare(`INSERT INTO events_vec(rowid, tier, embedding) VALUES (?, ?, vec_int8(?))`).run(
+      BigInt(staleCid),
+      CURATED_TIER,
+      quantizeToInt8Json(new Array(3072).fill(0.05)),
+    );
+    writeLocalVec(db, staleCid, new Array(LOCAL_VEC_DIMS).fill(0.03), { tier: CURATED_TIER });
+
+    const handlers = new Map<string, () => unknown>();
+    const fakeDaemon = {
+      registerHandler: (name: string, fn: () => unknown) => handlers.set(name, fn),
+    } as unknown as Parameters<typeof registerCognitionJobs>[0];
+    registerCognitionJobs(fakeDaemon, db, () => null);
+    await handlers.get('retention.run')?.();
+
+    assert.equal(
+      db.prepare(`SELECT 1 FROM events_vec WHERE rowid = ?`).get(BigInt(staleCid)),
+      undefined,
+    );
+    assert.equal(
+      db.prepare(`SELECT 1 FROM events_vec_local WHERE rowid = ?`).get(BigInt(staleCid)),
+      undefined,
+    );
+    assert.equal(
+      (
+        db.prepare(`SELECT embedding FROM events_content WHERE id = ?`).get(staleCid) as {
+          embedding: unknown;
+        }
+      ).embedding,
+      null,
     );
   } finally {
     if (prevUserData === undefined) delete process.env.ROBIN_USER_DATA_DIR;

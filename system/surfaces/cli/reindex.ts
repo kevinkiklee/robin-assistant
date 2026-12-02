@@ -636,6 +636,7 @@ async function runLocalReindex(
       wrapped = true;
       writeMeta('local_last_wrap_at', String(nowMs));
       curatedRows = selectMissing('curated', 0, limit);
+      if (curatedRows.length > 0) writeMeta('local_cursor_curated', '0');
     }
 
     const remaining = limit !== undefined ? Math.max(0, limit - curatedRows.length) : undefined;
@@ -644,17 +645,13 @@ async function runLocalReindex(
     if (remaining === undefined || remaining > 0) {
       archiveQueried = true;
       archiveRows = selectMissing('archive', archiveCursor, remaining);
-      if (
-        curatedRows.length === 0 &&
-        archiveRows.length === 0 &&
-        archiveCursor > 0 &&
-        (wrapped || canWrap)
-      ) {
+      if (archiveRows.length === 0 && archiveCursor > 0 && (wrapped || canWrap)) {
         if (!wrapped) {
           wrapped = true;
           writeMeta('local_last_wrap_at', String(nowMs));
         }
         archiveRows = selectMissing('archive', 0, remaining);
+        if (archiveRows.length > 0) writeMeta('local_cursor_archive', '0');
       }
     }
 

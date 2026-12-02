@@ -5,7 +5,7 @@ import { isLowQualityClaim, operatorFirstName } from './belief-quality.ts';
 import type { RobinDb } from './db.ts';
 import { ingest } from './ingest.ts';
 import type { ProvenanceClass } from './provenance.ts';
-import { dropVectors, isNoSuchTable } from './vec-local.ts';
+import { dropStaleBeliefVectors, isNoSuchTable } from './vec-local.ts';
 
 const BELIEF_KIND = 'belief.update';
 const BELIEF_SOURCE = 'belief';
@@ -352,12 +352,12 @@ export function believe(
       | { content_ref: number | null }
       | undefined;
     if (oldRow?.content_ref != null && oldRow.content_ref !== r.contentId) {
-      dropVectors(db, oldRow.content_ref);
+      dropStaleBeliefVectors(db, oldRow.content_ref);
       droppedOldRef = oldRow.content_ref;
     }
   }
   if (input.retracted === true && r.contentId != null && r.contentId !== droppedOldRef) {
-    dropVectors(db, r.contentId);
+    dropStaleBeliefVectors(db, r.contentId);
   }
 
   return { eventId: r.eventId, topic, supersededEventId: supersedes };

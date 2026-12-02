@@ -8,6 +8,8 @@ import { type CanonicalizeResult, canonicalizeBeliefHeads } from './canonicalize
 import { closeDb, openDb } from './db.ts';
 import { ingest } from './ingest.ts';
 import { allMigrations, applyMigrations } from './migrations/index.ts';
+import { CURATED_TIER, LOCAL_VEC_DIMS, writeLocalVec } from './vec-local.ts';
+import { quantizeToInt8Json } from './vec-quantize.ts';
 
 function freshDb() {
   const dir = mkdtempSync(join(tmpdir(), 'robin-canonical-'));
@@ -393,6 +395,81 @@ test('canonicalize-heads: E2E — duplicate-topic promote writes canonical head;
     'no groups: write-time canonical merge already collapsed the pair',
   );
   assert.equal(result.merged, 0);
+
+  closeDb(db);
+});
+
+test('canonicalize-heads: drops tier=1 vectors for retracted non-canonical heads and superseded canonical head', () => {
+  const db = freshDb();
+  const rOldCanon = ingest(db, null, {
+    kind: 'belief.update',
+    source: 'belief',
+    content: 'Sam keeps the sourdough starter at 80% hydration',
+    payload: {
+      topic: 'sourdough-starter',
+      supersedes: null,
+      confidence: 0.8,
+      sources: [],
+      retracted: false,
+      provenance: 'unknown',
+      verified_at: '2026-06-01T00:00:00.000Z',
+      external_id: 'belief:2026-06-01:sourdough-starter',
+    },
+  });
+  const rNewNonCanon = ingest(db, null, {
+    kind: 'belief.update',
+    source: 'belief',
+    content: 'Sam keeps the sourdough starter at 85% hydration',
+    payload: {
+      topic: 'sourdough-starter-status',
+      supersedes: null,
+      confidence: 0.9,
+      sources: [],
+      retracted: false,
+      provenance: 'unknown',
+      verified_at: '2026-06-10T00:00:00.000Z',
+      external_id: 'belief:2026-06-10:sourdough-starter-status',
+    },
+  });
+  // Ensure the non-canonical head sorts newest-first regardless of same-ms test speed.
+  db.prepare(`UPDATE events SET ts = '2026-06-10T00:00:00.000Z' WHERE id = ?`).run(
+    rNewNonCanon.eventId,
+  );
+  db.prepare(`UPDATE events SET ts = '2026-06-01T00:00:00.000Z' WHERE id = ?`).run(
+    rOldCanon.eventId,
+  );
+
+  const gem = new Array(3072).fill(0.05);
+  const loc = new Array(LOCAL_VEC_DIMS).fill(0.03);
+  for (const cid of [rOldCanon.contentId as number, rNewNonCanon.contentId as number]) {
+    db.prepare(`UPDATE events_content SET embedding = ? WHERE id = ?`).run(Buffer.from([1]), cid);
+    db.prepare(`INSERT INTO events_vec(rowid, tier, embedding) VALUES (?, ?, vec_int8(?))`).run(
+      BigInt(cid),
+      CURATED_TIER,
+      quantizeToInt8Json(gem),
+    );
+    writeLocalVec(db, cid, loc, { tier: CURATED_TIER });
+  }
+
+  const res = canonicalizeBeliefHeads(db, null, { apply: true });
+  assert.equal(res.merged, 1);
+
+  for (const droppedCid of [rOldCanon.contentId as number, rNewNonCanon.contentId as number]) {
+    assert.equal(
+      db.prepare(`SELECT 1 FROM events_vec WHERE rowid = ?`).get(BigInt(droppedCid)),
+      undefined,
+      `stale events_vec row ${droppedCid} must be dropped`,
+    );
+    assert.equal(
+      db.prepare(`SELECT 1 FROM events_vec_local WHERE rowid = ?`).get(BigInt(droppedCid)),
+      undefined,
+      `stale events_vec_local row ${droppedCid} must be dropped`,
+    );
+    const ec = db.prepare(`SELECT embedding FROM events_content WHERE id = ?`).get(droppedCid) as {
+      embedding: Buffer | null;
+    };
+    assert.equal(ec.embedding, null, `stale embedding ${droppedCid} must be nulled`);
+  }
 
   closeDb(db);
 });

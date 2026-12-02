@@ -35,17 +35,22 @@ async function getUnusedPort(): Promise<number> {
   });
 }
 
-test('resolveDaemonHttpPort: uses ROBIN_HTTP_PORT, falls back to ROBIN_DAEMON_HTTP_PORT and default 41273', () => {
+test('resolveDaemonHttpPort: prefers ROBIN_DAEMON_HTTP_PORT, falls back to ROBIN_HTTP_PORT and default 41273', () => {
   assert.equal(resolveDaemonHttpPort({}), 41273);
   assert.equal(resolveDaemonHttpPort({ ROBIN_HTTP_PORT: '41999' }), 41999);
   assert.equal(resolveDaemonHttpPort({ ROBIN_DAEMON_HTTP_PORT: '41888' }), 41888);
   assert.equal(
     resolveDaemonHttpPort({ ROBIN_HTTP_PORT: '41999', ROBIN_DAEMON_HTTP_PORT: '41888' }),
+    41888,
+  );
+  assert.equal(
+    resolveDaemonHttpPort({ ROBIN_DAEMON_HTTP_PORT: 'invalid', ROBIN_HTTP_PORT: '41999' }),
     41999,
   );
   assert.equal(resolveDaemonHttpPort({ ROBIN_HTTP_PORT: '' }), 41273);
   assert.equal(resolveDaemonHttpPort({ ROBIN_HTTP_PORT: 'not-a-port' }), 41273);
   assert.equal(resolveDaemonHttpPort({ ROBIN_HTTP_PORT: '0' }), 41273);
+  assert.equal(resolveDaemonHttpPort({ ROBIN_DAEMON_HTTP_PORT: '0' }), 41273);
   assert.equal(resolveDaemonHttpPort({ ROBIN_HTTP_PORT: '-5' }), 41273);
   assert.equal(resolveDaemonHttpPort({ ROBIN_HTTP_PORT: '70000' }), 41273);
   assert.equal(resolveDaemonHttpPort({ ROBIN_HTTP_PORT: '41273abc' }), 41273);

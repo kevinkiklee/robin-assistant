@@ -890,6 +890,111 @@ describe('runReindexCore space=local', () => {
     assert.equal(pre047Report.embedded, 1);
     closeDb(db);
   });
+
+  it('post-outage recovery drains > limit missed curated rows across consecutive ticks after an hourly wrap', async () => {
+    const db = localDb();
+    for (let i = 1; i <= 4; i++) {
+      ingest(db, null, { kind: 'knowledge.doc', source: 'docs', content: `curated-${i}` });
+    }
+    let outage = true;
+    const p = {
+      name: 'ollama',
+      capabilities: new Set(['embed-local']),
+      meta: { contextWindow: 0, inputPricePerM: 0, outputPricePerM: 0 },
+      embedModelId: 'm1',
+      invoke: async () => {
+        throw new Error('no');
+      },
+      embed: async (t: string | string[]) => {
+        if (outage) throw new Error('ollama offline');
+        return (Array.isArray(t) ? t : [t]).map(() => new Array(1024).fill(0.03));
+      },
+    } as unknown as LLMProvider;
+    const llm = new LLMDispatcher();
+    llm.register('l', p);
+    llm.assign('embed-local', 'l');
+
+    // During outage, cursors walk past all 4 missed curated rows to top (id 4).
+    await runReindexCore(db, llm, { space: 'local', limit: 2, embedWindow: 2 });
+    await runReindexCore(db, llm, { space: 'local', limit: 2, embedWindow: 2 });
+    await runReindexCore(db, llm, { space: 'local', limit: 2, embedWindow: 2 });
+    const countVec = () =>
+      (db.prepare(`SELECT COUNT(*) AS c FROM events_vec_local`).get() as { c: number }).c;
+    assert.equal(countVec(), 0);
+
+    // Ollama recovers and the hourly wrap window elapses.
+    outage = false;
+    db.prepare(
+      `INSERT OR REPLACE INTO local_embed_meta(key, value) VALUES ('local_last_wrap_at', ?)`,
+    ).run(String(Date.now() - LOCAL_WRAP_INTERVAL_MS - 1));
+
+    // Wrap tick embeds first 2 rows and sets cursor to 2 (not stuck at 4).
+    const wrapTick = await runReindexCore(db, llm, { space: 'local', limit: 2, embedWindow: 2 });
+    assert.equal(wrapTick.embedded, 2);
+    assert.equal(countVec(), 2);
+
+    // Very next tick (within wrap interval!) immediately embeds remaining 2 rows.
+    const nextTick = await runReindexCore(db, llm, { space: 'local', limit: 2, embedWindow: 2 });
+    assert.equal(nextTick.embedded, 2);
+    assert.equal(countVec(), 4);
+    closeDb(db);
+  });
+
+  it('archive wraps independently even when 1 poison curated row exists (curatedRows.length === 1 and remaining > 0)', async () => {
+    const db = localDb();
+    ingest(db, null, { kind: 'knowledge.doc', source: 'docs', content: 'poison-curated' });
+    for (let i = 1; i <= 3; i++) {
+      ingest(db, null, { kind: 'session.captured', source: 'claude', content: `arch-${i}` });
+    }
+    let outage = true;
+    const p = {
+      name: 'ollama',
+      capabilities: new Set(['embed-local']),
+      meta: { contextWindow: 0, inputPricePerM: 0, outputPricePerM: 0 },
+      embedModelId: 'm1',
+      invoke: async () => {
+        throw new Error('no');
+      },
+      embed: async (t: string | string[]) => {
+        if (outage) throw new Error('ollama offline');
+        return (Array.isArray(t) ? t : [t]).map((x) =>
+          x.includes('poison') ? [] : new Array(1024).fill(0.03),
+        );
+      },
+    } as unknown as LLMProvider;
+    const llm = new LLMDispatcher();
+    llm.register('l', p);
+    llm.assign('embed-local', 'l');
+
+    // Outage pushes both curated and archive cursors to top (id 4).
+    await runReindexCore(db, llm, { space: 'local', limit: 2, embedWindow: 1 });
+    await runReindexCore(db, llm, { space: 'local', limit: 2, embedWindow: 1 });
+    await runReindexCore(db, llm, { space: 'local', limit: 2, embedWindow: 1 });
+
+    // Recovery + hourly wrap: 1 poison curated row leaves remaining = 1; archive MUST still wrap.
+    outage = false;
+    db.prepare(
+      `INSERT OR REPLACE INTO local_embed_meta(key, value) VALUES ('local_last_wrap_at', ?)`,
+    ).run(String(Date.now() - LOCAL_WRAP_INTERVAL_MS - 1));
+    const wrapTick = await runReindexCore(db, llm, { space: 'local', limit: 2, embedWindow: 1 });
+    assert.equal(wrapTick.failed, 1);
+    assert.equal(wrapTick.embedded, 1, 'archive wrapped and embedded 1 row in remaining slot');
+
+    // Next tick (within wrap interval) skips the poison curated row and drains remaining 2 archive rows.
+    const nextTick = await runReindexCore(db, llm, { space: 'local', limit: 2, embedWindow: 1 });
+    assert.equal(
+      nextTick.failed,
+      0,
+      'poison curated row is not re-attempted until next hourly wrap',
+    );
+    assert.equal(nextTick.embedded, 2, 'remaining archive rows drained immediately');
+
+    const archCount = (
+      db.prepare(`SELECT COUNT(*) AS c FROM events_vec_local`).get() as { c: number }
+    ).c;
+    assert.equal(archCount, 3);
+    closeDb(db);
+  });
 });
 
 test('reindexBatteryNotice reports battery notice only for local reindex on battery without --allow-battery', () => {

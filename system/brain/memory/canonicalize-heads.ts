@@ -4,6 +4,7 @@ import type { LLMDispatcher } from '../llm/dispatcher.ts';
 import { type BeliefRecord, canonicalizeTopic, recallBelief } from './belief.ts';
 import type { RobinDb } from './db.ts';
 import { ingest } from './ingest.ts';
+import { dropBeliefVectorsOnSupersede } from './vec-local.ts';
 
 export interface CanonicalizeDecision {
   canonical: string;
@@ -92,6 +93,7 @@ export function canonicalizeBeliefHeads(
       // Step 1: Ensure the canonical topic has a live head with the winner's claim.
       // If the winner is already under the canonical topic, it's already there.
       // If not, write a new belief.update under the canonical topic.
+      const existingCanonical = group.find((h) => h.topic === canonical);
       if (winner.topic !== canonical) {
         ingest(db, llm, {
           kind: 'belief.update',
@@ -108,6 +110,9 @@ export function canonicalizeBeliefHeads(
             external_id: `canonicalize:promote:${canonical}:${winner.eventId}`,
           },
         });
+        if (existingCanonical) {
+          dropBeliefVectorsOnSupersede(db, existingCanonical.eventId);
+        }
       }
 
       // Step 2: Retract every non-canonical head (all heads whose topic !== canonical).
@@ -117,7 +122,7 @@ export function canonicalizeBeliefHeads(
       //   - The external_id is stable across dates → idempotent re-runs
       for (const h of group) {
         if (h.topic === canonical) continue; // leave the canonical head untouched
-        ingest(db, llm, {
+        const r = ingest(db, llm, {
           kind: 'belief.update',
           source: 'belief',
           content: winner.claim,
@@ -132,6 +137,7 @@ export function canonicalizeBeliefHeads(
             external_id: `canonicalize:${h.topic}:${h.eventId}`,
           },
         });
+        dropBeliefVectorsOnSupersede(db, h.eventId, r.contentId);
       }
 
       result.merged++;

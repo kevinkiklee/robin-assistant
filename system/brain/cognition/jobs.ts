@@ -23,6 +23,7 @@ import { writeRemediationRequest } from '../../lib/remediation-request.ts';
 import type { LLMDispatcher } from '../llm/dispatcher.ts';
 import { compactCapturedSessions } from '../memory/compact-sessions.ts';
 import type { RobinDb } from '../memory/db.ts';
+import { pruneStaleBeliefVectors } from '../memory/prune-noise.ts';
 import { runBehaviorReinforce, runBehaviorSynthesize } from './behavior/index.ts';
 import { hasBiographerWork } from './biographer.ts';
 import { spawnCognitionChild } from './detached.ts';
@@ -525,6 +526,13 @@ export function registerCognitionJobs(
       createLogger({ module: 'retention' }).info(
         { jobsPruned },
         `retention: pruned ${jobsPruned} terminal job rows older than ${JOBS_RETENTION_DAYS}d`,
+      );
+    }
+    const staleBeliefs = pruneStaleBeliefVectors(db);
+    if (staleBeliefs.deletedVectors > 0 || staleBeliefs.nulledContent > 0) {
+      createLogger({ module: 'retention' }).info(
+        staleBeliefs,
+        `retention: pruned ${staleBeliefs.deletedVectors} stale belief vectors (${staleBeliefs.nulledContent} content rows)`,
       );
     }
     const res = runRetention(resolveUserDataDir());

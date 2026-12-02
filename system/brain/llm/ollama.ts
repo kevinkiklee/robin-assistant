@@ -91,17 +91,20 @@ export class OllamaProvider implements LLMProvider {
     if (req.outputSchema) {
       body.format = zodToCleanJsonSchema(req.outputSchema);
     }
-    const res = await fetch(`${this.baseUrl}/api/chat`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(body),
+    const data = await this.withTimeoutSignal(req.timeoutMs, async (signal) => {
+      const res = await fetch(`${this.baseUrl}/api/chat`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+        ...(signal ? { signal } : {}),
+      });
+      if (!res.ok) throw new Error(`ollama chat ${res.status}: ${await res.text()}`);
+      return (await res.json()) as {
+        message?: { content?: string };
+        prompt_eval_count?: number;
+        eval_count?: number;
+      };
     });
-    if (!res.ok) throw new Error(`ollama chat ${res.status}: ${await res.text()}`);
-    const data = (await res.json()) as {
-      message?: { content?: string };
-      prompt_eval_count?: number;
-      eval_count?: number;
-    };
     const text = data.message?.content ?? '';
     const structured = req.outputSchema ? parseStructuredOutput(req.outputSchema, text) : undefined;
     return {
@@ -140,14 +143,37 @@ export class OllamaProvider implements LLMProvider {
       options: { num_ctx: this.embedNumCtx },
     };
     if (this.embedDims !== undefined) body.dimensions = this.embedDims;
-    const res = await fetch(`${this.baseUrl}/api/embed`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(body),
+    const data = await this.withTimeoutSignal(opts?.timeoutMs, async (signal) => {
+      const res = await fetch(`${this.baseUrl}/api/embed`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+        ...(signal ? { signal } : {}),
+      });
+      if (!res.ok) throw new Error(`ollama embed ${res.status}: ${await res.text()}`);
+      return (await res.json()) as { embeddings: number[][] };
     });
-    if (!res.ok) throw new Error(`ollama embed ${res.status}: ${await res.text()}`);
-    const data = (await res.json()) as { embeddings: number[][] };
     return data.embeddings.map(l2Normalize);
+  }
+
+  private async withTimeoutSignal<T>(
+    timeoutMs: number | undefined,
+    fn: (signal?: AbortSignal) => Promise<T>,
+  ): Promise<T> {
+    if (timeoutMs === undefined || timeoutMs <= 0) {
+      return fn(undefined);
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(
+      () => controller.abort(new Error(`ollama request timed out after ${timeoutMs}ms`)),
+      timeoutMs,
+    );
+    timer.unref?.();
+    try {
+      return await fn(controller.signal);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 }
 

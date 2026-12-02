@@ -20,7 +20,7 @@ type WorkerMessageOut =
 
 interface PendingRequest {
   resolve: (value: never) => void;
-  reject: (err: Error) => void;
+  reject: (err: unknown) => void;
 }
 
 const DEFAULT_MAX_RESTARTS = 3;
@@ -161,7 +161,13 @@ export class RecallReadWorker {
         reject,
       });
       w.ref();
-      w.postMessage(buildMsg(id));
+      try {
+        w.postMessage(buildMsg(id));
+      } catch (err) {
+        this.pending.delete(id);
+        if (this.pending.size === 0) w.unref();
+        reject(err);
+      }
     });
   }
 

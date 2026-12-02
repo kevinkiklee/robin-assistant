@@ -1,5 +1,6 @@
 import type { RobinDb } from '../memory/db.ts';
 import { coalesceRelationDates } from '../memory/entity.ts';
+import { pruneStaleBeliefVectors } from '../memory/prune-noise.ts';
 
 export interface HygieneResult {
   relationsDeleted: number;
@@ -325,6 +326,9 @@ export function runHygiene(db: RobinDb, now: Date = new Date()): HygieneResult {
     db.prepare('DELETE FROM entities WHERE id = ?').run(o.id);
     result.orphansDeleted++;
   }
+
+  // 6b. Sweep any stale/retracted belief vectors that bypassed believe()'s drop path.
+  pruneStaleBeliefVectors(db);
 
   // 7. Log — write hygiene.run event
   db.prepare(`

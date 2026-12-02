@@ -18,6 +18,7 @@ import { loadEnvFile } from '../../lib/secrets/load-env.ts';
 import { refreshScanTermsCache } from '../../lib/secrets/scan-terms.ts';
 import { writeTelemetry } from '../../lib/telemetry/write.ts';
 import { VERSION } from '../../lib/version.ts';
+import { resolveDaemonHttpPort } from '../../surfaces/http/recall-client.ts';
 import { type HttpHandle, startHttpServer } from '../../surfaces/http/server.ts';
 import { loadModels, loadPolicies } from '../config/load.ts';
 import { recoverDeadWorkerLeases, recoverExpiredLeases } from '../scheduler/claim.ts';
@@ -78,7 +79,7 @@ export const LOCAL_ONLY_JOBS: readonly string[] = [
 
 export interface DaemonRunOptions {
   foreground?: boolean;
-  /** Override the HTTP hook/health port. Falls back to ROBIN_DAEMON_HTTP_PORT, then 41273. Use 0 to bind an OS-assigned port (useful in tests). */
+  /** Override the HTTP hook/health port. Falls back to ROBIN_DAEMON_HTTP_PORT, then ROBIN_HTTP_PORT, then 41273. Use 0 to bind an OS-assigned port (useful in tests). */
   httpPort?: number;
   /** Override SQLite DB path (e.g. ':memory:' in tests). Defaults to `dbFilePath(userData)`. */
   dbPath?: string;
@@ -289,11 +290,7 @@ export class Daemon {
       // Capture db in a local binding so the closure doesn't depend on
       // `this.db` (which TS narrows as possibly-undefined at closure time).
       const db = this.db;
-      const envPort = process.env.ROBIN_DAEMON_HTTP_PORT
-        ? Number.parseInt(process.env.ROBIN_DAEMON_HTTP_PORT, 10)
-        : undefined;
-      const httpPort =
-        opts.httpPort ?? (envPort != null && envPort >= 0 && envPort <= 65535 ? envPort : 41273);
+      const httpPort = opts.httpPort ?? resolveDaemonHttpPort();
       this.logQueue = new RecallLogQueue(db);
       this.embedCache = new QueryEmbedCache();
       // A worker thread cannot share an in-memory DB; skip RecallReadWorker when `:memory:`.

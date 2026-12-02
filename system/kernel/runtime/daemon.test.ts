@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -417,4 +418,67 @@ test('daemon: instantiates RecallReadWorker for file DB, flushes RecallLogQueue 
     .get() as { n: number };
   closeDb(checkDb);
   assert.equal(logged.n, 1, 'stop() must flush RecallLogQueue before closing db');
+});
+
+async function getUnusedPort(): Promise<number> {
+  return await new Promise((resolve, reject) => {
+    const srv = createNetServer();
+    srv.once('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      if (!addr || typeof addr === 'string') {
+        srv.close(() => reject(new Error('unexpected address')));
+        return;
+      }
+      const { port } = addr;
+      srv.close((err) => (err ? reject(err) : resolve(port)));
+    });
+  });
+}
+
+test('daemon: HTTP port honors ROBIN_HTTP_PORT fallback and ROBIN_DAEMON_HTTP_PORT precedence', async () => {
+  const prevDaemonPort = process.env.ROBIN_DAEMON_HTTP_PORT;
+  const prevHttpPort = process.env.ROBIN_HTTP_PORT;
+  const prevUserData = process.env.ROBIN_USER_DATA_DIR;
+  try {
+    const p1 = await getUnusedPort();
+    const p2 = await getUnusedPort();
+
+    // 1. Only ROBIN_HTTP_PORT set -> daemon binds p1.
+    const ud1 = freshUserData();
+    process.env.ROBIN_USER_DATA_DIR = ud1;
+    delete process.env.ROBIN_DAEMON_HTTP_PORT;
+    process.env.ROBIN_HTTP_PORT = String(p1);
+    const d1 = new Daemon();
+    const s1 = d1.start({ foreground: true, dbPath: ':memory:' });
+    try {
+      for (let i = 0; i < 30 && !d1.getHttpPort(); i++) await sleep(50);
+      assert.equal(d1.getHttpPort(), p1);
+    } finally {
+      await d1.stop('test');
+      await s1.catch(() => {});
+    }
+
+    // 2. Both ROBIN_DAEMON_HTTP_PORT and ROBIN_HTTP_PORT set -> ROBIN_DAEMON_HTTP_PORT (p2) wins.
+    const ud2 = freshUserData();
+    process.env.ROBIN_USER_DATA_DIR = ud2;
+    process.env.ROBIN_DAEMON_HTTP_PORT = String(p2);
+    process.env.ROBIN_HTTP_PORT = String(p1);
+    const d2 = new Daemon();
+    const s2 = d2.start({ foreground: true, dbPath: ':memory:' });
+    try {
+      for (let i = 0; i < 30 && !d2.getHttpPort(); i++) await sleep(50);
+      assert.equal(d2.getHttpPort(), p2);
+    } finally {
+      await d2.stop('test');
+      await s2.catch(() => {});
+    }
+  } finally {
+    if (prevDaemonPort === undefined) delete process.env.ROBIN_DAEMON_HTTP_PORT;
+    else process.env.ROBIN_DAEMON_HTTP_PORT = prevDaemonPort;
+    if (prevHttpPort === undefined) delete process.env.ROBIN_HTTP_PORT;
+    else process.env.ROBIN_HTTP_PORT = prevHttpPort;
+    if (prevUserData === undefined) delete process.env.ROBIN_USER_DATA_DIR;
+    else process.env.ROBIN_USER_DATA_DIR = prevUserData;
+  }
 });

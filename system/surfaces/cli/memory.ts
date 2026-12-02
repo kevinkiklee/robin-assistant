@@ -8,6 +8,7 @@ import { allMigrations, applyMigrations } from '../../brain/memory/migrations/in
 import {
   countNoiseVectors,
   pruneNoiseVectors,
+  pruneStaleBeliefVectors,
   rebuildLocalVecIndex,
   rebuildVecIndex,
 } from '../../brain/memory/prune-noise.ts';
@@ -153,6 +154,12 @@ export async function runMemoryCommand(args: string[]): Promise<void> {
       }
       const r = pruneNoiseVectors(db);
       console.log(`Pruned ${r.deletedVectors} vectors (${r.nulledContent} content rows).`);
+      const sb = pruneStaleBeliefVectors(db);
+      if (sb.deletedVectors > 0 || sb.nulledContent > 0) {
+        console.log(
+          `Pruned ${sb.deletedVectors} stale belief vectors (${sb.nulledContent} content rows).`,
+        );
+      }
       if (rebuild) {
         // Both indexes: vec0 keeps deleted vectors' bytes in either table.
         const kept = rebuildVecIndex(db);

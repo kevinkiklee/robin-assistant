@@ -33,6 +33,7 @@ import {
   handleNotePrompt,
   type NoteHookResult,
 } from '../../lib/notes/note-session.ts';
+import { DEFAULT_DAEMON_HTTP_PORT } from './recall-client.ts';
 
 export interface HttpServerDeps {
   db: RobinDb;
@@ -305,7 +306,7 @@ async function handleRecallRequest(
 
   const limit =
     typeof payload.limit === 'number' && Number.isFinite(payload.limit) && payload.limit > 0
-      ? Math.floor(payload.limit)
+      ? Math.max(1, Math.min(200, Math.floor(payload.limit)))
       : 10;
   const mode: RecallOptions['mode'] =
     payload.mode === 'lex' || payload.mode === 'vec' || payload.mode === 'hybrid'
@@ -612,7 +613,7 @@ export async function startHttpServer(deps: HttpServerDeps): Promise<HttpHandle>
     });
   });
 
-  const requestedPort = deps.port ?? 41273;
+  const requestedPort = deps.port ?? DEFAULT_DAEMON_HTTP_PORT;
   // Bind explicitly to IPv4 loopback. `localhost` resolves dual-stack but Node's HTTP
   // server binds to whatever the OS returns first — on macOS that's `::1` (IPv6-only),
   // which silently breaks any client that connects via 127.0.0.1 with no IPv6 fallback
