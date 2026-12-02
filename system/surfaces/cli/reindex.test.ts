@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, it, test } from 'node:test';
+import { insertHabit } from '../../brain/cognition/behavior/habits-store.ts';
 import { LLMDispatcher } from '../../brain/llm/dispatcher.ts';
 import type { LLMProvider } from '../../brain/llm/types.ts';
 import { believe } from '../../brain/memory/belief.ts';
@@ -12,8 +13,12 @@ import { allMigrations, applyMigrations } from '../../brain/memory/migrations/in
 import { writeLocalVec } from '../../brain/memory/vec-local.ts';
 import { dbFilePath } from '../../lib/paths.ts';
 import {
+  CLI_LOCAL_EMBED_WINDOW,
   EMBEDDED_SENTINEL,
+  LOCAL_EMBED_WINDOW,
   LOCAL_WRAP_INTERVAL_MS,
+  parseReindexCliArgs,
+  reindexBatteryNotice,
   reindexForceWarning,
   runReindex,
   runReindexCore,
@@ -27,11 +32,13 @@ interface StubServer {
   close: () => Promise<void>;
   port: number;
   callCount: () => number;
+  batchSizes: () => number[];
 }
 
 async function startStubOllama(dim = 3072): Promise<StubServer> {
   const { createServer } = await import('node:http');
   let calls = 0;
+  const batches: number[] = [];
   const server = createServer((req, res) => {
     if (req.url === '/api/embed' && req.method === 'POST') {
       let body = '';
@@ -43,6 +50,7 @@ async function startStubOllama(dim = 3072): Promise<StubServer> {
         const parsed = JSON.parse(body) as { input: string[] };
         // Count embedded texts (not HTTP calls): /api/embed takes a batch per request.
         calls += parsed.input.length;
+        batches.push(parsed.input.length);
         const embeddings = parsed.input.map((text) => {
           const seed = text.length;
           return new Array<number>(dim).fill(0).map((_, i) => (seed + i) / (dim * 100));
@@ -60,6 +68,7 @@ async function startStubOllama(dim = 3072): Promise<StubServer> {
   return {
     port: addr.port,
     callCount: () => calls,
+    batchSizes: () => [...batches],
     close: () => new Promise<void>((r) => server.close(() => r())),
   };
 }
@@ -291,6 +300,26 @@ describe('robin reindex', () => {
       await local.close();
     }
   });
+
+  it('runReindex --local defaults embedWindow to 8 across batches', async () => {
+    const db = openDb(dbFilePath(dataDir));
+    const ins = db.prepare(`INSERT INTO events_content (ts, body) VALUES (?, ?)`);
+    for (let i = 0; i < 10; i++) ins.run('2026-06-01T00:00:00Z', `bagel-${i}`);
+    closeDb(db);
+    const local = await startStubOllama(1024);
+    try {
+      writeFileSync(
+        join(dataDir, 'config', 'models.yaml'),
+        `roles:\n  embed-local:\n    provider: ollama\n    baseUrl: http://127.0.0.1:${local.port}\n    model: stub-local\n`,
+      );
+      const report = await runReindex({ space: 'local' });
+      assert.deepEqual(report.errors, []);
+      assert.equal(report.embedded, 10);
+      assert.deepEqual(local.batchSizes(), [8, 2]);
+    } finally {
+      await local.close();
+    }
+  });
 });
 
 test('reindexForceWarning: only a Gemini --force without --ids warns about the local index', () => {
@@ -514,8 +543,8 @@ describe('runReindexCore space=local', () => {
       const r = await runReindexCore(db, llm, { space: 'local' });
       assert.equal(r.total_eligible, 0);
     }
-    // First idle tick: the one wrap per interval (none recorded yet); then cursor-only.
-    assert.deepEqual(scans, [5, 0, 5, 5, 5, 5]);
+    // First idle tick: one wrap per tier cursor (curated + archive); then cursor-only at 5.
+    assert.deepEqual(scans, [5, 0, 5, 0, 5, 5, 5, 5, 5, 5, 5, 5]);
     closeDb(db);
   });
 
@@ -641,6 +670,245 @@ describe('runReindexCore space=local', () => {
     }
     closeDb(db);
   });
+
+  it('embeds ALL tier = 1 (curated) rows before ANY tier = 2 (archive) row and tracks dual cursors independently', async () => {
+    const db = localDb();
+    const arch1 = ingest(db, null, {
+      kind: 'session.captured',
+      source: 'claude',
+      content: 'archive-one',
+    });
+    const cur1 = ingest(db, null, {
+      kind: 'knowledge.doc',
+      source: 'docs',
+      content: 'curated-doc',
+    });
+    const arch2 = ingest(db, null, {
+      kind: 'session.captured',
+      source: 'claude',
+      content: 'archive-two',
+    });
+    const curBelief = believe(db, null, {
+      topic: 'yeast-hydration',
+      claim: 'curated-belief-hydration-75',
+      date: '2026-06-02',
+    });
+    const arch3 = ingest(db, null, {
+      kind: 'session.captured',
+      source: 'claude',
+      content: 'archive-three',
+    });
+    const cur2 = ingest(db, null, {
+      kind: 'knowledge.doc.section',
+      source: 'docs',
+      content: 'curated-section',
+    });
+
+    const embeddedOrder: string[] = [];
+    const batchSizes: number[] = [];
+    const p = {
+      name: 'ollama',
+      capabilities: new Set(['embed-local']),
+      meta: { contextWindow: 0, inputPricePerM: 0, outputPricePerM: 0 },
+      embedModelId: 'm1',
+      invoke: async () => {
+        throw new Error('no');
+      },
+      embed: async (t: string | string[]) => {
+        const arr = Array.isArray(t) ? t : [t];
+        batchSizes.push(arr.length);
+        embeddedOrder.push(...arr);
+        return arr.map(() => new Array(1024).fill(0.03));
+      },
+    } as unknown as LLMProvider;
+    const llm = new LLMDispatcher();
+    llm.register('l', p);
+    llm.assign('embed-local', 'l');
+
+    const metaVal = (key: string) =>
+      (
+        db.prepare(`SELECT value FROM local_embed_meta WHERE key = ?`).get(key) as
+          | { value: string }
+          | undefined
+      )?.value;
+
+    // Pass 1 (limit 2): only curated rows embedded, archive cursor stays untouched (not skipped by high curated id!)
+    const p1 = await runReindexCore(db, llm, { space: 'local', limit: 2 });
+    assert.equal(p1.embedded, 2);
+    const beliefCid = (
+      db.prepare(`SELECT content_ref FROM events WHERE id = ?`).get(curBelief.eventId) as {
+        content_ref: number;
+      }
+    ).content_ref;
+    assert.equal(metaVal('local_cursor_curated'), String(beliefCid));
+    assert.equal(metaVal('local_cursor_archive'), undefined);
+
+    // Pass 2 (limit 2): embeds remaining high-id curated row (cur2) FIRST, then fills remaining 1 slot with arch1
+    const p2 = await runReindexCore(db, llm, { space: 'local', limit: 2 });
+    assert.equal(p2.embedded, 2);
+    assert.equal(metaVal('local_cursor_curated'), String(cur2.contentId));
+    assert.equal(metaVal('local_cursor_archive'), String(arch1.contentId));
+
+    // Pass 3 (unbounded): embeds remaining archive rows (arch2, arch3)
+    const p3 = await runReindexCore(db, llm, { space: 'local' });
+    assert.equal(p3.embedded, 2);
+
+    assert.equal(embeddedOrder.length, 6);
+    // First 3 embedded MUST be the 3 tier=1 curated rows; last 3 MUST be tier=2 archive rows
+    assert.ok(embeddedOrder[0].includes('curated-doc'));
+    assert.ok(embeddedOrder[1].includes('curated-belief-hydration-75'));
+    assert.ok(embeddedOrder[2].includes('curated-section'));
+    assert.ok(embeddedOrder[3].includes('archive-one'));
+    assert.ok(embeddedOrder[4].includes('archive-two'));
+    assert.ok(embeddedOrder[5].includes('archive-three'));
+    assert.ok(
+      batchSizes.every((n) => n <= 4),
+      `default embedWindow should cap batches at 4, got ${JSON.stringify(batchSizes)}`,
+    );
+
+    const vecRows = db
+      .prepare(`SELECT rowid, tier FROM events_vec_local ORDER BY rowid`)
+      .all() as Array<{ rowid: number; tier: number }>;
+    assert.deepEqual(vecRows, [
+      { rowid: arch1.contentId, tier: 2 },
+      { rowid: cur1.contentId, tier: 1 },
+      { rowid: arch2.contentId, tier: 2 },
+      { rowid: beliefCid, tier: 1 },
+      { rowid: arch3.contentId, tier: 2 },
+      { rowid: cur2.contentId, tier: 1 },
+    ]);
+    closeDb(db);
+  });
+
+  it('respects embedWindow option (4 default, 8 explicit, 8 from CLI parseReindexCliArgs)', async () => {
+    const db = localDb();
+    const ins = db.prepare(`INSERT INTO events_content (ts, body) VALUES (?, ?)`);
+    for (let i = 0; i < 10; i++) ins.run('2026-06-01T00:00:00Z', `loaf-${i}`);
+
+    const batchSizes: number[] = [];
+    const p = {
+      name: 'ollama',
+      capabilities: new Set(['embed-local']),
+      meta: { contextWindow: 0, inputPricePerM: 0, outputPricePerM: 0 },
+      embedModelId: 'm1',
+      invoke: async () => {
+        throw new Error('no');
+      },
+      embed: async (t: string | string[]) => {
+        const arr = Array.isArray(t) ? t : [t];
+        batchSizes.push(arr.length);
+        return arr.map(() => new Array(1024).fill(0.03));
+      },
+    } as unknown as LLMProvider;
+    const llm = new LLMDispatcher();
+    llm.register('l', p);
+    llm.assign('embed-local', 'l');
+
+    assert.equal(LOCAL_EMBED_WINDOW, 4);
+    assert.equal(CLI_LOCAL_EMBED_WINDOW, 8);
+    await runReindexCore(db, llm, { space: 'local' });
+    assert.deepEqual(batchSizes, [4, 4, 2]);
+
+    batchSizes.length = 0;
+    await runReindexCore(db, llm, { space: 'local', force: true, embedWindow: 8 });
+    assert.deepEqual(batchSizes, [8, 2]);
+
+    const cliDefault = parseReindexCliArgs(['reindex', '--local']);
+    assert.equal(cliDefault.space, 'local');
+    assert.equal(cliDefault.embedWindow, 8);
+    assert.equal(cliDefault.allowBattery, false);
+
+    const cliAllow = parseReindexCliArgs(['reindex', '--local', '--allow-battery']);
+    assert.equal(cliAllow.allowBattery, true);
+    assert.equal(cliAllow.embedWindow, 8);
+    closeDb(db);
+  });
+
+  it('--force wipes events_vec_local, local_embed_meta, correction_embeddings_local, AND habit_embeddings_local (and tolerates pre-047 DBs)', async () => {
+    const db = localDb();
+    ingest(db, null, { kind: 'knowledge.doc', source: 'docs', content: 'knitting tension guide' });
+    writeLocalVec(db, 999, new Array(1024).fill(0.05));
+    db.prepare(`INSERT INTO local_embed_meta(key, value) VALUES ('model', 'old-model')`).run();
+    db.prepare(
+      `INSERT INTO local_embed_meta(key, value) VALUES ('local_cursor_curated', '5')`,
+    ).run();
+    db.prepare(
+      `INSERT INTO local_embed_meta(key, value) VALUES ('local_cursor_archive', '4')`,
+    ).run();
+
+    db.prepare(`INSERT INTO corrections (ts, what, correction, origin) VALUES (?, ?, ?, ?)`).run(
+      '2026-06-01T00:00:00Z',
+      'yarn',
+      'use merino',
+      'operator',
+    );
+    const corrId = (db.prepare(`SELECT last_insert_rowid() AS id`).get() as { id: number }).id;
+    db.prepare(
+      `INSERT INTO correction_embeddings_local (correction_id, text_sha, embedding, embedded_at) VALUES (?, ?, ?, ?)`,
+    ).run(corrId, 'sha1', Buffer.alloc(16), '2026-06-01T00:00:00Z');
+
+    const habit = insertHabit(db, {
+      statement: 'tends to bake sourdough on Sundays',
+      domain: 'creative',
+      patternKind: 'temporal',
+      status: 'soft',
+    });
+    db.prepare(
+      `INSERT INTO habit_embeddings_local (habit_id, text_sha, embedding, embedded_at) VALUES (?, ?, ?, ?)`,
+    ).run(habit.id, 'sha2', Buffer.alloc(16), '2026-06-01T00:00:00Z');
+
+    const report = await runReindexCore(db, localLlm(), { space: 'local', force: true });
+    assert.equal(report.embedded, 1);
+
+    const corrCount = (
+      db.prepare(`SELECT COUNT(*) AS c FROM correction_embeddings_local`).get() as { c: number }
+    ).c;
+    const habitCount = (
+      db.prepare(`SELECT COUNT(*) AS c FROM habit_embeddings_local`).get() as { c: number }
+    ).c;
+    const staleVec = db.prepare(`SELECT 1 FROM events_vec_local WHERE rowid = 999`).get();
+    const metaAfter = Object.fromEntries(
+      (
+        db.prepare(`SELECT key, value FROM local_embed_meta ORDER BY key`).all() as Array<{
+          key: string;
+          value: string;
+        }>
+      ).map((r) => [r.key, r.value]),
+    );
+
+    assert.equal(corrCount, 0);
+    assert.equal(habitCount, 0);
+    assert.equal(staleVec, undefined);
+    assert.equal(metaAfter.model, 'm1');
+    assert.equal(metaAfter.local_cursor_curated, '1');
+    assert.equal(metaAfter.local_cursor_archive, '1');
+
+    // Pre-047 DB lacking habit_embeddings_local must not throw on --force
+    db.exec(`DROP TABLE habit_embeddings_local`);
+    const pre047Report = await runReindexCore(db, localLlm(), { space: 'local', force: true });
+    assert.deepEqual(pre047Report.errors, []);
+    assert.equal(pre047Report.embedded, 1);
+    closeDb(db);
+  });
+});
+
+test('reindexBatteryNotice reports battery notice only for local reindex on battery without --allow-battery', () => {
+  assert.match(
+    String(reindexBatteryNotice({ space: 'local' }, () => true)),
+    /battery.*--allow-battery/i,
+  );
+  assert.equal(
+    reindexBatteryNotice({ space: 'local', allowBattery: true }, () => true),
+    null,
+  );
+  assert.equal(
+    reindexBatteryNotice({ space: 'local' }, () => false),
+    null,
+  );
+  assert.equal(
+    reindexBatteryNotice({ space: 'gemini' }, () => true),
+    null,
+  );
 });
 
 test('reindex (Gemini) writes tier partition keys and excludes superseded/retracted beliefs', async () => {

@@ -132,11 +132,14 @@ test('assertLocalModel reports mismatch after a model change', () => {
   closeDb(db);
 });
 
-test('dropAllLocalVectors also resets the local pass cursor and wrap time', () => {
+test('dropAllLocalVectors also resets the local pass cursors and wrap time', () => {
   const db = freshDb();
   writeLocalVec(db, 1, unit(0));
   const meta = db.prepare(`INSERT INTO local_embed_meta(key, value) VALUES (?, ?)`);
   meta.run('local_cursor', '9');
+  meta.run('local_cursor_curated', '12');
+  meta.run('local_cursor_archive', '7');
+  meta.run('local_battery_cursor', '15');
   meta.run('local_last_wrap_at', '123');
   meta.run('model', 'm1');
   dropAllLocalVectors(db);
@@ -145,32 +148,44 @@ test('dropAllLocalVectors also resets the local pass cursor and wrap time', () =
       key: string;
     }[]
   ).map((r) => r.key);
-  assert.deepEqual(keys, ['model'], 'model kept; cursor + wrap time cleared');
+  assert.deepEqual(keys, ['model'], 'model kept; cursors + wrap time cleared');
   const n = db.prepare(`SELECT COUNT(*) AS c FROM events_vec_local`).get() as { c: number };
   assert.equal(n.c, 0);
   closeDb(db);
 });
 
-test('dropVectors lowers local_cursor below the dropped row, never raises it', () => {
+test('dropVectors lowers local_cursor_curated, local_cursor_archive, and legacy local_cursor below the dropped row, never raises them', () => {
   const db = freshDb();
-  const set = (v: string) =>
-    db
-      .prepare(`INSERT OR REPLACE INTO local_embed_meta(key, value) VALUES ('local_cursor', ?)`)
-      .run(v);
-  const cursor = () =>
+  const set = (key: string, v: string) =>
+    db.prepare(`INSERT OR REPLACE INTO local_embed_meta(key, value) VALUES (?, ?)`).run(key, v);
+  const cursor = (key: string) =>
     (
-      db.prepare(`SELECT value FROM local_embed_meta WHERE key = 'local_cursor'`).get() as
+      db.prepare(`SELECT value FROM local_embed_meta WHERE key = ?`).get(key) as
         | { value: string }
         | undefined
     )?.value;
-  set('100');
-  dropVectors(db, 40);
-  assert.equal(cursor(), '39');
+  set('local_cursor', '100');
+  set('local_cursor_curated', '100');
+  set('local_cursor_archive', '50');
   dropVectors(db, 70);
-  assert.equal(cursor(), '39');
-  db.prepare(`DELETE FROM local_embed_meta WHERE key = 'local_cursor'`).run();
+  assert.equal(cursor('local_cursor'), '69');
+  assert.equal(cursor('local_cursor_curated'), '69');
+  assert.equal(cursor('local_cursor_archive'), '50');
+  dropVectors(db, 40);
+  assert.equal(cursor('local_cursor'), '39');
+  assert.equal(cursor('local_cursor_curated'), '39');
+  assert.equal(cursor('local_cursor_archive'), '39');
+  dropVectors(db, 90);
+  assert.equal(cursor('local_cursor'), '39');
+  assert.equal(cursor('local_cursor_curated'), '39');
+  assert.equal(cursor('local_cursor_archive'), '39');
+  db.prepare(
+    `DELETE FROM local_embed_meta WHERE key IN ('local_cursor', 'local_cursor_curated', 'local_cursor_archive')`,
+  ).run();
   dropVectors(db, 5);
-  assert.equal(cursor(), undefined);
+  assert.equal(cursor('local_cursor'), undefined);
+  assert.equal(cursor('local_cursor_curated'), undefined);
+  assert.equal(cursor('local_cursor_archive'), undefined);
   closeDb(db);
 });
 

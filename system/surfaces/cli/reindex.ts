@@ -7,8 +7,10 @@ import { allMigrations, applyMigrations } from '../../brain/memory/migrations/in
 import {
   assertLocalModel,
   contentTier,
+  curatedContentSql,
   dropAllLocalVectors,
   hasVecTierColumn,
+  isNoSuchTable,
   LOCAL_VEC_DIMS,
   liveBeliefEligibilitySql,
   localVecScaleFor,
@@ -17,6 +19,7 @@ import {
 import { quantizeToInt8Json } from '../../brain/memory/vec-quantize.ts';
 import { loadModels } from '../../kernel/config/load.ts';
 import { dbFilePath, resolveUserDataDir } from '../../lib/paths.ts';
+import { isOnBattery } from '../../lib/power-source.ts';
 import { loadEnvFile } from '../../lib/secrets/load-env.ts';
 import { withTimeout } from '../../lib/with-timeout.ts';
 
@@ -100,6 +103,12 @@ export interface ReindexOptions {
   space?: 'gemini' | 'local';
   /** Local pass only: start from content id 0 instead of the persisted cursor. */
   rescan?: boolean;
+  /** Local pass only: max rows per `embed-local` call (default 4 in embedder, 8 in CLI). */
+  embedWindow?: number;
+  /** CLI local reindex only: suppress the running-on-battery notice when true. */
+  allowBattery?: boolean;
+  /** Internal: when background embedder pauses bulk backfill on battery, cap live-incremental pass to this many rows. */
+  batteryCap?: number;
   onProgress?: (info: { processed: number; embedded: number; failed: number }) => void;
 }
 
@@ -119,6 +128,47 @@ export interface ReindexReport {
 export function reindexForceWarning(opts: ReindexOptions): string | null {
   if (!opts.force || opts.space === 'local' || (opts.ids && opts.ids.length > 0)) return null;
   return 'Warning: --force also wipes the local (offline) index; the embedder refills it in the background, which takes hours. Run `robin reindex --local` afterwards to refill it now.';
+}
+
+/**
+ * Notice printed before manual `robin reindex --local` when running on battery
+ * power without `--allow-battery`. Manual CLI reindex still proceeds (overriding
+ * the background battery guard).
+ */
+export function reindexBatteryNotice(
+  opts: ReindexOptions,
+  checkBattery: () => boolean = isOnBattery,
+): string | null {
+  if (opts.space !== 'local' || opts.allowBattery) return null;
+  if (!checkBattery()) return null;
+  return 'Notice: running local reindex on battery power — bulk embedding draws GPU power (pass --allow-battery to silence this notice).';
+}
+
+/** Parse `robin reindex` CLI argv flags into `ReindexOptions`. */
+export function parseReindexCliArgs(args: readonly string[]): ReindexOptions {
+  const flag = (prefix: string): string | undefined => {
+    const hit = args.find((a) => a.startsWith(prefix));
+    return hit?.slice(prefix.length);
+  };
+  const limitFlag = flag('--limit=');
+  const batchFlag = flag('--batch=');
+  const idsFlag = flag('--ids=');
+  const ids = idsFlag
+    ? idsFlag
+        .split(',')
+        .map((s) => Number(s.trim()))
+        .filter((n) => Number.isFinite(n))
+    : undefined;
+  const local = args.includes('--local');
+  return {
+    limit: limitFlag ? Number(limitFlag) : undefined,
+    force: args.includes('--force'),
+    space: local ? 'local' : 'gemini',
+    embedWindow: local ? CLI_LOCAL_EMBED_WINDOW : undefined,
+    allowBattery: args.includes('--allow-battery'),
+    ids,
+    batchSize: batchFlag ? Number(batchFlag) : 50,
+  };
 }
 
 /**
@@ -169,6 +219,7 @@ export async function runReindex(opts: ReindexOptions = {}): Promise<ReindexRepo
         // embedder's cursor walked past (outage, poison rows) without waiting for its wrap.
         const pass = await runReindexCore(db, dispatcher, {
           ...opts,
+          embedWindow: opts.embedWindow ?? CLI_LOCAL_EMBED_WINDOW,
           force: first && opts.force,
           rescan: first,
           limit: LOCAL_BACKFILL_BATCH,
@@ -187,7 +238,15 @@ export async function runReindex(opts: ReindexOptions = {}): Promise<ReindexRepo
       report.duration_ms = Date.now() - t0;
       return report;
     }
-    return await runReindexCore(db, dispatcher, opts, t0, report);
+    return await runReindexCore(
+      db,
+      dispatcher,
+      opts.space === 'local'
+        ? { ...opts, embedWindow: opts.embedWindow ?? CLI_LOCAL_EMBED_WINDOW }
+        : opts,
+      t0,
+      report,
+    );
   } finally {
     closeDb(db);
   }
@@ -385,9 +444,39 @@ export const LOCAL_MODEL_CHANGED_MSG =
 
 /** How often an idle local pass may rescan from id 0 to retry rows behind the cursor. */
 export const LOCAL_WRAP_INTERVAL_MS = 60 * 60_000;
-const LOCAL_EMBED_WINDOW = 64;
+/** Default max rows per `embed-local` call (keeps Ollama responsive for interactive recall). */
+export const LOCAL_EMBED_WINDOW = 4;
+/** Max rows per `embed-local` call for explicit CLI `robin reindex --local`. */
+export const CLI_LOCAL_EMBED_WINDOW = 8;
 const LOCAL_BACKFILL_BATCH = 500;
 const LOCAL_EMBED_TIMEOUT_MS = 120_000;
+
+/** Count content rows eligible for local embedding that still lack an `events_vec_local` entry. */
+export function countPendingLocal(db: RobinDb): number {
+  const denied = deniedKindSql('e.kind');
+  const notStaleBelief = liveBeliefEligibilitySql(db, 'c.id');
+  try {
+    return (
+      db
+        .prepare(
+          `SELECT COUNT(*) AS n FROM events_content c
+            WHERE NOT EXISTS (SELECT 1 FROM events_vec_local v WHERE v.rowid = c.id)
+              AND NOT EXISTS (SELECT 1 FROM events e WHERE e.content_ref = c.id AND ${denied.sql})
+              AND ${notStaleBelief}`,
+        )
+        .get(...denied.params) as { n: number }
+    ).n;
+  } catch (err) {
+    if (isNoSuchTable(err)) return 0;
+    throw err;
+  }
+}
+
+type LocalCandidate = {
+  id: number;
+  body: string | Buffer;
+  tier: 'curated' | 'archive';
+};
 
 /**
  * Local-index pass: embed content rows lacking an events_vec_local row via the
@@ -418,7 +507,17 @@ async function runLocalReindex(
   }
   if (opts.force) {
     dropAllLocalVectors(db);
-    db.exec(`DELETE FROM local_embed_meta; DELETE FROM correction_embeddings_local;`);
+    for (const table of [
+      'local_embed_meta',
+      'correction_embeddings_local',
+      'habit_embeddings_local',
+    ]) {
+      try {
+        db.exec(`DELETE FROM ${table}`);
+      } catch (err) {
+        if (!isNoSuchTable(err)) throw err;
+      }
+    }
   }
   const scale = localVecScaleFor(model);
   if (assertLocalModel(db, model, scale) === 'mismatch') {
@@ -428,12 +527,13 @@ async function runLocalReindex(
   }
   const denied = deniedKindSql('e.kind');
   const notStaleBelief = liveBeliefEligibilitySql(db, 'c.id');
+  const missingBaseWhere =
+    `NOT EXISTS (SELECT 1 FROM events_vec_local v WHERE v.rowid = c.id)` +
+    ` AND NOT EXISTS (SELECT 1 FROM events e WHERE e.content_ref = c.id AND ${denied.sql})` +
+    ` AND ${notStaleBelief}`;
   const limit = opts.limit ? Math.max(1, Math.floor(opts.limit)) : undefined;
-  const limitSql = limit ? ` LIMIT ${limit}` : '';
-  // Cursor: last attempted content id. Rows that fail every time must not be reselected
-  // first forever (they would starve the index), so each pass moves past what it tried.
-  // A pass that reached the end of the table moves it to the highest id seen, so idle
-  // ticks scan nothing but new rows.
+  const embedWindow = Math.max(1, Math.floor(opts.embedWindow ?? LOCAL_EMBED_WINDOW));
+
   const readMeta = (key: string): string | undefined =>
     (
       db.prepare(`SELECT value FROM local_embed_meta WHERE key = ?`).get(key) as
@@ -442,41 +542,164 @@ async function runLocalReindex(
     )?.value;
   const writeMeta = (key: string, value: string) =>
     db.prepare(`INSERT OR REPLACE INTO local_embed_meta(key, value) VALUES (?, ?)`).run(key, value);
-  const readCursor = (): number => Number(readMeta('local_cursor')) || 0;
-  const writeCursor = (id: number) => writeMeta('local_cursor', String(id));
-  const selectMissing = (after: number) =>
-    db
-      .prepare(
-        `SELECT c.id, c.body FROM events_content c
-          WHERE c.id > ?
-            AND NOT EXISTS (SELECT 1 FROM events_vec_local v WHERE v.rowid = c.id)
-            AND NOT EXISTS (SELECT 1 FROM events e WHERE e.content_ref = c.id AND ${denied.sql})
-            AND ${notStaleBelief}
-          ORDER BY c.id${limitSql}`,
-      )
-      .all(after, ...denied.params) as Array<{ id: number; body: string | Buffer }>;
-  // Wrap to id 0 (a full scan of events_content: hundreds of ms on a big DB,
-  // synchronous) at most once per LOCAL_WRAP_INTERVAL_MS, not on every idle tick;
-  // that wrap is when rows that failed behind the cursor are retried. `rescan`
-  // (the CLI backfill's first pass) starts from 0 outright.
-  const cursor = opts.rescan ? 0 : readCursor();
-  // Taken before the selection: a row ingested after it (another process) has a higher id.
+  const deleteMeta = (key: string) =>
+    db.prepare(`DELETE FROM local_embed_meta WHERE key = ?`).run(key);
+
+  // Taken before selection: a row ingested concurrently after this snapshot has a higher id.
   const top = (
     db.prepare(`SELECT COALESCE(MAX(id), 0) AS m FROM events_content`).get() as { m: number }
   ).m;
-  let rows = selectMissing(cursor);
-  if (rows.length === 0 && cursor > 0) {
-    const lastWrap = Number(readMeta('local_last_wrap_at')) || 0;
-    const nowMs = Date.now();
-    if (nowMs - lastWrap >= LOCAL_WRAP_INTERVAL_MS) {
-      writeMeta('local_last_wrap_at', String(nowMs));
-      rows = selectMissing(0);
+
+  let rows: LocalCandidate[];
+  let onSliceCommitted: (slice: readonly LocalCandidate[]) => void;
+  let onComplete: () => void;
+
+  if (opts.batteryCap !== undefined) {
+    // Battery live-incremental mode: embed up to `cap` newly-ingested rows per tick
+    // without advancing the tier backfill cursors past the older backlog.
+    const cap = Math.max(1, Math.floor(opts.batteryCap));
+    const prevBatteryCursor = readMeta('local_battery_cursor');
+    const enteringPause = prevBatteryCursor === undefined;
+    const batteryCursor = Number(prevBatteryCursor) || 0;
+    const rawRows = enteringPause
+      ? (
+          db
+            .prepare(
+              `SELECT c.id, c.body FROM events_content c
+                WHERE ${missingBaseWhere}
+                ORDER BY c.id DESC LIMIT ${cap}`,
+            )
+            .all(...denied.params) as Array<{ id: number; body: string | Buffer }>
+        ).reverse()
+      : (db
+          .prepare(
+            `SELECT c.id, c.body FROM events_content c
+              WHERE c.id > ? AND ${missingBaseWhere}
+              ORDER BY c.id ASC LIMIT ${cap}`,
+          )
+          .all(batteryCursor, ...denied.params) as Array<{ id: number; body: string | Buffer }>);
+    rows = rawRows.map((r) => ({ ...r, tier: 'archive' as const }));
+    const readBatteryCursor = (): number => Number(readMeta('local_battery_cursor')) || 0;
+    onSliceCommitted = (slice) => {
+      if (enteringPause) return;
+      const lastId = slice[slice.length - 1].id;
+      if (lastId > readBatteryCursor()) writeMeta('local_battery_cursor', String(lastId));
+    };
+    onComplete = () => {
+      if (enteringPause) {
+        if ((report.embedded > 0 || rows.length === 0) && top > 0) {
+          writeMeta('local_battery_cursor', String(top));
+        }
+        return;
+      }
+      if (rows.length < cap && report.failed === 0 && top > readBatteryCursor()) {
+        writeMeta('local_battery_cursor', String(top));
+      }
+    };
+  } else {
+    deleteMeta('local_battery_cursor');
+    if (opts.rescan) {
+      writeMeta('local_cursor_curated', '0');
+      writeMeta('local_cursor_archive', '0');
+      deleteMeta('local_cursor');
     }
+    const readTierCursor = (key: 'local_cursor_curated' | 'local_cursor_archive'): number => {
+      const own = readMeta(key);
+      if (own !== undefined) return Number(own) || 0;
+      return Number(readMeta('local_cursor')) || 0;
+    };
+    const curatedSql = curatedContentSql(db, 'c.id');
+    const selectMissing = (tier: 'curated' | 'archive', after: number, rowLimit?: number) => {
+      const tierSql = tier === 'curated' ? curatedSql : `NOT (${curatedSql})`;
+      const limSql = rowLimit !== undefined ? ` LIMIT ${rowLimit}` : '';
+      return db
+        .prepare(
+          `SELECT c.id, c.body FROM events_content c
+            WHERE c.id > ?
+              AND ${missingBaseWhere}
+              AND ${tierSql}
+            ORDER BY c.id${limSql}`,
+        )
+        .all(after, ...denied.params) as Array<{ id: number; body: string | Buffer }>;
+    };
+
+    const curatedCursor = opts.rescan ? 0 : readTierCursor('local_cursor_curated');
+    const archiveCursor = opts.rescan ? 0 : readTierCursor('local_cursor_archive');
+    const nowMs = Date.now();
+    const canWrap =
+      !opts.rescan &&
+      nowMs - (Number(readMeta('local_last_wrap_at')) || 0) >= LOCAL_WRAP_INTERVAL_MS;
+    let wrapped = false;
+
+    let curatedRows = selectMissing('curated', curatedCursor, limit);
+    if (curatedRows.length === 0 && curatedCursor > 0 && canWrap) {
+      wrapped = true;
+      writeMeta('local_last_wrap_at', String(nowMs));
+      curatedRows = selectMissing('curated', 0, limit);
+    }
+
+    const remaining = limit !== undefined ? Math.max(0, limit - curatedRows.length) : undefined;
+    let archiveRows: Array<{ id: number; body: string | Buffer }> = [];
+    let archiveQueried = false;
+    if (remaining === undefined || remaining > 0) {
+      archiveQueried = true;
+      archiveRows = selectMissing('archive', archiveCursor, remaining);
+      if (
+        curatedRows.length === 0 &&
+        archiveRows.length === 0 &&
+        archiveCursor > 0 &&
+        (wrapped || canWrap)
+      ) {
+        if (!wrapped) {
+          wrapped = true;
+          writeMeta('local_last_wrap_at', String(nowMs));
+        }
+        archiveRows = selectMissing('archive', 0, remaining);
+      }
+    }
+
+    rows = [
+      ...curatedRows.map((r) => ({ ...r, tier: 'curated' as const })),
+      ...archiveRows.map((r) => ({ ...r, tier: 'archive' as const })),
+    ];
+
+    onSliceCommitted = (slice) => {
+      let maxCurated: number | undefined;
+      let maxArchive: number | undefined;
+      for (const row of slice) {
+        if (row.tier === 'curated') {
+          if (maxCurated === undefined || row.id > maxCurated) maxCurated = row.id;
+        } else {
+          if (maxArchive === undefined || row.id > maxArchive) maxArchive = row.id;
+        }
+      }
+      if (maxCurated !== undefined && maxCurated > readTierCursor('local_cursor_curated')) {
+        writeMeta('local_cursor_curated', String(maxCurated));
+      }
+      if (maxArchive !== undefined && maxArchive > readTierCursor('local_cursor_archive')) {
+        writeMeta('local_cursor_archive', String(maxArchive));
+      }
+    };
+    onComplete = () => {
+      if (
+        (limit === undefined || curatedRows.length < limit) &&
+        top > readTierCursor('local_cursor_curated')
+      ) {
+        writeMeta('local_cursor_curated', String(top));
+      }
+      if (
+        archiveQueried &&
+        (remaining === undefined || archiveRows.length < remaining) &&
+        top > readTierCursor('local_cursor_archive')
+      ) {
+        writeMeta('local_cursor_archive', String(top));
+      }
+    };
   }
+
   report.total_eligible = rows.length;
-  const reachedEnd = limit === undefined || rows.length < limit;
-  for (let i = 0; i < rows.length; i += LOCAL_EMBED_WINDOW) {
-    const window = rows.slice(i, i + LOCAL_EMBED_WINDOW);
+  for (let i = 0; i < rows.length; i += embedWindow) {
+    const window = rows.slice(i, i + embedWindow);
     let vecs: number[][] = [];
     try {
       vecs = await withTimeout(
@@ -511,7 +734,6 @@ async function runLocalReindex(
         }
         valid.push({ id: row.id, vec });
       }
-      const lastId = slice[slice.length - 1].id;
       commitChunk(
         db,
         valid,
@@ -520,9 +742,9 @@ async function runLocalReindex(
         },
         report,
         (item) => item.id,
-        () => writeCursor(lastId),
+        () => onSliceCommitted(slice),
       );
-      if (c + REINDEX_WRITE_CHUNK_SIZE < window.length || i + LOCAL_EMBED_WINDOW < rows.length) {
+      if (c + REINDEX_WRITE_CHUNK_SIZE < window.length || i + embedWindow < rows.length) {
         await yieldToEventLoop();
       }
     }
@@ -532,7 +754,7 @@ async function runLocalReindex(
       failed: report.failed,
     });
   }
-  if (reachedEnd && top > readCursor()) writeCursor(top);
+  onComplete();
   report.duration_ms = Date.now() - t0;
   return report;
 }

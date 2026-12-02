@@ -56,7 +56,7 @@ ADVANCED
   import <dir>          Import NDJSON dumps from content/imported-from-<source>/
   biographer            Run a bounded entity/relation extraction pass (--limit=N, --dry-run)
   reindex --force       Rebuild the vector index (repair; normal backfill is automatic)
-  reindex --local       Backfill the local (offline) embedding index [--limit=N] [--force to rebuild]
+  reindex --local       Backfill the local (offline) embedding index [--limit=N] [--force to rebuild] [--allow-battery]
   alerts [--all]        List open health alerts (--all includes resolved/acked history)
   alerts ack <id>       Acknowledge an alert by id
   accounts [use <name>] Claude credential status; pin one for manual rotation
@@ -754,29 +754,23 @@ async function main(): Promise<void> {
     }
 
     case 'reindex': {
-      const { runReindex, printReindexHuman, reindexForceWarning } = await import('./reindex.ts');
-      const limitFlag = extractFlag(args, '--limit=');
-      const batchFlag = extractFlag(args, '--batch=');
-      const idsFlag = extractFlag(args, '--ids=');
-      const ids = idsFlag
-        ? idsFlag
-            .split(',')
-            .map((s) => Number(s.trim()))
-            .filter((n) => Number.isFinite(n))
-        : undefined;
-      const local = args.includes('--local');
+      const {
+        parseReindexCliArgs,
+        runReindex,
+        printReindexHuman,
+        reindexBatteryNotice,
+        reindexForceWarning,
+      } = await import('./reindex.ts');
       const reindexOpts: import('./reindex.ts').ReindexOptions = {
-        limit: limitFlag ? Number(limitFlag) : undefined,
-        force: args.includes('--force'),
-        space: local ? 'local' : 'gemini',
-        ids,
-        batchSize: batchFlag ? Number(batchFlag) : 50,
+        ...parseReindexCliArgs(args),
         onProgress: ({ processed, embedded, failed }) => {
           process.stderr.write(`  ${processed} processed (${embedded} ok, ${failed} fail)\n`);
         },
       };
       const forceWarning = reindexForceWarning(reindexOpts);
       if (forceWarning) console.error(forceWarning);
+      const batteryNotice = reindexBatteryNotice(reindexOpts);
+      if (batteryNotice) console.error(batteryNotice);
       const report = await runReindex(reindexOpts);
       if (args.includes('--json')) {
         console.log(JSON.stringify(report, null, 2));

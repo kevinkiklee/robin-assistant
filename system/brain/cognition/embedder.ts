@@ -1,5 +1,8 @@
 import type { NetworkMode } from '../../kernel/config/schema.ts';
+import { isOnBattery } from '../../lib/power-source.ts';
 import {
+  countPendingLocal,
+  LOCAL_EMBED_WINDOW,
   LOCAL_MODEL_CHANGED_MSG,
   localEmbedRole,
   type ReindexReport,
@@ -8,6 +11,7 @@ import {
 import type { LLMDispatcher } from '../llm/dispatcher.ts';
 import { embedPendingCorrections } from '../memory/correction-recall.ts';
 import type { RobinDb } from '../memory/db.ts';
+import { isNoSuchTable } from '../memory/vec-local.ts';
 import { embedPendingHabitsLocal } from './behavior/habit-recall.ts';
 
 /**
@@ -37,14 +41,35 @@ export interface EmbedderResult {
   gemini_skipped_offline: boolean;
   /** True when the local pass ran this tick (an embed-local role is configured). */
   local_pass?: boolean;
+  /** True when on battery with >50 pending local rows (bulk backfill paused; capped <=10 new rows). */
+  local_battery_paused?: boolean;
+  /** Total eligible pending local rows observed when battery pause engaged. */
+  local_pending?: number;
 }
 
 export interface EmbedderOptions {
   /** policies.yaml network.mode; anything but 'online' skips the Gemini pass. Default 'online'. */
   networkMode?: NetworkMode;
+  /** Override battery check for testing (default: `isOnBattery` from `lib/power-source`). */
+  isOnBattery?: () => boolean;
 }
 
 export const EMBEDDER_BATCH = 200;
+export const EMBEDDER_LOCAL_WINDOW = LOCAL_EMBED_WINDOW;
+export const BATTERY_PENDING_THRESHOLD = 50;
+export const BATTERY_LIVE_CAP = 10;
+
+function hasBatteryPauseCursor(db: RobinDb): boolean {
+  try {
+    return (
+      db.prepare(`SELECT 1 FROM local_embed_meta WHERE key = 'local_battery_cursor'`).get() !==
+      undefined
+    );
+  } catch (err) {
+    if (isNoSuchTable(err)) return false;
+    throw err;
+  }
+}
 
 export async function runEmbedder(
   db: RobinDb,
@@ -135,10 +160,27 @@ export async function runEmbedder(
   // correction + habit caches) so offline/local recall stays fresh. Never throws.
   let localEmbedded = 0;
   let localFailed = 0;
+  let localBatteryPaused = false;
+  let localPending: number | undefined;
   let message: string | undefined = geminiError;
   if (hasLocal) {
     try {
-      const local = await runReindexCore(db, llm, { limit: batch, space: 'local' });
+      const onBattery = (opts.isOnBattery ?? isOnBattery)();
+      let batteryCap: number | undefined;
+      if (onBattery) {
+        const pending = countPendingLocal(db);
+        if (pending > BATTERY_PENDING_THRESHOLD || (pending > 0 && hasBatteryPauseCursor(db))) {
+          batteryCap = Math.min(batch, BATTERY_LIVE_CAP);
+          localBatteryPaused = true;
+          localPending = pending;
+        }
+      }
+      const local = await runReindexCore(db, llm, {
+        limit: batch,
+        space: 'local',
+        embedWindow: EMBEDDER_LOCAL_WINDOW,
+        ...(batteryCap !== undefined ? { batteryCap } : {}),
+      });
       localEmbedded = local.embedded;
       localFailed = local.failed;
       const localMsg = local.errors.includes(LOCAL_MODEL_CHANGED_MSG)
@@ -166,6 +208,8 @@ export async function runEmbedder(
   return {
     status: geminiError ? 'skipped' : 'ok',
     local_pass: hasLocal,
+    ...(hasLocal ? { local_battery_paused: localBatteryPaused } : {}),
+    ...(localPending !== undefined ? { local_pending: localPending } : {}),
     embedded: report.embedded,
     failed: report.failed,
     total_eligible: report.total_eligible,
@@ -179,8 +223,11 @@ export async function runEmbedder(
 
 /** Re-warn about "off-network and no embed-local role" at most this often. */
 export const OFFLINE_NO_LOCAL_WARN_MS = 60 * 60_000;
+/** Re-log info about battery-paused bulk backfill at most this often. */
+export const BATTERY_PAUSE_INFO_MS = 60 * 60_000;
 
 export interface EmbedderWarning {
+  level?: 'warn' | 'info';
   fields: Record<string, unknown>;
   msg: string;
 }
@@ -194,7 +241,7 @@ export interface EmbedderWarning {
  */
 export function embedderWarnings(
   r: EmbedderResult,
-  throttle: { offlineNoLocalAt?: number },
+  throttle: { offlineNoLocalAt?: number; batteryPausedAt?: number },
   now: number = Date.now(),
 ): EmbedderWarning[] {
   const out: EmbedderWarning[] = [];
@@ -239,6 +286,20 @@ export function embedderWarnings(
       fields: { embedded: r.embedded, failed: r.failed, eligible: r.total_eligible },
       msg: 'embedder: some rows failed to embed',
     });
+  }
+  if (r.local_battery_paused && !r.message) {
+    const last = throttle.batteryPausedAt;
+    if (last === undefined || now - last >= BATTERY_PAUSE_INFO_MS) {
+      throttle.batteryPausedAt = now;
+      out.push({
+        level: 'info',
+        fields: {
+          local_pending: r.local_pending,
+          local_embedded: r.local_embedded,
+        },
+        msg: 'embedder: on battery power — bulk local backfill paused (>50 pending; capping to <=10 new rows/tick, logged hourly)',
+      });
+    }
   }
   return out;
 }

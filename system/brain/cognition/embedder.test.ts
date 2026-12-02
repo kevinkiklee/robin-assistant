@@ -10,6 +10,8 @@ import { EMBED_MAX_CHARS } from '../memory/embed-content.ts';
 import { allMigrations, applyMigrations } from '../memory/migrations/index.ts';
 import { insertHabit } from './behavior/habits-store.ts';
 import {
+  BATTERY_PAUSE_INFO_MS,
+  EMBEDDER_LOCAL_WINDOW,
   type EmbedderResult,
   embedderWarnings,
   OFFLINE_NO_LOCAL_WARN_MS,
@@ -467,5 +469,138 @@ describe('embedderWarnings', () => {
     assert.equal(msgs.length, 2);
     assert.match(msgs[0], /local pass had problems/);
     assert.match(msgs[1], /some rows failed/);
+  });
+
+  it('battery pause emits an info notice once per hour, not every tick', () => {
+    const r: EmbedderResult = {
+      ...base,
+      local_pass: true,
+      local_battery_paused: true,
+      local_pending: 120,
+      local_embedded: 10,
+    };
+    const throttle: { offlineNoLocalAt?: number; batteryPausedAt?: number } = {};
+    const t0 = Date.parse('2030-04-01T08:00:00Z');
+    const emitted: Array<{ level?: string; msg: string }> = [];
+    for (let min = 0; min < 60; min++) {
+      emitted.push(...embedderWarnings(r, throttle, t0 + min * 60_000));
+    }
+    assert.equal(emitted.length, 1);
+    assert.equal(emitted[0].level, 'info');
+    assert.match(emitted[0].msg, /battery/i);
+
+    const afterHour = embedderWarnings(r, throttle, t0 + BATTERY_PAUSE_INFO_MS);
+    assert.equal(afterHour.length, 1);
+    assert.equal(afterHour[0].level, 'info');
+  });
+});
+
+describe('embedder micro-batching and battery guard', () => {
+  it('local pass uses EMBEDDER_LOCAL_WINDOW = 4 per embed-local call', async () => {
+    const db = freshDb();
+    const ins = db.prepare(`INSERT INTO events_content (ts, body) VALUES (?, ?)`);
+    for (let i = 0; i < 10; i++) ins.run('2026-06-01T00:00:00Z', `loaf-${i}`);
+    const seen: string[][] = [];
+    const llm = new LLMDispatcher();
+    llm.register('l', localProvider('local-model-a', seen));
+    llm.assign('embed-local', 'l');
+
+    assert.equal(EMBEDDER_LOCAL_WINDOW, 4);
+    const r = await runEmbedder(db, llm, 200, {
+      networkMode: 'local-only',
+      isOnBattery: () => false,
+    });
+    assert.equal(r.local_embedded, 10);
+    assert.deepEqual(
+      seen.map((b) => b.length),
+      [4, 4, 2],
+    );
+    closeDb(db);
+  });
+
+  it('on battery with >50 pending local rows, caps batch to <=10 most recent rows and pauses bulk backfill until AC', async () => {
+    const db = freshDb();
+    const ins = db.prepare(`INSERT INTO events_content (ts, body) VALUES (?, ?)`);
+    db.transaction(() => {
+      for (let i = 1; i <= 60; i++) ins.run('2026-06-01T00:00:00Z', `backlog-${i}`);
+    })();
+
+    const seen: string[][] = [];
+    const llm = new LLMDispatcher();
+    llm.register('l', localProvider('local-model-a', seen));
+    llm.assign('embed-local', 'l');
+
+    let onBattery = true;
+    const t1 = await runEmbedder(db, llm, 200, {
+      networkMode: 'local-only',
+      isOnBattery: () => onBattery,
+    });
+    assert.equal(t1.local_embedded, 10);
+    assert.equal(t1.local_battery_paused, true);
+    assert.equal(t1.local_pending, 60);
+    assert.ok(
+      seen.every((b) => b.length <= 4),
+      `micro-batches on battery must still honor window<=4, got ${JSON.stringify(seen.map((b) => b.length))}`,
+    );
+    const embeddedIds1 = (
+      db.prepare(`SELECT rowid FROM events_vec_local ORDER BY rowid`).all() as Array<{
+        rowid: number;
+      }>
+    ).map((r) => r.rowid);
+    assert.deepEqual(
+      embeddedIds1,
+      [51, 52, 53, 54, 55, 56, 57, 58, 59, 60],
+      'must embed the 10 most recent rows first',
+    );
+
+    // Second tick still on battery with no new rows: bulk backfill remains paused (0 embedded)
+    seen.length = 0;
+    const t2 = await runEmbedder(db, llm, 200, {
+      networkMode: 'local-only',
+      isOnBattery: () => onBattery,
+    });
+    assert.equal(t2.local_embedded, 0);
+    assert.equal(t2.local_battery_paused, true);
+    assert.equal(localCount(db), 10);
+
+    // Newly-ingested rows while on battery still embed (up to 10/tick)
+    for (let i = 61; i <= 63; i++) ins.run('2026-06-01T00:01:00Z', `fresh-${i}`);
+    const t3 = await runEmbedder(db, llm, 200, {
+      networkMode: 'local-only',
+      isOnBattery: () => onBattery,
+    });
+    assert.equal(t3.local_embedded, 3);
+    assert.equal(t3.local_battery_paused, true);
+    assert.equal(localCount(db), 13);
+
+    // Back on AC power: bulk backfill resumes and embeds remaining 50 rows
+    onBattery = false;
+    const t4 = await runEmbedder(db, llm, 200, {
+      networkMode: 'local-only',
+      isOnBattery: () => onBattery,
+    });
+    assert.equal(t4.local_embedded, 50);
+    assert.equal(t4.local_battery_paused, false);
+    assert.equal(localCount(db), 63);
+    closeDb(db);
+  });
+
+  it('on battery with <=50 pending local rows embeds normally without pausing', async () => {
+    const db = freshDb();
+    const ins = db.prepare(`INSERT INTO events_content (ts, body) VALUES (?, ?)`);
+    for (let i = 1; i <= 12; i++) ins.run('2026-06-01T00:00:00Z', `small-${i}`);
+
+    const llm = new LLMDispatcher();
+    llm.register('l', localProvider());
+    llm.assign('embed-local', 'l');
+
+    const r = await runEmbedder(db, llm, 200, {
+      networkMode: 'local-only',
+      isOnBattery: () => true,
+    });
+    assert.equal(r.local_embedded, 12);
+    assert.equal(r.local_battery_paused ?? false, false);
+    assert.equal(localCount(db), 12);
+    closeDb(db);
   });
 });

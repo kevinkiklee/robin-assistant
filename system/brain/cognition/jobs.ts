@@ -429,14 +429,16 @@ export function registerCognitionJobs(
   // nothing in the log to notice. Only non-ok runs and partial failures are
   // logged; a healthy idle tick stays quiet so this stays a 1-line-per-minute
   // job at worst.
-  const embedderWarnThrottle: { offlineNoLocalAt?: number } = {}; // per daemon process
+  const embedderWarnThrottle: { offlineNoLocalAt?: number; batteryPausedAt?: number } = {}; // per daemon process
   daemon.registerHandler('embedder.run', async () => {
     const llm = getLLM() ?? null;
     const r = await runEmbedder(db, llm, undefined, {
       networkMode: loadPolicies(resolveUserDataDir()).network.mode,
     });
     for (const w of embedderWarnings(r, embedderWarnThrottle)) {
-      createLogger({ module: 'job:embedder' }).warn(w.fields, w.msg);
+      const log = createLogger({ module: 'job:embedder' });
+      if (w.level === 'info') log.info(w.fields, w.msg);
+      else log.warn(w.fields, w.msg);
     }
   });
   daemon.registerHandler('ingest-docs.run', () => {

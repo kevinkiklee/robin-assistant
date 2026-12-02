@@ -75,6 +75,17 @@ export function liveBeliefEligibilitySql(db: RobinDb, contentIdExpr: string): st
 }
 
 /**
+ * SQL predicate matching curated (`tier = 1`) content rows: live non-retracted
+ * `belief_heads.content_ref` OR owned by `knowledge.doc` / `knowledge.doc.section`.
+ * Mirrors `contentTier()` and degrades on pre-047 schemas lacking `belief_heads`.
+ */
+export function curatedContentSql(db: RobinDb, contentIdExpr: string): string {
+  const docSql = `EXISTS (SELECT 1 FROM events ek WHERE ek.content_ref = ${contentIdExpr} AND ek.kind IN ('knowledge.doc', 'knowledge.doc.section'))`;
+  if (!hasTable(db, 'belief_heads')) return docSql;
+  return `(EXISTS (SELECT 1 FROM belief_heads bh WHERE bh.content_ref = ${contentIdExpr} AND bh.retracted = 0) OR ${docSql})`;
+}
+
+/**
  * Partition tier for a content row: `1n` if it is a live non-retracted
  * `belief_heads.content_ref` OR owned by `knowledge.doc` / `knowledge.doc.section`,
  * else `2n` (session transcripts, other events, stale beliefs, orphans).
@@ -182,16 +193,18 @@ export interface DropVectorsOptions {
 }
 
 /**
- * The local pass only looks at ids above its cursor between hourly wraps, so a
- * row that lost its vector below the cursor would wait for the next wrap. Pull
- * the cursor back to just before it (only when a cursor row exists).
+ * The local pass only looks at ids above its tier cursors between hourly wraps, so
+ * a row that lost its vector below a cursor would wait for the next wrap. Pull
+ * existing tier cursors (and legacy `local_cursor`) back to just before it.
  */
 function rewindLocalCursor(db: RobinDb, contentId: number): void {
+  const target = contentId - 1;
   try {
     db.prepare(
       `UPDATE local_embed_meta SET value = ?
-        WHERE key = 'local_cursor' AND CAST(value AS INTEGER) > ?`,
-    ).run(String(contentId - 1), contentId - 1);
+        WHERE key IN ('local_cursor', 'local_cursor_curated', 'local_cursor_archive')
+          AND CAST(value AS INTEGER) > ?`,
+    ).run(String(target), target);
   } catch (err) {
     if (!isNoSuchTable(err)) throw err;
   }
@@ -225,13 +238,13 @@ export function dropVectors(db: RobinDb, contentId: number, opts: DropVectorsOpt
 
 /**
  * Bulk equivalent for the local index (reindex --force, model change). Also resets
- * the local pass's cursor, so the refill starts from the first row instead of
- * waiting for its hourly wrap.
+ * the local pass's cursors and wrap state, so the refill starts from the first row
+ * instead of waiting for its hourly wrap.
  */
 export function dropAllLocalVectors(db: RobinDb): void {
   for (const sql of [
     `DELETE FROM events_vec_local`,
-    `DELETE FROM local_embed_meta WHERE key IN ('local_cursor', 'local_last_wrap_at')`,
+    `DELETE FROM local_embed_meta WHERE key IN ('local_cursor', 'local_cursor_curated', 'local_cursor_archive', 'local_battery_cursor', 'local_last_wrap_at')`,
   ]) {
     try {
       db.exec(sql);
