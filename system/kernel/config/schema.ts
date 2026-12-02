@@ -288,6 +288,14 @@ export const actionsPolicySchema = z.object({
   notifyOnApproval: z.boolean().default(true),
 });
 
+// Auto-recall locality policy. `preferLocal` routes recall embedding queries to
+// `embed-local` (with cloud fallback on failure); `autoPreferLocal` enables the
+// Approach-B automatic fallback via config alone when needed.
+export const recallPolicySchema = z.object({
+  preferLocal: z.boolean().default(false),
+  autoPreferLocal: z.boolean().optional(),
+});
+
 export const policiesSchema = z
   .object({
     power: powerSchema.optional(),
@@ -306,6 +314,7 @@ export const policiesSchema = z
     followups: followupsPolicySchema.optional(),
     checkIn: checkInPolicySchema.optional(),
     actions: actionsPolicySchema.optional(),
+    recall: recallPolicySchema.optional(),
   })
   .transform((data) => ({
     power: powerSchema.parse(data.power ?? {}),
@@ -324,6 +333,7 @@ export const policiesSchema = z
     followups: followupsPolicySchema.parse(data.followups ?? {}),
     checkIn: checkInPolicySchema.parse(data.checkIn ?? {}),
     actions: actionsPolicySchema.parse(data.actions ?? {}),
+    recall: recallPolicySchema.parse(data.recall ?? {}),
   }));
 
 export type Policies = z.infer<typeof policiesSchema>;
@@ -343,9 +353,11 @@ export const providerBaseSchema = z.object({
   locality: z.enum(['local', 'cloud']).optional(),
   // Optional Ollama tuning. numCtx caps the context window (smaller = less KV-cache
   // memory + faster) — extraction/summary chunks are small, so the model's default
-  // 256K context just wastes ~10GB of unified memory. think toggles qwen3.x thinking
-  // mode; false skips the reasoning phase for big speed wins on structured tasks.
+  // 256K context just wastes ~10GB of unified memory. embedNumCtx caps /api/embed's
+  // num_ctx separately (defaulting to 4096 in OllamaProvider). think toggles qwen3.x
+  // thinking mode; false skips the reasoning phase for big speed wins on structured tasks.
   numCtx: z.number().int().positive().optional(),
+  embedNumCtx: z.number().int().positive().optional(),
   think: z.boolean().optional(),
   // Cloud-provider tuning. maxTokens bounds output (prevents runaway cost/generation —
   // load-bearing for cloud where output is billed). embedModel/embedDims are used by

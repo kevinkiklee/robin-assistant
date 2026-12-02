@@ -27,6 +27,7 @@ function providerKey(role: string, cfg: ProviderBaseConfig): string {
   if (cfg.embedDims !== undefined) parts.push(`dims=${cfg.embedDims}`);
   if (cfg.maxTokens !== undefined) parts.push(`maxTokens=${cfg.maxTokens}`);
   if (cfg.numCtx !== undefined) parts.push(`numCtx=${cfg.numCtx}`);
+  if (cfg.embedNumCtx !== undefined) parts.push(`embedNumCtx=${cfg.embedNumCtx}`);
   if (cfg.think !== undefined) parts.push(`think=${cfg.think}`);
   if (cfg.apiKeyEnv) parts.push(`key=${cfg.apiKeyEnv}`);
   return parts.join(':');

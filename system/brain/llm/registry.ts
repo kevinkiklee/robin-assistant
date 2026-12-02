@@ -111,6 +111,7 @@ const BUILTIN_PROVIDERS: readonly ProviderRegistration[] = [
         embedModel: cfg.embedModel ?? cfg.model,
         embedDims: cfg.embedDims,
         numCtx: cfg.numCtx,
+        embedNumCtx: cfg.embedNumCtx,
         think: cfg.think,
       });
     },

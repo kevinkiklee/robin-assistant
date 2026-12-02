@@ -2,7 +2,11 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { z } from 'zod';
 import { startMockServer } from './_test-server.ts';
-import { OllamaProvider, QWEN3_EMBED_QUERY_PREFIX } from './ollama.ts';
+import {
+  DEFAULT_OLLAMA_EMBED_NUM_CTX,
+  OllamaProvider,
+  QWEN3_EMBED_QUERY_PREFIX,
+} from './ollama.ts';
 import { zodToCleanJsonSchema } from './schema-util.ts';
 
 test('ollama: invoke returns text + usage from mock /api/chat', async () => {
@@ -43,18 +47,57 @@ test('ollama: embed posts to /api/embed with input array and dimensions', async 
   ]);
   assert.equal(received.length, 1);
   assert.equal(received[0].path, '/api/embed');
-  assert.deepEqual(received[0].body, { model: 'e', input: ['one', 'two'], dimensions: 1024 });
+  assert.deepEqual(received[0].body, {
+    model: 'e',
+    input: ['one', 'two'],
+    dimensions: 1024,
+    options: { num_ctx: 4096 },
+  });
   server.close();
 });
 
-test('ollama: embed omits dimensions when embedDims is unset', async () => {
+test('ollama: embed omits dimensions when embedDims is unset and defaults num_ctx to 4096', async () => {
+  assert.equal(DEFAULT_OLLAMA_EMBED_NUM_CTX, 4096);
   const { url, server, received } = await startMockServer([
     { method: 'POST', path: '/api/embed', body: { embeddings: [[1, 0]] } },
   ]);
   const p = new OllamaProvider({ baseUrl: url, chatModel: 'm', embedModel: 'e' });
   await p.embed('one');
-  assert.deepEqual(received[0].body, { model: 'e', input: ['one'] });
+  assert.deepEqual(received[0].body, {
+    model: 'e',
+    input: ['one'],
+    options: { num_ctx: 4096 },
+  });
   server.close();
+});
+
+test('ollama: embed respects explicit embedNumCtx and falls back to numCtx before default', async () => {
+  const { url, server, received } = await startMockServer([
+    { method: 'POST', path: '/api/embed', body: { embeddings: [[1, 0]] } },
+    { method: 'POST', path: '/api/embed', body: { embeddings: [[1, 0]] } },
+  ]);
+  try {
+    const withNumCtx = new OllamaProvider({
+      baseUrl: url,
+      chatModel: 'm',
+      embedModel: 'e',
+      numCtx: 8192,
+    });
+    await withNumCtx.embed('one');
+    assert.deepEqual((received[0].body as { options?: unknown }).options, { num_ctx: 8192 });
+
+    const withEmbedNumCtx = new OllamaProvider({
+      baseUrl: url,
+      chatModel: 'm',
+      embedModel: 'e',
+      numCtx: 8192,
+      embedNumCtx: 2048,
+    });
+    await withEmbedNumCtx.embed('two');
+    assert.deepEqual((received[1].body as { options?: unknown }).options, { num_ctx: 2048 });
+  } finally {
+    server.close();
+  }
 });
 
 test('ollama: query kind prepends the qwen3 instruction, document kind does not', async () => {

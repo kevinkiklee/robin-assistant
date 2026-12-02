@@ -14,6 +14,9 @@ import type {
 export const QWEN3_EMBED_QUERY_PREFIX =
   'Instruct: Given a question, retrieve personal memory notes that answer it\nQuery: ';
 
+/** Default `num_ctx` sent to `/api/embed` so Ollama doesn't allocate a huge default KV/buffer. */
+export const DEFAULT_OLLAMA_EMBED_NUM_CTX = 4096;
+
 export interface OllamaProviderConfig {
   baseUrl?: string;
   chatModel: string;
@@ -24,6 +27,8 @@ export interface OllamaProviderConfig {
   meta?: Partial<ProviderMeta>;
   /** Cap the context window (Ollama `num_ctx`). Omit to use the model default. */
   numCtx?: number;
+  /** Cap `/api/embed` context window (`options.num_ctx`). Defaults to `numCtx` or 4096. */
+  embedNumCtx?: number;
   /** Toggle qwen3.x thinking mode (Ollama `think`). false = skip reasoning phase. */
   think?: boolean;
 }
@@ -39,6 +44,7 @@ export class OllamaProvider implements LLMProvider {
   private embedModel?: string;
   private embedDims?: number;
   private numCtx?: number;
+  private embedNumCtx: number;
   private think?: boolean;
 
   /** The embedding model tag (used to detect a local-index model change). */
@@ -52,6 +58,7 @@ export class OllamaProvider implements LLMProvider {
     this.embedModel = cfg.embedModel;
     this.embedDims = cfg.embedDims;
     this.numCtx = cfg.numCtx;
+    this.embedNumCtx = cfg.embedNumCtx ?? cfg.numCtx ?? DEFAULT_OLLAMA_EMBED_NUM_CTX;
     this.think = cfg.think;
     this.capabilities = new Set(
       cfg.capabilities ?? ['classify', 'summarize', 'reasoning', 'agentic', 'embed', 'embed-local'],
@@ -127,7 +134,11 @@ export class OllamaProvider implements LLMProvider {
             : String(raw);
       return prefix + s;
     });
-    const body: Record<string, unknown> = { model: this.embedModel, input };
+    const body: Record<string, unknown> = {
+      model: this.embedModel,
+      input,
+      options: { num_ctx: this.embedNumCtx },
+    };
     if (this.embedDims !== undefined) body.dimensions = this.embedDims;
     const res = await fetch(`${this.baseUrl}/api/embed`, {
       method: 'POST',

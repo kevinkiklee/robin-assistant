@@ -629,3 +629,45 @@ test('buildDispatcher: rejects invalid ROBIN_LLM_DAILY_USD_CAP in strict mode an
   );
   assert.equal(dZero.getDailyCostCapUsd(), 0);
 });
+
+test('buildDispatcher: includes embedNumCtx in providerKey and passes it to OllamaProvider', async () => {
+  const { url, server, received } = await startMockServer([
+    { method: 'POST', path: '/api/embed', body: { embeddings: [[1, 0]] } },
+    { method: 'POST', path: '/api/embed', body: { embeddings: [[0, 1]] } },
+  ]);
+  try {
+    const d = buildDispatcherFromConfig(
+      {
+        roles: {
+          embed: {
+            provider: 'ollama',
+            model: 'qwen3-embedding:0.6b',
+            baseUrl: url,
+          },
+          'embed-local': {
+            provider: 'ollama',
+            model: 'qwen3-embedding:0.6b',
+            baseUrl: url,
+            embedNumCtx: 2048,
+          },
+        },
+      },
+      { env: {} },
+    );
+
+    const pDefault = d.getProvider('embed');
+    const pCustom = d.getProvider('embed-local');
+    assert.notStrictEqual(
+      pDefault,
+      pCustom,
+      'different embedNumCtx values must produce distinct provider instances',
+    );
+
+    await d.embed('embed', 'first');
+    await d.embed('embed-local', 'second');
+    assert.deepEqual((received[0].body as { options?: unknown }).options, { num_ctx: 4096 });
+    assert.deepEqual((received[1].body as { options?: unknown }).options, { num_ctx: 2048 });
+  } finally {
+    server.close();
+  }
+});

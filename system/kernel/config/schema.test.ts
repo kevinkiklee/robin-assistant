@@ -161,3 +161,32 @@ test('policiesSchema: actions.approvalTtlHours must be in (0, 168]', () => {
     168,
   );
 });
+
+test('policiesSchema: recall defaults preferLocal=false and accepts overrides', () => {
+  const defaults = policiesSchema.parse({});
+  assert.deepEqual(defaults.recall, { preferLocal: false });
+
+  const prefer = policiesSchema.parse({ recall: { preferLocal: true } });
+  assert.equal(prefer.recall.preferLocal, true);
+  assert.equal(prefer.recall.autoPreferLocal, undefined);
+
+  const auto = policiesSchema.parse({ recall: { preferLocal: true, autoPreferLocal: false } });
+  assert.deepEqual(auto.recall, { preferLocal: true, autoPreferLocal: false });
+
+  assert.throws(() => policiesSchema.parse({ recall: { preferLocal: 'yes' } }));
+});
+
+test('modelsSchema: accepts positive integer embedNumCtx and rejects invalid values', () => {
+  const m = modelsSchema.parse({
+    roles: {
+      'embed-local': { provider: 'ollama', model: 'qwen3-embedding:0.6b', embedNumCtx: 2048 },
+    },
+  });
+  assert.equal(m.roles['embed-local']?.embedNumCtx, 2048);
+  assert.throws(() =>
+    modelsSchema.parse({ roles: { 'embed-local': { provider: 'ollama', embedNumCtx: 0 } } }),
+  );
+  assert.throws(() =>
+    modelsSchema.parse({ roles: { 'embed-local': { provider: 'ollama', embedNumCtx: 1.5 } } }),
+  );
+});
