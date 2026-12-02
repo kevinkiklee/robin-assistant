@@ -8,6 +8,7 @@ import {
 import type { LLMDispatcher } from '../llm/dispatcher.ts';
 import { embedPendingCorrections } from '../memory/correction-recall.ts';
 import type { RobinDb } from '../memory/db.ts';
+import { embedPendingHabitsLocal } from './behavior/habit-recall.ts';
 
 /**
  * Cognition job: pick up events_content rows whose embedding is NULL and embed them
@@ -131,7 +132,7 @@ export async function runEmbedder(
   }
 
   // Local pass: independent of Gemini state; fills events_vec_local (and the local
-  // correction cache) so offline recall stays fresh. Never throws.
+  // correction + habit caches) so offline/local recall stays fresh. Never throws.
   let localEmbedded = 0;
   let localFailed = 0;
   let message: string | undefined = geminiError;
@@ -149,6 +150,11 @@ export async function runEmbedder(
       if (!localMsg) {
         try {
           await embedPendingCorrections(db, llm, { space: 'local' });
+        } catch {
+          // best-effort, rows stay pending
+        }
+        try {
+          await embedPendingHabitsLocal(db, llm);
         } catch {
           // best-effort, rows stay pending
         }

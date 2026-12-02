@@ -311,9 +311,9 @@ export function executeAutoSlices(db: RobinDb, params: AutoSlicesParams): AutoSl
   }
 
   let habits: HabitInjection[] = [];
-  if (params.injectHabits && params.hasLlm && params.queryEmbedding?.space === 'gemini') {
+  if (params.injectHabits && params.hasLlm && params.queryEmbedding) {
     try {
-      habits = selectHabitInjections(db, params.queryEmbedding.vec, { cap: HABIT_INJECT_CAP });
+      habits = selectHabitInjections(db, params.queryEmbedding, { cap: HABIT_INJECT_CAP });
     } catch {
       habits = [];
     }
@@ -547,11 +547,10 @@ export async function composeAutoRecall(input: AutoRecallInput): Promise<string 
   }
 
   // ── Habit hints (design §9, Goal A) — a SEPARATE, softer-labeled slice with its own
-  // small budget. Ranked by cosine of the SHARED turn-query embedding against habit
-  // embeddings; sensitive domains held to a stricter floor (in habit-recall.ts). Runs only
-  // when injectHabits is on AND an embedded habit exists. Habit vectors are Gemini-space,
-  // so a local query vector skips the slice (never scored against them). Best-effort: any
-  // failure leaves the factual block untouched.
+  // small budget. Ranked by cosine of the SHARED turn-query embedding against each space's
+  // habit embeddings (`habits.embedding` for Gemini, `habit_embeddings_local` for local —
+  // never mixed); sensitive domains held to a stricter floor (in habit-recall.ts). Runs
+  // only when injectHabits is on. Best-effort: any failure leaves the factual block untouched.
   const habitLines: string[] = [];
   for (const hint of slices.habits) {
     const key = `habit:${hint.habitId}`;

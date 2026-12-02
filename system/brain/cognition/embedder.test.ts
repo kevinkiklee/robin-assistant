@@ -8,6 +8,7 @@ import type { LLMProvider } from '../llm/types.ts';
 import { closeDb, openDb } from '../memory/db.ts';
 import { EMBED_MAX_CHARS } from '../memory/embed-content.ts';
 import { allMigrations, applyMigrations } from '../memory/migrations/index.ts';
+import { insertHabit } from './behavior/habits-store.ts';
 import {
   type EmbedderResult,
   embedderWarnings,
@@ -240,6 +241,78 @@ describe('embedder local pass', () => {
     const r = await runEmbedder(db, llm);
     assert.equal(r.local_embedded, 0);
     assert.equal(localCount(db), 0);
+    closeDb(db);
+  });
+
+  it('local pass embeds pending soft and graduated habits into habit_embeddings_local', async () => {
+    const db = freshDb();
+    const soft = insertHabit(db, {
+      statement: 'tends to bake sourdough on Sundays',
+      domain: 'creative',
+      patternKind: 'temporal',
+      status: 'soft',
+    });
+    const grad = insertHabit(db, {
+      statement: 'prefers wool yarn for winter sweaters',
+      domain: 'preferences',
+      patternKind: 'preference',
+      status: 'graduated',
+    });
+    const ret = insertHabit(db, {
+      statement: 'retired habit pattern',
+      domain: 'creative',
+      patternKind: 'temporal',
+      status: 'retired',
+    });
+
+    const seen: string[][] = [];
+    const llm = new LLMDispatcher();
+    llm.register('l', localProvider('local-model-a', seen));
+    llm.assign('embed-local', 'l');
+
+    const r1 = await runEmbedder(db, llm, 200, { networkMode: 'local-only' });
+    assert.equal(r1.status, 'ok');
+    assert.equal(r1.local_pass, true);
+
+    const rows = db
+      .prepare(`SELECT habit_id FROM habit_embeddings_local ORDER BY habit_id`)
+      .all() as Array<{ habit_id: number }>;
+    assert.deepEqual(
+      rows.map((row) => row.habit_id),
+      [soft.id, grad.id],
+    );
+    assert.equal(
+      db.prepare(`SELECT 1 FROM habit_embeddings_local WHERE habit_id = ?`).get(ret.id),
+      undefined,
+    );
+
+    // Second tick with unchanged habits skips re-embedding them.
+    seen.length = 0;
+    await runEmbedder(db, llm, 200, { networkMode: 'local-only' });
+    assert.deepEqual(seen, []);
+    closeDb(db);
+  });
+
+  it('local pass skips habit embedding when local model changed', async () => {
+    const db = freshDb();
+    insertHabit(db, {
+      statement: 'tends to ride gravel loops on Saturdays',
+      domain: 'creative',
+      patternKind: 'temporal',
+      status: 'soft',
+    });
+    db.prepare(`INSERT INTO local_embed_meta(key, value) VALUES ('model', 'old-model')`).run();
+
+    const llm = new LLMDispatcher();
+    llm.register('l', localProvider('local-model-b'));
+    llm.assign('embed-local', 'l');
+
+    const r = await runEmbedder(db, llm, 200, { networkMode: 'local-only' });
+    assert.match(r.message ?? '', /local embedding model changed/);
+    const count = (
+      db.prepare(`SELECT COUNT(*) AS c FROM habit_embeddings_local`).get() as { c: number }
+    ).c;
+    assert.equal(count, 0);
     closeDb(db);
   });
 });

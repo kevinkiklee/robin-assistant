@@ -3,15 +3,18 @@ import { mkdirSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { LLMDispatcher } from '../../llm/dispatcher.ts';
+import type { LLMProvider } from '../../llm/types.ts';
 import { closeDb, openDb, type RobinDb } from '../../memory/db.ts';
 import { allMigrations, applyMigrations } from '../../memory/migrations/index.ts';
 import {
+  embedPendingHabitsLocal,
   habitHintLine,
   SENSITIVE_DOMAINS,
   selectBriefHabitLine,
   selectHabitInjections,
 } from './habit-recall.ts';
-import { insertHabit } from './habits-store.ts';
+import { insertHabit, setHabitStatus } from './habits-store.ts';
 
 function freshDb(): RobinDb {
   const dir = mkdtempSync(join(tmpdir(), 'robin-habit-recall-'));
@@ -231,5 +234,276 @@ test('selectBriefHabitLine: null when there is no graduated habit', () => {
     confidence: 0.9,
   });
   assert.equal(selectBriefHabitLine(db), null);
+  closeDb(db);
+});
+
+// ── Local habit embeddings (habit_embeddings_local) ─────────────────────────
+
+function mockLocalDispatcher(pick: (text: string) => number[]) {
+  const calls: string[][] = [];
+  const provider: LLMProvider = {
+    name: 'ollama-mock',
+    capabilities: new Set(['embed-local']),
+    meta: { contextWindow: 0, inputPricePerM: 0, outputPricePerM: 0 },
+    invoke: async () => {
+      throw new Error('no invoke');
+    },
+    embed: async (texts: string | string[]) => {
+      const arr = Array.isArray(texts) ? texts : [texts];
+      calls.push(arr);
+      return arr.map(pick);
+    },
+  };
+  const d = new LLMDispatcher();
+  d.register('l', provider);
+  d.assign('embed-local', 'l');
+  return { llm: d, calls };
+}
+
+function seedLocalHabitVec(db: RobinDb, habitId: number, vec: number[], sha = 'sha'): void {
+  db.prepare(
+    `INSERT INTO habit_embeddings_local (habit_id, text_sha, embedding, embedded_at)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT(habit_id) DO UPDATE SET
+       text_sha = excluded.text_sha, embedding = excluded.embedding, embedded_at = excluded.embedded_at`,
+  ).run(habitId, sha, Buffer.from(Float32Array.from(vec).buffer), new Date().toISOString());
+}
+
+test('embedPendingHabitsLocal: embeds soft and graduated habits, skips retired and unchanged sha, upserts edits', async () => {
+  const db = freshDb();
+  const soft = insertHabit(db, {
+    statement: 'tends to proof sourdough overnight',
+    domain: 'creative',
+    patternKind: 'temporal',
+    status: 'soft',
+  });
+  const grad = insertHabit(db, {
+    statement: 'prefers 38mm gravel tires on wet loops',
+    domain: 'preferences',
+    patternKind: 'preference',
+    status: 'graduated',
+  });
+  const ret = insertHabit(db, {
+    statement: 'retired knitting pattern',
+    domain: 'creative',
+    patternKind: 'temporal',
+    status: 'retired',
+  });
+
+  const { llm, calls } = mockLocalDispatcher((t) => (/sourdough/i.test(t) ? [1, 0, 0] : [0, 1, 0]));
+  const fixedNow = new Date('2026-07-01T12:00:00.000Z');
+
+  const first = await embedPendingHabitsLocal(db, llm, { now: fixedNow });
+  assert.deepEqual(first, { embedded: 2, failed: 0, pending: 0 });
+  assert.equal(calls.length, 1, 'one batched embed-local call');
+  assert.equal(calls[0].length, 2, 'only soft + graduated embedded');
+  assert.ok(!calls[0].some((s) => s.includes('retired knitting pattern')));
+
+  const rows = db
+    .prepare(`SELECT habit_id, embedded_at FROM habit_embeddings_local ORDER BY habit_id`)
+    .all() as Array<{ habit_id: number; embedded_at: string }>;
+  assert.deepEqual(
+    rows.map((r) => r.habit_id),
+    [soft.id, grad.id],
+  );
+  assert.equal(rows[0].embedded_at, fixedNow.toISOString());
+  assert.equal(
+    db.prepare(`SELECT 1 FROM habit_embeddings_local WHERE habit_id = ?`).get(ret.id),
+    undefined,
+    'retired habit skipped',
+  );
+
+  // Unchanged statements -> skipped by text_sha
+  const second = await embedPendingHabitsLocal(db, llm, { now: fixedNow });
+  assert.deepEqual(second, { embedded: 0, failed: 0, pending: 0 });
+  assert.equal(calls.length, 1, 'unchanged sha skips embed-local');
+
+  // Edit statement -> re-embedded and upserted
+  db.prepare(`UPDATE habits SET statement = ? WHERE id = ?`).run(
+    'tends to cold-ferment rye loaves',
+    soft.id,
+  );
+  const edited = await embedPendingHabitsLocal(db, llm, {
+    now: new Date('2026-07-01T13:00:00.000Z'),
+  });
+  assert.deepEqual(edited, { embedded: 1, failed: 0, pending: 0 });
+  assert.deepEqual(calls[1], ['tends to cold-ferment rye loaves']);
+  closeDb(db);
+});
+
+test('embedPendingHabitsLocal: respects limit, handles failures, and no-ops on pre-047 DB', async () => {
+  const db = freshDb();
+  for (let i = 0; i < 3; i++) {
+    insertHabit(db, {
+      statement: `tends to bake rye loaf batch ${i}`,
+      domain: 'creative',
+      patternKind: 'temporal',
+    });
+  }
+  const { llm } = mockLocalDispatcher(() => [1, 0]);
+  const part1 = await embedPendingHabitsLocal(db, llm, { limit: 2 });
+  assert.deepEqual(part1, { embedded: 2, failed: 0, pending: 1 });
+  const part2 = await embedPendingHabitsLocal(db, llm, { limit: 2 });
+  assert.deepEqual(part2, { embedded: 1, failed: 0, pending: 0 });
+
+  // Missing embed-local role / provider failure leaves rows pending, never throws
+  insertHabit(db, {
+    statement: 'tends to knit merino socks in autumn',
+    domain: 'creative',
+    patternKind: 'temporal',
+  });
+  const failRes = await embedPendingHabitsLocal(db, new LLMDispatcher());
+  assert.deepEqual(failRes, { embedded: 0, failed: 1, pending: 1 });
+
+  // Pre-047 schema without habit_embeddings_local degrades gracefully
+  db.exec(`DROP TABLE habit_embeddings_local`);
+  const pre047 = await embedPendingHabitsLocal(db, llm);
+  assert.deepEqual(pre047, { embedded: 0, failed: 0, pending: 0 });
+  closeDb(db);
+});
+
+test('selectHabitInjections: local space scores habit_embeddings_local (never Gemini habits.embedding)', () => {
+  const db = freshDb();
+  // Gemini-only habit: has habits.embedding matching [1, 0, 0], NO local row
+  insertHabit(db, {
+    statement: 'gemini baking habit',
+    domain: 'creative',
+    patternKind: 'temporal',
+    embedding: [1, 0, 0],
+  });
+  // Local-only soft habit: NO Gemini embedding, matching local row
+  const localSoft = insertHabit(db, {
+    statement: 'local cycling habit',
+    domain: 'creative',
+    patternKind: 'temporal',
+  });
+  seedLocalHabitVec(db, localSoft.id, [1, 0, 0]);
+  // Local-only graduated habit: orthogonal -> below floor
+  const localOrtho = insertHabit(db, {
+    statement: 'orthogonal knitting habit',
+    domain: 'preferences',
+    patternKind: 'preference',
+    status: 'graduated',
+  });
+  seedLocalHabitVec(db, localOrtho.id, [0, 1, 0]);
+  // Retired habit with a stale local embedding row must still be excluded
+  const retired = insertHabit(db, {
+    statement: 'retired pattern',
+    domain: 'creative',
+    patternKind: 'temporal',
+    status: 'retired',
+  });
+  seedLocalHabitVec(db, retired.id, [1, 0, 0]);
+
+  const localHits = selectHabitInjections(db, { vec: [1, 0, 0], space: 'local' });
+  assert.deepEqual(
+    localHits.map((h) => h.statement),
+    ['local cycling habit'],
+  );
+
+  // Gemini QueryEmbedding and bare vector still score habits.embedding only
+  assert.deepEqual(
+    selectHabitInjections(db, { vec: [1, 0, 0], space: 'gemini' }).map((h) => h.statement),
+    ['gemini baking habit'],
+  );
+  assert.deepEqual(
+    selectHabitInjections(db, [1, 0, 0]).map((h) => h.statement),
+    ['gemini baking habit'],
+  );
+  closeDb(db);
+});
+
+test('selectHabitInjections: local space enforces stricter sensitive-domain floor', () => {
+  const db = freshDb();
+  const creative = insertHabit(db, {
+    statement: 'creative cycling tendency',
+    domain: 'creative',
+    patternKind: 'temporal',
+  });
+  const health = insertHabit(db, {
+    statement: 'health recovery tendency',
+    domain: 'health',
+    patternKind: 'temporal',
+  });
+  seedLocalHabitVec(db, creative.id, MID);
+  seedLocalHabitVec(db, health.id, MID);
+
+  const normal = selectHabitInjections(db, { vec: Q, space: 'local' });
+  assert.deepEqual(
+    normal.map((h) => h.domain),
+    ['creative'],
+  );
+
+  const relaxed = selectHabitInjections(
+    db,
+    { vec: Q, space: 'local' },
+    { sensitiveMinSimilarity: 0.5 },
+  );
+  assert.ok(relaxed.some((h) => h.domain === 'health'));
+  closeDb(db);
+});
+
+test('selectHabitInjections: WeakMap cache reuses local vectors and invalidates on signature change', () => {
+  const db = freshDb();
+  const h1 = insertHabit(db, {
+    statement: 'first sourdough tendency',
+    domain: 'creative',
+    patternKind: 'temporal',
+  });
+  seedLocalHabitVec(db, h1.id, [1, 0], 'sha-1');
+
+  let joinReads = 0;
+  const proxyDb = new Proxy(db, {
+    get(target, prop) {
+      if (prop === 'prepare') {
+        return (sql: string) => {
+          if (sql.includes('FROM habit_embeddings_local') && sql.includes('JOIN habits')) {
+            joinReads++;
+          }
+          return target.prepare(sql);
+        };
+      }
+      const value = Reflect.get(target, prop);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  }) as RobinDb;
+
+  assert.deepEqual(
+    selectHabitInjections(proxyDb, { vec: Q, space: 'local' }).map((h) => h.habitId),
+    [h1.id],
+  );
+  assert.deepEqual(
+    selectHabitInjections(proxyDb, { vec: Q, space: 'local' }).map((h) => h.habitId),
+    [h1.id],
+  );
+  assert.equal(joinReads, 1, 'second call served from WeakMap cache');
+
+  // Insert and embed a second habit -> signature changes -> cache invalidates
+  const h2 = insertHabit(db, {
+    statement: 'second cycling tendency',
+    domain: 'preferences',
+    patternKind: 'preference',
+    status: 'graduated',
+  });
+  seedLocalHabitVec(db, h2.id, [0.99, 0.14], 'sha-2');
+  const afterAdd = selectHabitInjections(proxyDb, { vec: Q, space: 'local' });
+  assert.equal(joinReads, 2, 'cache invalidated after new local embedding');
+  assert.deepEqual(
+    afterAdd.map((h) => h.habitId),
+    [h1.id, h2.id],
+  );
+
+  // Retire first habit -> signature changes -> retired habit dropped immediately
+  setHabitStatus(db, h1.id, 'retired');
+  const afterRetire = selectHabitInjections(proxyDb, { vec: Q, space: 'local' });
+  assert.equal(joinReads, 3, 'cache invalidated when habit status changes');
+  assert.deepEqual(
+    afterRetire.map((h) => h.habitId),
+    [h2.id],
+  );
+
+  // Pre-047 DB without habit_embeddings_local returns [] gracefully
+  db.exec(`DROP TABLE habit_embeddings_local`);
+  assert.deepEqual(selectHabitInjections(db, { vec: Q, space: 'local' }), []);
   closeDb(db);
 });

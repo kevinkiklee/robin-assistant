@@ -1,4 +1,10 @@
+import { createHash } from 'node:crypto';
+import { clockDate } from '../../../lib/clock.ts';
+import type { LLMDispatcher } from '../../llm/dispatcher.ts';
 import type { RobinDb } from '../../memory/db.ts';
+import { embedBodies } from '../../memory/embed-content.ts';
+import type { EmbedSpace, QueryEmbedding } from '../../memory/query-embed.ts';
+import { isNoSuchTable } from '../../memory/vec-local.ts';
 import { listHabits } from './habits-store.ts';
 import type { Habit } from './types.ts';
 
@@ -47,9 +53,38 @@ export const SENSITIVE_DOMAINS: ReadonlySet<string> = new Set([
  */
 const NORMAL_INJECT_MIN_SIM = 0.6;
 const SENSITIVE_INJECT_MIN_SIM = 0.78;
+/**
+ * Local-space twins of NORMAL_INJECT_MIN_SIM / SENSITIVE_INJECT_MIN_SIM. Conservative
+ * defaults matching Gemini until per-model calibration (strict beats noisy).
+ */
+const LOCAL_NORMAL_INJECT_MIN_SIM = 0.6;
+const LOCAL_SENSITIVE_INJECT_MIN_SIM = 0.78;
 
 /** Default cap on injected hints (design §9: "top 1–2"). Its own budget, never the factual one. */
 const DEFAULT_INJECT_CAP = 2;
+/** Per-run embed batch — one batched embed-local call per embedder tick. */
+const EMBED_BATCH = 64;
+
+/** The text a habit is embedded as in local space (mirrors Tier B's statement embed). */
+export function habitEmbedText(row: { statement: string }): string {
+  return row.statement.trim();
+}
+
+function sha(text: string): string {
+  return createHash('sha256').update(text).digest('hex');
+}
+
+function vecToBlob(vec: number[] | Float32Array): Buffer {
+  const f = vec instanceof Float32Array ? vec : Float32Array.from(vec);
+  return Buffer.from(f.buffer, f.byteOffset, f.byteLength);
+}
+
+function blobToVec(buf: Buffer): Float32Array {
+  // Copy: a Buffer slice can share an unaligned pool offset Float32Array rejects.
+  const copy = new Uint8Array(buf.byteLength);
+  copy.set(buf);
+  return new Float32Array(copy.buffer);
+}
 
 /** Cosine similarity over two equal-length vectors; 0 when either is a zero vector. */
 function cosine(a: ArrayLike<number>, b: ArrayLike<number>): number {
@@ -66,6 +101,143 @@ function cosine(a: ArrayLike<number>, b: ArrayLike<number>): number {
   return dot / (Math.sqrt(na) * Math.sqrt(nb));
 }
 
+export interface EmbedHabitsResult {
+  embedded: number;
+  failed: number;
+  /** Active (`soft`/`graduated`) habits still missing a current local embedding after this run. */
+  pending: number;
+}
+
+/**
+ * Embed `soft` and `graduated` habits whose cached local embedding in
+ * `habit_embeddings_local` is missing or stale (statement changed). Skips `retired`
+ * habits. Best-effort: an embed failure leaves rows pending for next tick; missing
+ * table on a pre-047 DB returns zero counts.
+ */
+export async function embedPendingHabitsLocal(
+  db: RobinDb,
+  llm: LLMDispatcher,
+  opts: { limit?: number; now?: Date } = {},
+): Promise<EmbedHabitsResult> {
+  const limit = Math.max(0, opts.limit ?? EMBED_BATCH);
+  let rows: Array<{ id: number; statement: string; sha: string | null }>;
+  try {
+    rows = db
+      .prepare(
+        `SELECT h.id, h.statement, hel.text_sha AS sha
+           FROM habits h
+           LEFT JOIN habit_embeddings_local hel ON hel.habit_id = h.id
+          WHERE h.status IN ('soft', 'graduated')
+          ORDER BY h.id DESC`,
+      )
+      .all() as Array<{ id: number; statement: string; sha: string | null }>;
+  } catch (err) {
+    if (isNoSuchTable(err)) return { embedded: 0, failed: 0, pending: 0 };
+    throw err;
+  }
+  const stale = rows
+    .map((r) => ({ ...r, text: habitEmbedText(r) }))
+    .map((r) => ({ ...r, want: sha(r.text) }))
+    .filter((r) => r.sha !== r.want);
+  if (stale.length === 0 || limit === 0) {
+    return { embedded: 0, failed: 0, pending: stale.length };
+  }
+
+  const batch = stale.slice(0, limit);
+  let vecs: number[][];
+  try {
+    vecs = await embedBodies(
+      llm,
+      batch.map((r) => r.text),
+      { role: 'embed-local' },
+    );
+  } catch {
+    return { embedded: 0, failed: batch.length, pending: stale.length };
+  }
+
+  const upsert = db.prepare(
+    `INSERT INTO habit_embeddings_local (habit_id, text_sha, embedding, embedded_at)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT(habit_id) DO UPDATE SET
+       text_sha = excluded.text_sha, embedding = excluded.embedding, embedded_at = excluded.embedded_at`,
+  );
+  const at = (opts.now ?? clockDate()).toISOString();
+  let embedded = 0;
+  let failed = 0;
+  db.transaction(() => {
+    batch.forEach((r, i) => {
+      const v = vecs[i];
+      if (!v || v.length === 0) {
+        failed++;
+        return;
+      }
+      upsert.run(r.id, r.want, vecToBlob(v), at);
+      embedded++;
+    });
+  })();
+  return { embedded, failed, pending: stale.length - embedded };
+}
+
+interface CachedLocalHabit {
+  id: number;
+  statement: string;
+  domain: string;
+  vec: Float32Array;
+}
+
+/**
+ * In-process cache of decoded local habit vectors keyed by DB handle and invalidated
+ * when the `habit_embeddings_local` or `habits` active-set signature changes.
+ */
+const localCache = new WeakMap<RobinDb, { sig: string; items: CachedLocalHabit[] }>();
+
+function loadLocalHabits(db: RobinDb): CachedLocalHabit[] {
+  try {
+    const s = db
+      .prepare(
+        `SELECT COUNT(*) AS n,
+                MAX(embedded_at) AS at,
+                MAX(habit_id) AS maxId,
+                (SELECT COUNT(*) FROM habits WHERE status IN ('soft', 'graduated')) AS active,
+                (SELECT COALESCE(SUM(id), 0) FROM habits WHERE status IN ('soft', 'graduated')) AS activeIds,
+                (SELECT MAX(updated_at) FROM habits) AS hAt,
+                (SELECT COUNT(*) FROM habits) AS total
+           FROM habit_embeddings_local`,
+      )
+      .get() as {
+      n: number;
+      at: string | null;
+      maxId: number | null;
+      active: number;
+      activeIds: number;
+      hAt: string | null;
+      total: number;
+    };
+    const sig = `${s.n}|${s.at}|${s.maxId}|${s.active}|${s.activeIds}|${s.hAt}|${s.total}`;
+    const cached = localCache.get(db);
+    if (cached && cached.sig === sig) return cached.items;
+    const rows = db
+      .prepare(
+        `SELECT h.id, h.statement, h.domain, hel.embedding
+           FROM habit_embeddings_local hel
+           JOIN habits h ON h.id = hel.habit_id
+          WHERE h.status IN ('soft', 'graduated')`,
+      )
+      .all() as Array<{ id: number; statement: string; domain: string; embedding: Buffer }>;
+    const items = rows.map((r) => ({
+      id: r.id,
+      statement: r.statement,
+      domain: r.domain,
+      vec: blobToVec(r.embedding),
+    }));
+    localCache.set(db, { sig, items });
+    return items;
+  } catch (err) {
+    if (isNoSuchTable(err)) return [];
+    throw err;
+  }
+}
+
 export interface HabitInjection {
   habitId: number;
   statement: string;
@@ -78,10 +250,14 @@ export interface HabitInjection {
 export interface SelectHabitInjectionsOpts {
   /** Max hints returned (design §9 "top 1–2"). Defaults to 2. */
   cap?: number;
-  /** Normal-domain cosine floor. Defaults to NORMAL_INJECT_MIN_SIM. */
+  /** Normal-domain cosine floor. Defaults to NORMAL_INJECT_MIN_SIM (or local twin). */
   minSimilarity?: number;
-  /** Sensitive-domain cosine floor (stricter). Defaults to SENSITIVE_INJECT_MIN_SIM. */
+  /** Sensitive-domain cosine floor (stricter). Defaults to SENSITIVE_INJECT_MIN_SIM (or local twin). */
   sensitiveMinSimilarity?: number;
+}
+
+function isQueryEmbedding(q: ArrayLike<number> | QueryEmbedding): q is QueryEmbedding {
+  return typeof q === 'object' && q !== null && 'space' in q && 'vec' in q;
 }
 
 /**
@@ -99,30 +275,43 @@ export function habitHintLine(statement: string): string {
  * embedded habits or none clear the bar (so the caller injects nothing and the factual
  * block stays byte-identical).
  *
- * `queryEmbedding` is the EXACT vector the factual recall path embedded this turn — reused,
- * never recomputed (the whole point of the wire is zero extra embed cost).
+ * A `QueryEmbedding` scores against its own space (`habit_embeddings_local` for `'local'`,
+ * `habits.embedding` for `'gemini'`); a bare vector means Gemini. Reuses the already-computed
+ * query vector — never recomputed (the whole point of the wire is zero extra embed cost).
  */
 export function selectHabitInjections(
   db: RobinDb,
-  queryEmbedding: ArrayLike<number>,
+  q: ArrayLike<number> | QueryEmbedding,
   opts: SelectHabitInjectionsOpts = {},
 ): HabitInjection[] {
+  if (!q) return [];
+  const space: EmbedSpace = isQueryEmbedding(q) ? q.space : 'gemini';
+  const queryEmbedding = isQueryEmbedding(q) ? q.vec : q;
   if (!queryEmbedding || queryEmbedding.length === 0) return [];
   const cap = opts.cap ?? DEFAULT_INJECT_CAP;
   if (cap <= 0) return [];
-  const normalFloor = opts.minSimilarity ?? NORMAL_INJECT_MIN_SIM;
-  const sensitiveFloor = opts.sensitiveMinSimilarity ?? SENSITIVE_INJECT_MIN_SIM;
+  const normalFloor =
+    opts.minSimilarity ?? (space === 'local' ? LOCAL_NORMAL_INJECT_MIN_SIM : NORMAL_INJECT_MIN_SIM);
+  const sensitiveFloor =
+    opts.sensitiveMinSimilarity ??
+    (space === 'local' ? LOCAL_SENSITIVE_INJECT_MIN_SIM : SENSITIVE_INJECT_MIN_SIM);
 
-  // Candidates: soft + graduated only (retired habits must never resurface). Embedded only.
-  const candidates: Habit[] = [...listHabits(db, 'soft'), ...listHabits(db, 'graduated')].filter(
-    (h) => h.embedding != null && h.embedding.length > 0,
-  );
+  // Candidates: soft + graduated only (retired habits must never resurface), strictly
+  // scoped to the query's own embedding space.
+  const candidates: Array<{ id: number; statement: string; domain: string; vec: Float32Array }> =
+    space === 'local'
+      ? loadLocalHabits(db).filter((h) => h.vec.length > 0)
+      : [...listHabits(db, 'soft'), ...listHabits(db, 'graduated')]
+          .filter(
+            (h): h is Habit & { embedding: Float32Array } =>
+              h.embedding != null && h.embedding.length > 0,
+          )
+          .map((h) => ({ id: h.id, statement: h.statement, domain: h.domain, vec: h.embedding }));
   if (candidates.length === 0) return [];
 
   const scored: HabitInjection[] = [];
   for (const h of candidates) {
-    // embedding non-null guaranteed by the filter above.
-    const sim = cosine(queryEmbedding, h.embedding as Float32Array);
+    const sim = cosine(queryEmbedding, h.vec);
     const floor = SENSITIVE_DOMAINS.has(h.domain) ? sensitiveFloor : normalFloor;
     if (sim < floor) continue;
     scored.push({

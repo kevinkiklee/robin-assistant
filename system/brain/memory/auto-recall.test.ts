@@ -1320,7 +1320,7 @@ test('auto-recall offline embeds with the local model only', async () => {
   closeDb(db);
 });
 
-test('auto-recall in local space skips the habit slice', async () => {
+test('auto-recall in local space ignores Gemini-only habits (never mixes spaces)', async () => {
   __resetAutoRecallCache();
   const { userData, db } = makeEnv();
   writeYaml(userData, TOPIC_YAML_NOMATCH);
@@ -1338,6 +1338,127 @@ test('auto-recall in local space skips the habit slice', async () => {
   const out = await composeAutoRecall({ db, llm, prompt: 'lisbon food trip', userData });
   assert.doesNotMatch(out ?? '', /Inferred tendencies/);
   closeDb(db);
+});
+
+function addLocalHabitVec(
+  db: import('./db.ts').RobinDb,
+  statement: string,
+  vec: number[],
+  opts: {
+    domain?: import('../memory/domains.ts').PersonalDomain;
+    status?: 'soft' | 'graduated' | 'retired';
+  } = {},
+): number {
+  const { id } = insertHabit(db, {
+    statement,
+    domain: opts.domain ?? 'creative',
+    patternKind: 'temporal',
+    status: opts.status ?? 'soft',
+  });
+  db.prepare(
+    `INSERT INTO habit_embeddings_local (habit_id, text_sha, embedding, embedded_at)
+     VALUES (?, 'sha', ?, ?)`,
+  ).run(id, Buffer.from(Float32Array.from(vec).buffer), new Date().toISOString());
+  return id;
+}
+
+test('habits in local space read habit_embeddings_local and inject into Inferred tendencies', async () => {
+  __resetAutoRecallCache();
+  const { userData, db } = makeEnv();
+  writeYaml(userData, TOPIC_YAML_NOMATCH);
+  writePolicies(userData, OFFLINE_POLICY);
+  // Gemini-only habit aligned with coordinate 0: must never be scored by a local query.
+  insertHabit(db, {
+    statement: 'gemini-only baking tendency',
+    domain: 'creative',
+    patternKind: 'temporal',
+    embedding: FIXED_VEC,
+  });
+  addLocalHabitVec(db, 'tends to pre-ferment rye levain overnight', localOneHot());
+
+  const { llm } = dualLLM({ gemini: FIXED_VEC, local: localOneHot() });
+  const out = await composeAutoRecall({
+    db,
+    llm,
+    prompt: 'baking a rye sourdough boule tonight',
+    userData,
+  });
+  assert.ok(out, 'expected local habit injection');
+  assert.match(out, /🧭 Inferred tendencies/);
+  assert.match(out, /tends to pre-ferment rye levain overnight/);
+  assert.doesNotMatch(out, /gemini-only baking tendency/);
+
+  const row = db
+    .prepare(`SELECT kept_json FROM recall_log WHERE source = 'auto' ORDER BY id DESC LIMIT 1`)
+    .get() as { kept_json: string };
+  assert.equal(JSON.parse(row.kept_json).habits, 1);
+  closeDb(db);
+});
+
+test('habits in local space enforce the stricter sensitive-domain floor', async () => {
+  __resetAutoRecallCache();
+  const { userData, db } = makeEnv();
+  writeYaml(userData, TOPIC_YAML_NOMATCH);
+  writePolicies(userData, OFFLINE_POLICY);
+
+  const midLocal = new Array(LOCAL_VEC_DIMS).fill(0);
+  midLocal[0] = 0.7;
+  midLocal[1] = Math.sqrt(1 - 0.49);
+  addLocalHabitVec(db, 'private health sleep pattern', midLocal, { domain: 'health' });
+  addLocalHabitVec(db, 'cycling cadence pattern', midLocal, { domain: 'creative' });
+
+  const { llm } = dualLLM({ gemini: FIXED_VEC, local: localOneHot() });
+  const out = await composeAutoRecall({
+    db,
+    llm,
+    prompt: 'planning an evening cycling route',
+    userData,
+  });
+  assert.ok(out);
+  assert.match(out, /cycling cadence pattern/);
+  assert.doesNotMatch(out, /private health sleep pattern/);
+  closeDb(db);
+});
+
+test('composeAutoRecall: local-space readWorker injects local habits identically to direct DB', async () => {
+  __resetAutoRecallCache();
+  const { userData, db } = makeEnv();
+  const dbPath = join(userData, 'state', 'db', 'robin.sqlite');
+  writeYaml(userData, TOPIC_YAML_NOMATCH);
+  writePolicies(userData, `${OFFLINE_POLICY}behavior:\n  injectHabits: true\n`);
+
+  addLocalHabitVec(db, 'tends to knit merino swatches before casting on', localOneHot());
+  addLocalCorrectionVec(db, 'Always block wool knits flat on towels.', localOneHot());
+
+  const prompt = 'which needles for merino sweater knitting';
+  const { llm } = dualLLM({ gemini: FIXED_VEC, local: localOneHot() });
+
+  const directOut = await composeAutoRecall({ db, llm, prompt, userData });
+  assert.ok(directOut);
+  assert.match(directOut, /tends to knit merino swatches before casting on/);
+  assert.match(directOut, /Always block wool knits flat on towels/);
+
+  const readWorker = new RecallReadWorker(dbPath);
+  const logQueue = new RecallLogQueue(db, { flushIntervalMs: 60_000, maxBatch: 32 });
+  const embedCache = new QueryEmbedCache();
+  try {
+    __resetAutoRecallCache();
+    const workerOut = await composeAutoRecall({
+      db,
+      llm,
+      prompt,
+      userData,
+      readWorker,
+      logQueue,
+      embedCache,
+    });
+    assert.equal(workerOut, directOut);
+  } finally {
+    logQueue.close();
+    await readWorker.close();
+    closeDb(db);
+    rmSync(userData, { recursive: true, force: true });
+  }
 });
 
 /**
