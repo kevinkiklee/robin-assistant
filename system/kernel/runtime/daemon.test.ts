@@ -315,3 +315,106 @@ test('LOCAL_ONLY_JOBS includes embedder.run', async () => {
   const { LOCAL_ONLY_JOBS } = await import('./daemon.ts');
   assert.ok(LOCAL_ONLY_JOBS.includes('embedder.run'));
 });
+
+test('daemon: skips RecallReadWorker when dbPath === ":memory:" and still serves hooks', async () => {
+  const userData = freshUserData();
+  mkdirSync(join(userData, 'content', 'knowledge'), { recursive: true });
+  writeFileSync(join(userData, 'content', 'knowledge', 'knitting.md'), 'Acme Lace Merino');
+  writeFileSync(
+    join(userData, 'config', 'recall-topics.yaml'),
+    'topics:\n  - id: knitting\n    match: [yarn, skein]\n    docs: [content/knowledge/knitting.md]\n',
+  );
+  process.env.ROBIN_USER_DATA_DIR = userData;
+
+  const daemon = new Daemon();
+  const startPromise = daemon.start({
+    foreground: true,
+    httpPort: 0,
+    dbPath: ':memory:',
+  });
+  try {
+    let port: number | undefined;
+    for (let i = 0; i < 30; i++) {
+      port = daemon.getHttpPort();
+      if (port) break;
+      await sleep(50);
+    }
+    assert.ok(port, 'daemon http server should be bound');
+    assert.equal(
+      daemon.getRecallReadWorker(),
+      undefined,
+      'must skip RecallReadWorker for :memory:',
+    );
+
+    const res = await fetch(`http://127.0.0.1:${port}/hooks/user_prompt_submit`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ prompt: 'which yarn for lace scarf', session_id: 'mem-1' }),
+    });
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as {
+      hookSpecificOutput: { additionalContext?: string };
+    };
+    assert.match(body.hookSpecificOutput.additionalContext ?? '', /Acme Lace Merino/);
+  } finally {
+    await daemon.stop('test');
+    await startPromise.catch(() => {});
+  }
+});
+
+test('daemon: instantiates RecallReadWorker for file DB, flushes RecallLogQueue and closes worker on stop()', async () => {
+  const userData = freshUserData();
+  mkdirSync(join(userData, 'content', 'knowledge'), { recursive: true });
+  writeFileSync(join(userData, 'content', 'knowledge', 'baking.md'), 'Rye Starter 80%');
+  writeFileSync(
+    join(userData, 'config', 'recall-topics.yaml'),
+    'topics:\n  - id: baking\n    match: [sourdough, starter]\n    docs: [content/knowledge/baking.md]\n',
+  );
+  process.env.ROBIN_USER_DATA_DIR = userData;
+
+  const daemon = new Daemon();
+  const startPromise = daemon.start({
+    foreground: true,
+    httpPort: 0,
+  });
+  let rw: ReturnType<Daemon['getRecallReadWorker']> | undefined;
+  try {
+    let port: number | undefined;
+    for (let i = 0; i < 30; i++) {
+      port = daemon.getHttpPort();
+      if (port) break;
+      await sleep(50);
+    }
+    assert.ok(port, 'daemon http server should be bound');
+    rw = daemon.getRecallReadWorker();
+    assert.ok(rw, 'file-backed daemon should instantiate RecallReadWorker');
+
+    const res = await fetch(`http://127.0.0.1:${port}/hooks/user_prompt_submit`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        prompt: 'checking my sourdough starter hydration',
+        session_id: 'file-1',
+      }),
+    });
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as {
+      hookSpecificOutput: { additionalContext?: string };
+    };
+    assert.match(body.hookSpecificOutput.additionalContext ?? '', /Rye Starter 80%/);
+    assert.equal(rw.isReady, true);
+  } finally {
+    await daemon.stop('test');
+    await startPromise.catch(() => {});
+  }
+
+  assert.equal(rw?.isReady, false, 'stop() must close RecallReadWorker');
+  assert.equal(daemon.getRecallReadWorker(), undefined);
+
+  const checkDb = openDb(dbFilePath(userData));
+  const logged = checkDb
+    .prepare(`SELECT COUNT(*) AS n FROM recall_log WHERE session_id = 'file-1'`)
+    .get() as { n: number };
+  closeDb(checkDb);
+  assert.equal(logged.n, 1, 'stop() must flush RecallLogQueue before closing db');
+});

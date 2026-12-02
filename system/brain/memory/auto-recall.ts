@@ -2,11 +2,11 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { loadPolicies } from '../../kernel/config/load.ts';
 import type { Policies } from '../../kernel/config/schema.ts';
+import { clockNow } from '../../lib/clock.ts';
 import { isOfflineNetwork } from '../../lib/network-state.ts';
 import { operatorName } from '../../lib/operator-profile.ts';
 import { countTopicTermHits, loadRecallTopics, matchTopics } from '../../lib/recall-topics.ts';
-import { selectHabitInjections } from '../cognition/behavior/habit-recall.ts';
-import { listHabits } from '../cognition/behavior/habits-store.ts';
+import { type HabitInjection, selectHabitInjections } from '../cognition/behavior/habit-recall.ts';
 import { getAllowedCwds, isCwdAllowed } from '../cognition/capture.ts';
 import {
   followUpMatchesPrompt,
@@ -14,19 +14,27 @@ import {
 } from '../cognition/recommendations/followups.ts';
 import { listOpenRecommendations, subjectMatches } from '../cognition/recommendations/store.ts';
 import type { LLMDispatcher } from '../llm/dispatcher.ts';
-import { isOperatorOrigin, selectRelevantCorrections } from './correction-recall.ts';
+import {
+  isOperatorOrigin,
+  type RelevantCorrection,
+  selectRelevantCorrections,
+} from './correction-recall.ts';
 import type { RobinDb } from './db.ts';
 import { contentTerms } from './fts-query.ts';
 import type { QueryEmbedding } from './query-embed.ts';
 import { type QueryEmbedCache, startCachedQueryEmbed } from './query-embed-cache.ts';
 import {
+  buildRecallLogEntry,
   CURATED_RECALL_KINDS,
+  executeRecallRead,
   MAX_EMBED_QUERY_CHARS,
-  type RecallLogEntry,
-  recall,
+  type RecallHit,
+  type RecallSpace,
+  writeRecallLog,
 } from './recall.ts';
 import type { RecallLogQueue } from './recall-log-queue.ts';
 import { injectionOutcome, type KeptSet } from './recall-outcome.ts';
+import type { RecallReadWorker } from './recall-worker.ts';
 import { sliceToRelevantSection } from './section-slice.ts';
 
 /** Prompts shorter than this (trimmed) are too thin to recall against — skip. */
@@ -232,6 +240,123 @@ export interface AutoRecallInput {
   userData: string;
   embedCache?: QueryEmbedCache;
   logQueue?: RecallLogQueue;
+  readWorker?: RecallReadWorker;
+}
+
+export interface AutoSlicesParams {
+  prompt: string;
+  embedText: string;
+  queryEmbedding: QueryEmbedding | null;
+  hasLlm: boolean;
+  injectHabits: boolean;
+  injectOpenLoops: boolean;
+  injectFollowups: boolean;
+  nowMs?: number;
+}
+
+export interface AutoSlicesResult {
+  recallOk: boolean;
+  recallHits: RecallHit[];
+  recallSpace: RecallSpace;
+  corrections: RelevantCorrection[];
+  habits: HabitInjection[];
+  openLoops: Array<{ id: number; verdict: string | null; subject: string; claim: string }>;
+  followups: Array<{ id: number; claim: string }>;
+}
+
+/**
+ * Pure DB-side execution of auto-recall's read slices (Layer 2 recall, corrections,
+ * habits, open loops, follow-ups), runnable inside `RecallReadWorker` or directly on
+ * main-thread `db`. Best-effort per slice so one missing table never breaks the rest.
+ */
+export function executeAutoSlices(db: RobinDb, params: AutoSlicesParams): AutoSlicesResult {
+  const localSpace = params.queryEmbedding?.space === 'local';
+
+  let recallOk = false;
+  let recallHits: RecallHit[] = [];
+  let recallSpace: RecallSpace = 'lex';
+  try {
+    const res = executeRecallRead(db, {
+      query: params.embedText,
+      limit: SNIPPET_RECALL_LIMIT,
+      mode: params.hasLlm ? 'hybrid' : 'lex',
+      maxDistance: localSpace ? LOCAL_AUTO_RECALL_MAX_DISTANCE : AUTO_RECALL_MAX_DISTANCE,
+      // Curated kinds only, filtered inside retrieval so transcripts can't fill the pool.
+      kinds: [...CURATED_RECALL_KINDS],
+      // Conversational prompts: OR the content terms, then gate lexical hits on vector
+      // corroboration (or, un-embedded, a bm25 floor) — see the constants above.
+      lexMatch: 'any',
+      lexMaxDistance: localSpace
+        ? LOCAL_AUTO_RECALL_LEX_MAX_DISTANCE
+        : AUTO_RECALL_LEX_MAX_DISTANCE,
+      lexMinTermScore: AUTO_RECALL_LEX_MIN_TERM_SCORE,
+      source: 'auto',
+      queryEmbedding: params.queryEmbedding,
+      nowMs: params.nowMs,
+    });
+    recallHits = res.hits;
+    recallSpace = res.space;
+    recallOk = true;
+  } catch {
+    recallOk = false;
+  }
+
+  let corrections: RelevantCorrection[] = [];
+  if (params.queryEmbedding) {
+    try {
+      corrections = selectRelevantCorrections(db, params.queryEmbedding);
+    } catch {
+      corrections = [];
+    }
+  }
+
+  let habits: HabitInjection[] = [];
+  if (params.injectHabits && params.hasLlm && params.queryEmbedding?.space === 'gemini') {
+    try {
+      habits = selectHabitInjections(db, params.queryEmbedding.vec, { cap: HABIT_INJECT_CAP });
+    } catch {
+      habits = [];
+    }
+  }
+
+  const openLoops: AutoSlicesResult['openLoops'] = [];
+  if (params.injectOpenLoops) {
+    try {
+      for (const rec of listOpenRecommendations(db)) {
+        if (!subjectMatches(params.prompt, rec.subject)) continue;
+        openLoops.push({
+          id: rec.id,
+          verdict: rec.verdict,
+          subject: rec.subject,
+          claim: rec.claim,
+        });
+      }
+    } catch {
+      // Open-loops slice is best-effort.
+    }
+  }
+
+  const followups: AutoSlicesResult['followups'] = [];
+  if (params.injectFollowups) {
+    try {
+      for (const rec of listOpenRecommendations(db, { kind: 'followup' })) {
+        if (!followUpMatchesPrompt(rec.subject, params.prompt)) continue;
+        followups.push({ id: rec.id, claim: rec.claim });
+      }
+    } catch {
+      // Follow-ups slice is best-effort.
+    }
+  }
+
+  return {
+    recallOk,
+    recallHits,
+    recallSpace,
+    corrections,
+    habits,
+    openLoops,
+    followups,
+  };
 }
 
 /**
@@ -261,13 +386,6 @@ export async function composeAutoRecall(input: AutoRecallInput): Promise<string 
   const seen = sessionSet(sessionId);
   const entries: Array<{ id: string; text: string }> = [];
 
-  // True kept set (value-loops plan 2 T4): recall_log's `injected_content_ids` records
-  // what recall() RETURNED, but the allowlist/dedup/caps below decide what is actually
-  // INJECTED. Track the survivors — Layer-1 by doc path, Layer-2 by contentId — and
-  // write them back to the recall_log row (rowid via onLogged) after composing.
-  let logRowId: number | undefined;
-  let deferredLog: RecallLogEntry | undefined;
-  let poolSize = 0;
   const keptDocs: string[] = [];
   const keptSnippets: number[] = [];
   const keptCorrections: number[] = [];
@@ -281,29 +399,15 @@ export async function composeAutoRecall(input: AutoRecallInput): Promise<string 
     policies = null;
   }
 
-  // Launch the turn query embed BEFORE synchronous Layer-1 / habit-gate work (or resolve
-  // synchronously from embedCache) so network/Ollama I/O overlaps with Layer-1 disk reads
-  // and section slicing. `startCachedQueryEmbed` attaches `.catch(() => null)` so errors
-  // before `await` never produce an unhandledRejection.
+  // Launch the turn query embed BEFORE synchronous Layer-1 work (or resolve synchronously
+  // from embedCache) so network/Ollama I/O overlaps with Layer-1 disk reads and section
+  // slicing. `startCachedQueryEmbed` attaches `.catch(() => null)` so errors before
+  // `await` never produce an unhandledRejection.
   const embedText = prompt.slice(0, MAX_EMBED_QUERY_CHARS);
   const preferLocal = policies ? isOfflineNetwork(policies.network) : false;
   const embedHandle = llm
     ? startCachedQueryEmbed(llm, embedText, { preferLocal }, input.embedCache)
     : undefined;
-
-  // Habit-injection gate (design §9): resolve the policy + whether any embedded
-  // soft/graduated habit even exists. Decides only whether the habit slice runs.
-  let wantHabits = false;
-  try {
-    const injectHabits = policies?.behavior.injectHabits ?? false;
-    if (injectHabits && llm) {
-      wantHabits =
-        listHabits(db, 'soft').some((h) => h.embedding != null) ||
-        listHabits(db, 'graduated').some((h) => h.embedding != null);
-    }
-  } catch {
-    wantHabits = false; // policy load / habit query failure → behave exactly as today
-  }
 
   // ── Layer 1: canonical docs (keyword map, no embedding) ──
   const rules = matchTopics(prompt, loadRecallTopics(userData));
@@ -351,86 +455,76 @@ export async function composeAutoRecall(input: AutoRecallInput): Promise<string 
   const localSpace = queryEmbedding?.space === 'local';
   const sensitiveMaxDistance = localSpace ? LOCAL_SENSITIVE_MAX_DISTANCE : SENSITIVE_MAX_DISTANCE;
 
-  // ── Layer 2: recall snippets (vector/lex, best-effort) ──
-  try {
-    const hits = await recall(db, llm, embedText, {
-      limit: SNIPPET_RECALL_LIMIT,
-      maxDistance: localSpace ? LOCAL_AUTO_RECALL_MAX_DISTANCE : AUTO_RECALL_MAX_DISTANCE,
-      // Curated kinds only, filtered inside retrieval so transcripts can't fill the pool.
-      kinds: [...CURATED_RECALL_KINDS],
-      // Conversational prompts: OR the content terms, then gate lexical hits on vector
-      // corroboration (or, un-embedded, a bm25 floor) — see the constants above.
-      lexMatch: 'any',
-      lexMaxDistance: localSpace
-        ? LOCAL_AUTO_RECALL_LEX_MAX_DISTANCE
-        : AUTO_RECALL_LEX_MAX_DISTANCE,
-      lexMinTermScore: AUTO_RECALL_LEX_MIN_TERM_SCORE,
-      source: 'auto',
-      sessionId,
-      // When logQueue is supplied, defer logging so recall() performs zero synchronous writes
-      // and we enqueue one complete row (with kept_json + final outcome) below.
-      onLogged: input.logQueue
-        ? undefined
-        : (id) => {
-            logRowId = id;
-          },
-      deferLog: input.logQueue
-        ? (entry) => {
-            deferredLog = entry;
-          }
-        : undefined,
-      // Reuse the single pre-embed (or its failure) — recall never embeds again.
-      query: queryEmbedding,
-    });
-    poolSize = hits.length;
-    let kept = 0;
-    // Prevent a whole knowledge.doc and its own knowledge.doc.section child (or a
-    // Layer-1 canonical doc already injected above) from consuming two snippet slots.
-    const keptDocPaths = new Set<string>(keptDocs);
-    for (const hit of hits) {
-      if (kept >= SNIPPET_KEEP) break;
-      // Inject ONLY curated/durable memory — raw transcripts and telemetry replay superseded
-      // or unverified content as if current. recall() already filtered by kind; this check
-      // is the fail-safe backstop (unknown kinds excluded by default).
-      if (!hit.kind || !CURATED_RECALL_KINDS.has(hit.kind)) continue;
-      // Sensitive docs (whole or section-chunked) need strong VECTOR evidence — never lexical alone.
-      const isDocKind = hit.kind === 'knowledge.doc' || hit.kind === 'knowledge.doc.section';
-      if (
-        isDocKind &&
-        isSensitiveDoc(hit.body) &&
-        !(hit.distance !== undefined && hit.distance <= sensitiveMaxDistance)
-      ) {
-        continue;
-      }
-      if (
-        isDocKind &&
-        hit.docPath &&
-        (keptDocPaths.has(hit.docPath) || seen.has(`doc:${hit.docPath}`))
-      ) {
-        continue;
-      }
-      const key = `c:${hit.contentId}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      if (isDocKind && hit.docPath) keptDocPaths.add(hit.docPath);
-      // For whole-doc hits, slice to the section matching the prompt instead of taking the
-      // file's top-of-doc preamble — otherwise truncation returns the least query-specific
-      // part. Section chunks are already focused (strip any carried frontmatter guard).
-      const raw =
-        hit.kind === 'knowledge.doc'
-          ? sliceToRelevantSection(hit.body, prompt)
-          : hit.kind === 'knowledge.doc.section'
-            ? hit.body.replace(/^﻿?---\r?\n[\s\S]*?\r?\n---\r?\n?/, '').trim()
-            : hit.body;
-      const compact = raw.replace(/\s+/g, ' ').trim();
-      const text =
-        compact.length > SNIPPET_BODY_CHARS ? `${compact.slice(0, SNIPPET_BODY_CHARS)}…` : compact;
-      entries.push({ id: hit.kind ?? 'memory', text });
-      keptSnippets.push(hit.contentId);
-      kept++;
+  // Execute all DB read slices off-thread in `readWorker` when available, falling back
+  // transparently to main-thread `db` on worker crash or when no worker is configured.
+  const sliceParams: AutoSlicesParams = {
+    prompt,
+    embedText,
+    queryEmbedding,
+    hasLlm: llm !== null,
+    injectHabits: policies?.behavior.injectHabits ?? false,
+    injectOpenLoops: policies?.recommendations.injectOpenLoops ?? false,
+    injectFollowups: policies?.followups.enabled ?? false,
+    nowMs: clockNow(),
+  };
+  let slices: AutoSlicesResult;
+  if (input.readWorker) {
+    try {
+      slices = await input.readWorker.runAutoSlices(sliceParams);
+    } catch {
+      slices = executeAutoSlices(db, sliceParams);
     }
-  } catch {
-    // Recall failed (embed timeout, etc.) — canonical docs still stand.
+  } else {
+    slices = executeAutoSlices(db, sliceParams);
+  }
+
+  // ── Layer 2: recall snippets (vector/lex, best-effort) ──
+  const poolSize = slices.recallHits.length;
+  let kept = 0;
+  // Prevent a whole knowledge.doc and its own knowledge.doc.section child (or a
+  // Layer-1 canonical doc already injected above) from consuming two snippet slots.
+  const keptDocPaths = new Set<string>(keptDocs);
+  for (const hit of slices.recallHits) {
+    if (kept >= SNIPPET_KEEP) break;
+    // Inject ONLY curated/durable memory — raw transcripts and telemetry replay superseded
+    // or unverified content as if current. recall() already filtered by kind; this check
+    // is the fail-safe backstop (unknown kinds excluded by default).
+    if (!hit.kind || !CURATED_RECALL_KINDS.has(hit.kind)) continue;
+    // Sensitive docs (whole or section-chunked) need strong VECTOR evidence — never lexical alone.
+    const isDocKind = hit.kind === 'knowledge.doc' || hit.kind === 'knowledge.doc.section';
+    if (
+      isDocKind &&
+      isSensitiveDoc(hit.body) &&
+      !(hit.distance !== undefined && hit.distance <= sensitiveMaxDistance)
+    ) {
+      continue;
+    }
+    if (
+      isDocKind &&
+      hit.docPath &&
+      (keptDocPaths.has(hit.docPath) || seen.has(`doc:${hit.docPath}`))
+    ) {
+      continue;
+    }
+    const key = `c:${hit.contentId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (isDocKind && hit.docPath) keptDocPaths.add(hit.docPath);
+    // For whole-doc hits, slice to the section matching the prompt instead of taking the
+    // file's top-of-doc preamble — otherwise truncation returns the least query-specific
+    // part. Section chunks are already focused (strip any carried frontmatter guard).
+    const raw =
+      hit.kind === 'knowledge.doc'
+        ? sliceToRelevantSection(hit.body, prompt)
+        : hit.kind === 'knowledge.doc.section'
+          ? hit.body.replace(/^﻿?---\r?\n[\s\S]*?\r?\n---\r?\n?/, '').trim()
+          : hit.body;
+    const compact = raw.replace(/\s+/g, ' ').trim();
+    const text =
+      compact.length > SNIPPET_BODY_CHARS ? `${compact.slice(0, SNIPPET_BODY_CHARS)}…` : compact;
+    entries.push({ id: hit.kind ?? 'memory', text });
+    keptSnippets.push(hit.contentId);
+    kept++;
   }
 
   // ── Corrections slice — the 1–3 corrections the operator made that bear on THIS prompt,
@@ -439,25 +533,17 @@ export async function composeAutoRecall(input: AutoRecallInput): Promise<string 
   // best-effort like the other slices.
   const correctionLines: string[] = [];
   const reconciliationLines: string[] = [];
-  if (queryEmbedding) {
-    try {
-      for (const c of selectRelevantCorrections(db, queryEmbedding)) {
-        const key = `corr:${c.id}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        const compact = c.correction.replace(/\s+/g, ' ').trim();
-        const text =
-          compact.length > CORRECTION_LINE_CHARS
-            ? `${compact.slice(0, CORRECTION_LINE_CHARS)}…`
-            : compact;
-        (isOperatorOrigin(c.origin) ? correctionLines : reconciliationLines).push(
-          `— #${c.id} ${text}`,
-        );
-        keptCorrections.push(c.id);
-      }
-    } catch {
-      // Corrections slice is best-effort — never let it affect the factual block.
-    }
+  for (const c of slices.corrections) {
+    const key = `corr:${c.id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const compact = c.correction.replace(/\s+/g, ' ').trim();
+    const text =
+      compact.length > CORRECTION_LINE_CHARS
+        ? `${compact.slice(0, CORRECTION_LINE_CHARS)}…`
+        : compact;
+    (isOperatorOrigin(c.origin) ? correctionLines : reconciliationLines).push(`— #${c.id} ${text}`);
+    keptCorrections.push(c.id);
   }
 
   // ── Habit hints (design §9, Goal A) — a SEPARATE, softer-labeled slice with its own
@@ -467,98 +553,83 @@ export async function composeAutoRecall(input: AutoRecallInput): Promise<string 
   // so a local query vector skips the slice (never scored against them). Best-effort: any
   // failure leaves the factual block untouched.
   const habitLines: string[] = [];
-  if (wantHabits && queryEmbedding?.space === 'gemini') {
-    try {
-      const hints = selectHabitInjections(db, queryEmbedding.vec, { cap: HABIT_INJECT_CAP });
-      for (const hint of hints) {
-        const key = `habit:${hint.habitId}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        habitLines.push(`— ${hint.line}`);
-      }
-    } catch {
-      // Habit slice is a pure bonus — never let it affect the factual block.
-    }
+  for (const hint of slices.habits) {
+    const key = `habit:${hint.habitId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    habitLines.push(`— ${hint.line}`);
   }
 
   // ── Open-loops slice (design 2026-08-10 §5) — existing stances on this topic, so
   // Robin references them instead of re-recommending, and resolves them when the operator
   // reacts. Own small cap; best-effort like the habit slice; policy kill-switch.
   const loopLines: string[] = [];
-  try {
-    if (policies?.recommendations.injectOpenLoops) {
-      for (const rec of listOpenRecommendations(db)) {
-        if (loopLines.length >= OPEN_LOOP_INJECT_CAP) break;
-        if (!subjectMatches(prompt, rec.subject)) continue;
-        const key = `loop:${rec.id}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        loopLines.push(`— #${rec.id} [${rec.verdict ?? 'note'}] ${rec.subject}: ${rec.claim}`);
-      }
-    }
-  } catch {
-    // Open-loops slice is a bonus — never let it affect the factual block.
+  for (const rec of slices.openLoops) {
+    if (loopLines.length >= OPEN_LOOP_INJECT_CAP) break;
+    const key = `loop:${rec.id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    loopLines.push(`— #${rec.id} [${rec.verdict ?? 'note'}] ${rec.subject}: ${rec.claim}`);
   }
 
   // ── Follow-ups slice — next steps the operator stated in earlier sessions, matched on
   // the same topic test as open loops but with their own cap, keys and policy switch.
   const followupLines: string[] = [];
-  try {
-    if (policies?.followups.enabled) {
-      for (const rec of listOpenRecommendations(db, { kind: 'followup' })) {
-        if (followupLines.length >= FOLLOWUP_INJECT_CAP) break;
-        // Follow-up subjects are sentence fragments, so match on a share of their
-        // distinctive words (or the literal subject run).
-        if (!followUpMatchesPrompt(rec.subject, prompt)) continue;
-        const key = `followup:${rec.id}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        // Normalise again: rows stored before normalisation may hold newlines.
-        const claim = normalizeFollowUpText(rec.claim);
-        const clipped =
-          claim.length > FOLLOWUP_CLAIM_MAX_CHARS
-            ? `${claim.slice(0, FOLLOWUP_CLAIM_MAX_CHARS)}…`
-            : claim;
-        followupLines.push(`— follow-up #${rec.id}: ${clipped}`);
-      }
-    }
-  } catch {
-    // Follow-ups slice is a bonus — never let it affect the factual block.
+  for (const rec of slices.followups) {
+    if (followupLines.length >= FOLLOWUP_INJECT_CAP) break;
+    const key = `followup:${rec.id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    // Normalise again: rows stored before normalisation may hold newlines.
+    const claim = normalizeFollowUpText(rec.claim);
+    const clipped =
+      claim.length > FOLLOWUP_CLAIM_MAX_CHARS
+        ? `${claim.slice(0, FOLLOWUP_CLAIM_MAX_CHARS)}…`
+        : claim;
+    followupLines.push(`— follow-up #${rec.id}: ${clipped}`);
   }
 
   // Record the true kept set — and the outcome derived from it — on the recall_log row
   // this turn wrote, INCLUDING turns that inject nothing (previously skipped, which made
   // every empty turn look like 'answered' with no kept set). This is what recall-audit
-  // reads. Best-effort: no rowid (recall threw or logging failed) → skip; a failed
-  // UPDATE must never break the injection.
-  if ((input.logQueue && deferredLog) || (!input.logQueue && logRowId !== undefined)) {
-    const kept: KeptSet = {
+  // reads. Best-effort: a failed log write must never break the injection.
+  if (slices.recallOk) {
+    const keptSet: KeptSet = {
       docs: keptDocs,
       snippets: keptSnippets,
       corrections: keptCorrections,
       habits: habitLines.length,
       loops: loopLines.length,
     };
-    const keptJson = JSON.stringify(kept);
-    const outcome = injectionOutcome(kept, poolSize);
-    if (input.logQueue && deferredLog) {
-      deferredLog.keptJson = keptJson;
-      deferredLog.outcome = outcome;
+    const keptJson = JSON.stringify(keptSet);
+    const outcome = injectionOutcome(keptSet, poolSize);
+    const entry = buildRecallLogEntry(
+      embedText,
+      slices.recallHits,
+      'auto',
+      sessionId,
+      slices.recallSpace,
+    );
+    if (input.logQueue) {
+      entry.keptJson = keptJson;
+      entry.outcome = outcome;
       try {
-        input.logQueue.enqueue(deferredLog);
+        input.logQueue.enqueue(entry);
       } catch {
         // Instrumentation only — the composed block always wins.
       }
-    } else if (logRowId !== undefined) {
-      try {
-        db.prepare(`UPDATE recall_log SET kept_json = ?, outcome = ? WHERE id = ?`).run(
-          keptJson,
-          outcome,
-          logRowId,
-        );
-      } catch {
-        // Instrumentation only — the composed block always wins.
-      }
+    } else {
+      writeRecallLog(db, entry, (logRowId) => {
+        try {
+          db.prepare(`UPDATE recall_log SET kept_json = ?, outcome = ? WHERE id = ?`).run(
+            keptJson,
+            outcome,
+            logRowId,
+          );
+        } catch {
+          // Instrumentation only — the composed block always wins.
+        }
+      });
     }
   }
 

@@ -31,6 +31,56 @@ import { withTimeout } from '../../lib/with-timeout.ts';
  */
 export const EMBEDDED_SENTINEL = Buffer.from([1]);
 
+/** Max rows committed per SQLite write transaction before yielding the event loop. */
+export const REINDEX_WRITE_CHUNK_SIZE = 25;
+
+function yieldToEventLoop(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+/**
+ * Commit a slice of `<= REINDEX_WRITE_CHUNK_SIZE` writes in a single SQLite
+ * transaction so background `embedder.run` ticks never monopolize the main thread,
+ * falling back to per-row transactions only if the chunk transaction throws.
+ */
+function commitChunk<T>(
+  db: RobinDb,
+  items: readonly T[],
+  writeOne: (item: T) => void,
+  report: ReindexReport,
+  getId: (item: T) => number,
+  onAfterTx?: () => void,
+): void {
+  if (items.length === 0) {
+    onAfterTx?.();
+    return;
+  }
+  try {
+    db.transaction(() => {
+      for (const item of items) {
+        writeOne(item);
+      }
+      onAfterTx?.();
+    })();
+    report.embedded += items.length;
+  } catch {
+    for (const item of items) {
+      try {
+        db.transaction(() => {
+          writeOne(item);
+        })();
+        report.embedded++;
+      } catch (err) {
+        report.failed++;
+        const msg = err instanceof Error ? err.message : String(err);
+        // Bound the errors array; one row's failure mode often reflects all rows'.
+        if (report.errors.length < 5) report.errors.push(`content_id=${getId(item)}: ${msg}`);
+      }
+    }
+    onAfterTx?.();
+  }
+}
+
 export interface ReindexOptions {
   limit?: number;
   /** When true, re-embeds rows that already have an embedding. */
@@ -242,13 +292,39 @@ export async function runReindexCore(
     }
 
     // Embed in windows of EMBED_BATCH via one batched API call (Gemini
-    // batchEmbedContents), then write each row in its own transaction. The batch
-    // collapses N network round-trips into one — the dominant cost — while the
-    // per-row tx keeps a single bad write from rolling back the whole window. If
-    // the batch call fails wholesale (or returns a short/empty result for a row),
-    // that row falls back to a single embed so a transient batch error never loses
-    // a window.
+    // batchEmbedContents), then commit writes in <=25-row transactions with
+    // setImmediate yields between chunks so in-process runs never stall the daemon
+    // event loop. If the batch call fails wholesale (or returns a short/empty result
+    // for a row), that row falls back to a single embed.
     const EMBED_BATCH = 64;
+    const writeGeminiRow = (item: { id: number; int8Json: string }) => {
+      const rowidBig = BigInt(item.id);
+      // Sentinel (not the vector) in events_content — the real (int8) vector goes to
+      // events_vec below. See EMBEDDED_SENTINEL for why.
+      updateContent.run(EMBEDDED_SENTINEL, item.id);
+      // Idempotent: an existing vec row at this rowid (partial prior run, or a
+      // row that had an embedding but got --force'd through) is replaced.
+      deleteVec.run(rowidBig);
+      if (vecHasTier) {
+        insertVec.run(rowidBig, contentTier(db, item.id), item.int8Json);
+      } else {
+        insertVec.run(rowidBig, item.int8Json);
+      }
+    };
+    const emitBatchProgress = (prevProcessed: number) => {
+      if (!opts.batchSize) return;
+      const processed = report.embedded + report.failed;
+      if (
+        processed > prevProcessed &&
+        Math.floor(processed / opts.batchSize) > Math.floor(prevProcessed / opts.batchSize)
+      ) {
+        opts.onProgress?.({
+          processed,
+          embedded: report.embedded,
+          failed: report.failed,
+        });
+      }
+    };
     for (let i = 0; i < rows.length; i += EMBED_BATCH) {
       const window = rows.slice(i, i + EMBED_BATCH);
       let vecs: number[][] = [];
@@ -261,45 +337,26 @@ export async function runReindexCore(
         vecs = []; // whole-batch failure → per-row fallback below
       }
 
-      for (let j = 0; j < window.length; j++) {
-        const row = window[j];
-        try {
-          let vec = vecs[j];
-          if (!vec || vec.length === 0) vec = await embedBody(dispatcher, row.body);
-          const int8Json = quantizeToInt8Json(vec);
-          db.exec('BEGIN');
+      for (let c = 0; c < window.length; c += REINDEX_WRITE_CHUNK_SIZE) {
+        const prevProcessed = report.embedded + report.failed;
+        const slice = window.slice(c, c + REINDEX_WRITE_CHUNK_SIZE);
+        const prepared: Array<{ id: number; int8Json: string }> = [];
+        for (let k = 0; k < slice.length; k++) {
+          const row = slice[k];
           try {
-            const rowidBig = BigInt(row.id);
-            // Sentinel (not the vector) in events_content — the real (int8) vector goes to
-            // events_vec below. See EMBEDDED_SENTINEL for why.
-            updateContent.run(EMBEDDED_SENTINEL, row.id);
-            // Idempotent: an existing vec row at this rowid (partial prior run, or a
-            // row that had an embedding but got --force'd through) is replaced.
-            deleteVec.run(rowidBig);
-            if (vecHasTier) {
-              insertVec.run(rowidBig, contentTier(db, row.id), int8Json);
-            } else {
-              insertVec.run(rowidBig, int8Json);
-            }
-            db.exec('COMMIT');
-          } catch (txErr) {
-            db.exec('ROLLBACK');
-            throw txErr;
+            let vec = vecs[c + k];
+            if (!vec || vec.length === 0) vec = await embedBody(dispatcher, row.body);
+            prepared.push({ id: row.id, int8Json: quantizeToInt8Json(vec) });
+          } catch (err) {
+            report.failed++;
+            const msg = err instanceof Error ? err.message : String(err);
+            if (report.errors.length < 5) report.errors.push(`content_id=${row.id}: ${msg}`);
           }
-          report.embedded++;
-        } catch (err) {
-          report.failed++;
-          const msg = err instanceof Error ? err.message : String(err);
-          // Bound the errors array; one row's failure mode often reflects all rows'.
-          if (report.errors.length < 5) report.errors.push(`content_id=${row.id}: ${msg}`);
         }
-        const processed = report.embedded + report.failed;
-        if (opts.batchSize && processed % opts.batchSize === 0) {
-          opts.onProgress?.({
-            processed,
-            embedded: report.embedded,
-            failed: report.failed,
-          });
+        commitChunk(db, prepared, writeGeminiRow, report, (item) => item.id);
+        emitBatchProgress(prevProcessed);
+        if (c + REINDEX_WRITE_CHUNK_SIZE < window.length || i + EMBED_BATCH < rows.length) {
+          await yieldToEventLoop();
         }
       }
     }
@@ -438,26 +495,37 @@ async function runLocalReindex(
       if (report.errors.length < 5)
         report.errors.push(`batch at content_id=${window[0].id}: ${msg}`);
     }
-    window.forEach((row, j) => {
-      const vec = vecs[j];
-      if (!vec || vec.length !== LOCAL_VEC_DIMS) {
-        report.failed++;
-        if (report.errors.length < 5)
-          report.errors.push(
-            `content_id=${row.id}: ${vec ? `expected ${LOCAL_VEC_DIMS}-d vector, got ${vec.length}` : 'no vector returned'}`,
-          );
-        return;
+    for (let c = 0; c < window.length; c += REINDEX_WRITE_CHUNK_SIZE) {
+      const slice = window.slice(c, c + REINDEX_WRITE_CHUNK_SIZE);
+      const valid: Array<{ id: number; vec: number[] }> = [];
+      for (let k = 0; k < slice.length; k++) {
+        const row = slice[k];
+        const vec = vecs[c + k];
+        if (!vec || vec.length !== LOCAL_VEC_DIMS) {
+          report.failed++;
+          if (report.errors.length < 5)
+            report.errors.push(
+              `content_id=${row.id}: ${vec ? `expected ${LOCAL_VEC_DIMS}-d vector, got ${vec.length}` : 'no vector returned'}`,
+            );
+          continue;
+        }
+        valid.push({ id: row.id, vec });
       }
-      try {
-        writeLocalVec(db, row.id, vec, { tier: contentTier(db, row.id), scale });
-        report.embedded++;
-      } catch (err) {
-        report.failed++;
-        const msg = err instanceof Error ? err.message : String(err);
-        if (report.errors.length < 5) report.errors.push(`content_id=${row.id}: ${msg}`);
+      const lastId = slice[slice.length - 1].id;
+      commitChunk(
+        db,
+        valid,
+        (item) => {
+          writeLocalVec(db, item.id, item.vec, { tier: contentTier(db, item.id), scale });
+        },
+        report,
+        (item) => item.id,
+        () => writeCursor(lastId),
+      );
+      if (c + REINDEX_WRITE_CHUNK_SIZE < window.length || i + LOCAL_EMBED_WINDOW < rows.length) {
+        await yieldToEventLoop();
       }
-    });
-    writeCursor(window[window.length - 1].id);
+    }
     opts.onProgress?.({
       processed: report.embedded + report.failed,
       embedded: report.embedded,

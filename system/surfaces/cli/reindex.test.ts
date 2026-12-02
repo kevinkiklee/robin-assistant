@@ -720,3 +720,100 @@ test('runReindexCore tolerates a pre-047 DB without belief_heads or tier column'
   assert.deepEqual(r.errors, []);
   closeDb(db);
 });
+
+test('runReindexCore chunks write transactions to <=25 rows and yields via setImmediate between chunks (Gemini & local)', async () => {
+  for (const space of ['gemini', 'local'] as const) {
+    const db = freshPolicyDb();
+    const ins = db.prepare(`INSERT INTO events_content (ts, body) VALUES (?, ?)`);
+    db.transaction(() => {
+      for (let i = 0; i < 60; i++) {
+        ins.run('2026-06-01T00:00:00Z', `sourdough batch loaf ${i}`);
+      }
+    })();
+
+    const vecTable = space === 'local' ? 'events_vec_local' : 'events_vec';
+    const txBatchSizes: number[] = [];
+    let currentTxWrites: number | null = null;
+    let totalWrites = 0;
+
+    const origPrepare = db.prepare.bind(db);
+    db.prepare = ((sql: string) => {
+      const stmt = origPrepare(sql);
+      if (sql.includes(`INSERT INTO ${vecTable}`)) {
+        const origRun = stmt.run.bind(stmt);
+        (stmt as { run: unknown }).run = (...args: unknown[]) => {
+          totalWrites++;
+          if (currentTxWrites !== null) currentTxWrites++;
+          return origRun(...(args as []));
+        };
+      }
+      return stmt;
+    }) as typeof db.prepare;
+
+    const origTransaction = db.transaction.bind(db);
+    db.transaction = ((fn: (...a: unknown[]) => unknown) => {
+      const wrapped = origTransaction((...a: unknown[]) => {
+        currentTxWrites = 0;
+        try {
+          return fn(...a);
+        } finally {
+          if (currentTxWrites > 0) txBatchSizes.push(currentTxWrites);
+          currentTxWrites = null;
+        }
+      });
+      return wrapped;
+    }) as typeof db.transaction;
+
+    const dims = space === 'local' ? 1024 : 3072;
+    const role = space === 'local' ? 'embed-local' : 'embed';
+    const p: LLMProvider = {
+      name: 'mock',
+      capabilities: new Set(['embed']),
+      meta: { contextWindow: 0, inputPricePerM: 0, outputPricePerM: 0 },
+      embedModelId: space === 'local' ? 'qwen3-embedding:0.6b' : 'gemini-embed-001',
+      invoke: async () => {
+        throw new Error('no');
+      },
+      embed: async (text: string | string[]) => {
+        const arr = Array.isArray(text) ? text : [text];
+        return arr.map(() => new Array(dims).fill(0.03));
+      },
+    };
+    const llm = new LLMDispatcher();
+    llm.register('p', p);
+    llm.assign(role, 'p');
+
+    const seenMidWriteCounts: number[] = [];
+    let probing = true;
+    const probe = () => {
+      if (!probing) return;
+      if (totalWrites > 0 && totalWrites < 60) seenMidWriteCounts.push(totalWrites);
+      setImmediate(probe);
+    };
+    setImmediate(probe);
+
+    const report = await runReindexCore(db, llm, { space });
+    probing = false;
+
+    assert.equal(report.embedded, 60);
+    assert.equal(report.failed, 0);
+    assert.ok(
+      txBatchSizes.length >= 3,
+      `expected >=3 chunk transactions for 60 rows, got ${JSON.stringify(txBatchSizes)}`,
+    );
+    assert.ok(
+      txBatchSizes.every((n) => n <= 25),
+      `every write transaction must write <=25 rows, got ${JSON.stringify(txBatchSizes)}`,
+    );
+    assert.equal(
+      txBatchSizes.reduce((a, b) => a + b, 0),
+      60,
+      'all 60 writes must occur inside chunked transactions',
+    );
+    assert.ok(
+      seenMidWriteCounts.length >= 2,
+      `expected setImmediate probes to observe >=2 yields between chunks, got ${JSON.stringify(seenMidWriteCounts)}`,
+    );
+    closeDb(db);
+  }
+});

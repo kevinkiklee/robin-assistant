@@ -1,4 +1,4 @@
-import { clockIso } from '../../lib/clock.ts';
+import { clockIso, clockNow } from '../../lib/clock.ts';
 import type { LLMDispatcher } from '../llm/dispatcher.ts';
 import type { RobinDb } from './db.ts';
 import { buildFtsQuery, contentTerms } from './fts-query.ts';
@@ -251,7 +251,7 @@ export interface RecallHit {
  * ONE query over the final result set only — never touches the hot FTS/vec scan.
  * Best-effort: any error returns the hits unmodified.
  */
-function enrichHits(db: RobinDb, hits: RecallHit[]): RecallHit[] {
+function enrichHits(db: RobinDb, hits: RecallHit[], nowMs: number = clockNow()): RecallHit[] {
   if (hits.length === 0) return hits;
   try {
     const ids = hits.map((h) => h.eventId);
@@ -263,7 +263,7 @@ function enrichHits(db: RobinDb, hits: RecallHit[]): RecallHit[] {
     return hits.map((h) => {
       const row = byId.get(h.eventId);
       if (!row) return h;
-      const enriched: RecallHit = { ...h, kind: row.kind, ageDays: ageDaysFrom(row.ts) };
+      const enriched: RecallHit = { ...h, kind: row.kind, ageDays: ageDaysFrom(row.ts, nowMs) };
       if (row.kind === 'belief.update' && row.payload) {
         try {
           const p = JSON.parse(row.payload) as Record<string, unknown>;
@@ -271,7 +271,9 @@ function enrichHits(db: RobinDb, hits: RecallHit[]): RecallHit[] {
           enriched.provenance = (p.provenance as ProvenanceClass | undefined) ?? 'unknown';
           // Epistemic age tracks last-verified, not creation — keep this in step
           // with the primer/freshness surfaces (which use verified_at ?? ts).
-          if (typeof p.verified_at === 'string') enriched.ageDays = ageDaysFrom(p.verified_at);
+          if (typeof p.verified_at === 'string') {
+            enriched.ageDays = ageDaysFrom(p.verified_at, nowMs);
+          }
         } catch {
           // malformed payload — leave confidence/provenance absent
         }
@@ -414,44 +416,36 @@ export function topScoreOf(hits: RecallHit[]): number | null {
 }
 
 /** Which index served a recall: a vector space, or lexical-only (`recall_log.space`). */
-type RecallSpace = EmbedSpace | 'lex';
+export type RecallSpace = EmbedSpace | 'lex';
 
-/**
- * Insert a recall_log row for every recall() call, with a deterministic outcome set
- * at log time: `miss` (zero hits) or `answered` (≥1 hit). This closes the loop that
- * previously left every row stuck at `outcome='pending'` (the deferred dream scorer
- * never shipped), making recall precision (`answered / total`) measurable. We also
- * persist `top_score` (the best hit's fused/raw score), the `session_id`, and the
- * surfaced `content_ids` — linkage a richer relevance scorer can use later. `source`
- * separates auto-recall hot-path queries from manual/MCP ones; `space` records which
- * index answered, so offline recall quality can be checked afterwards.
- */
-function logRecall(
-  db: RobinDb,
+/** Construct a `RecallLogEntry` from finalized recall hits. */
+export function buildRecallLogEntry(
   query: string,
   hits: RecallHit[],
   source: 'auto' | 'manual',
   sessionId: string | undefined,
-  onLogged: ((logRowId: number) => void) | undefined,
-  deferLog: ((entry: RecallLogEntry) => void) | undefined,
   space: RecallSpace,
+): RecallLogEntry {
+  return {
+    ts: clockIso(),
+    queryHash: queryHash(query),
+    resultCount: hits.length,
+    source,
+    outcome: hits.length === 0 ? 'miss' : 'answered',
+    topScore: topScoreOf(hits),
+    sessionId: sessionId ?? null,
+    injectedContentIds: JSON.stringify(hits.map((h) => h.contentId)),
+    space,
+  };
+}
+
+/** Insert a `RecallLogEntry` row synchronously (best-effort) and invoke optional `onLogged`. */
+export function writeRecallLog(
+  db: RobinDb,
+  entry: RecallLogEntry,
+  onLogged?: (logRowId: number) => void,
 ): void {
   try {
-    const entry: RecallLogEntry = {
-      ts: clockIso(),
-      queryHash: queryHash(query),
-      resultCount: hits.length,
-      source,
-      outcome: hits.length === 0 ? 'miss' : 'answered',
-      topScore: topScoreOf(hits),
-      sessionId: sessionId ?? null,
-      injectedContentIds: JSON.stringify(hits.map((h) => h.contentId)),
-      space,
-    };
-    if (deferLog) {
-      deferLog(entry);
-      return;
-    }
     const info = db
       .prepare(
         `INSERT INTO recall_log
@@ -476,6 +470,38 @@ function logRecall(
         // A caller bug in the callback must not kill logging or recall.
       }
     }
+  } catch {
+    // Logging is best-effort; never let it block the recall response.
+  }
+}
+
+/**
+ * Insert a recall_log row for every recall() call, with a deterministic outcome set
+ * at log time: `miss` (zero hits) or `answered` (≥1 hit). This closes the loop that
+ * previously left every row stuck at `outcome='pending'` (the deferred dream scorer
+ * never shipped), making recall precision (`answered / total`) measurable. We also
+ * persist `top_score` (the best hit's fused/raw score), the `session_id`, and the
+ * surfaced `content_ids` — linkage a richer relevance scorer can use later. `source`
+ * separates auto-recall hot-path queries from manual/MCP ones; `space` records which
+ * index answered, so offline recall quality can be checked afterwards.
+ */
+function logRecall(
+  db: RobinDb,
+  query: string,
+  hits: RecallHit[],
+  source: 'auto' | 'manual',
+  sessionId: string | undefined,
+  onLogged: ((logRowId: number) => void) | undefined,
+  deferLog: ((entry: RecallLogEntry) => void) | undefined,
+  space: RecallSpace,
+): void {
+  try {
+    const entry = buildRecallLogEntry(query, hits, source, sessionId, space);
+    if (deferLog) {
+      deferLog(entry);
+      return;
+    }
+    writeRecallLog(db, entry, onLogged);
   } catch {
     // Logging is best-effort; never let it block the recall response.
   }
@@ -507,29 +533,23 @@ function dedupeManualSessionHits(hits: RecallHit[], query: string, limit: number
 }
 
 /**
- * Shared tail for every recall return path: drop stale beliefs, enrich, log, return.
+ * Shared read tail for every recall return path: drop stale beliefs, enrich, dedupe.
  * Filtering before enrichment keeps a retracted/superseded belief out of both the
  * returned hits and the recall_log content-id set.
  */
-function finalize(
+function finalizeRead(
   db: RobinDb,
   query: string,
   hits: RecallHit[],
   source: 'auto' | 'manual',
-  sessionId: string | undefined,
-  onLogged: ((logRowId: number) => void) | undefined,
-  deferLog: ((entry: RecallLogEntry) => void) | undefined,
-  space: RecallSpace,
   limit?: number,
+  nowMs?: number,
 ): RecallHit[] {
   const live = filterStaleBeliefHits(db, hits);
-  const enriched = enrichHits(db, live);
-  const cleaned =
-    source === 'manual' && limit !== undefined
-      ? dedupeManualSessionHits(enriched, query, limit)
-      : enriched;
-  logRecall(db, query, cleaned, source, sessionId, onLogged, deferLog, space);
-  return cleaned;
+  const enriched = enrichHits(db, live, nowMs);
+  return source === 'manual' && limit !== undefined
+    ? dedupeManualSessionHits(enriched, query, limit)
+    : enriched;
 }
 
 /** Placeholders + params for an optional `kind IN (…)` clause on the given column. */
@@ -735,54 +755,63 @@ function directVecDistances(
   return out;
 }
 
-export async function recall(
-  db: RobinDb,
-  llm: LLMDispatcher | null,
-  query: string,
-  opts: RecallOptions = {},
-): Promise<RecallHit[]> {
-  const limit = opts.limit ?? 10;
-  const mode = opts.mode ?? (llm ? 'hybrid' : 'lex');
-  const source = opts.source ?? 'manual';
-  const sessionId = opts.sessionId;
-  const kinds = opts.kinds && opts.kinds.length > 0 ? opts.kinds : undefined;
+export interface RecallReadParams {
+  query: string;
+  limit?: number;
+  mode?: 'lex' | 'vec' | 'hybrid';
+  maxDistance?: number;
+  source?: 'auto' | 'manual';
+  kinds?: readonly string[];
+  lexMatch?: 'all' | 'any';
+  lexMaxDistance?: number;
+  lexMinTermScore?: number;
+  /** Pre-resolved query embedding (or null for lexical-only). */
+  queryEmbedding?: QueryEmbedding | null;
+  /** Strict space constraint, matching `RecallOptions.space`. */
+  space?: EmbedSpace;
+  /** Pin reference epoch ms for deterministic `ageDays` across worker/main threads. */
+  nowMs?: number;
+}
+
+export interface RecallReadResult {
+  hits: RecallHit[];
+  space: RecallSpace;
+}
+
+interface LexStage {
+  lexRows: LexRow[];
+  lexHits: RecallHit[];
+  embeddedById: Map<number, boolean>;
+  passesTermFloor: (h: RecallHit) => boolean;
+}
+
+function resolveFetchLimit(
+  limit: number,
+  source: 'auto' | 'manual',
+  kinds: readonly string[] | undefined,
+): number {
   // Over-fetch on manual recall when session.captured is eligible so deduping noisy
   // duplicate session snapshots still returns up to `limit` distinct hits (never shrink >100).
   const mayHaveSessions = !kinds || kinds.includes('session.captured');
-  const fetchLimit =
-    source === 'manual' && mayHaveSessions ? Math.max(limit, Math.min(limit * 3, 100)) : limit;
+  return source === 'manual' && mayHaveSessions ? Math.max(limit, Math.min(limit * 3, 100)) : limit;
+}
 
-  // At most one embed per recall, and none when the caller already embedded (or already
-  // failed to: `query: null`). Launch BEFORE synchronous FTS5 so embed network/Ollama I/O
-  // overlaps with lexical search. `startCachedQueryEmbed` attaches `.catch(() => null)` so
-  // synchronous errors before `await` never produce an unhandledRejection.
-  const supplied: QueryEmbedding | null | undefined =
-    opts.query !== undefined
-      ? opts.query
-      : opts.queryEmbedding !== undefined
-        ? { vec: opts.queryEmbedding, space: 'gemini' }
-        : undefined;
-  const embedHandle =
-    mode !== 'lex' && llm && supplied === undefined
-      ? startCachedQueryEmbed(
-          llm,
-          query.slice(0, MAX_EMBED_QUERY_CHARS),
-          {
-            preferLocal: opts.preferLocal ?? false,
-            ...(opts.space ? { only: opts.space } : {}),
-          },
-          opts.embedCache,
-        )
-      : undefined;
-
-  const caps = getSchemaCaps(db);
+function prepareLexStage(
+  db: RobinDb,
+  query: string,
+  kinds: readonly string[] | undefined,
+  lexMatch: 'all' | 'any' | undefined,
+  lexMinTermScore: number | undefined,
+  fetchLimit: number,
+  caps: SchemaCaps,
+): LexStage {
   const exactCurated = isExactCuratedKinds(kinds);
 
   // FTS5 reads punctuation, hyphens, colons, quotes and bare AND/OR/NOT/NEAR as syntax, so
   // a raw conversational prompt raised SQLITE_ERROR (72% of real prompts did, 2026-10-03).
   // buildFtsQuery reduces the text to quoted content terms that can never parse as syntax.
   const terms = contentTerms(query);
-  const ftsQuery = buildFtsQuery(query, opts.lexMatch ?? 'all');
+  const ftsQuery = buildFtsQuery(query, lexMatch ?? 'all');
   const termCount = Math.max(1, terms.length);
   const runLex = (matchExpr: string): LexRow[] => {
     if (exactCurated && caps.curatedFts) {
@@ -828,14 +857,15 @@ export async function recall(
     `)
       .all(...kc.params, matchExpr, ...kc.params, fetchLimit) as LexRow[];
   };
+
   let lexRows: LexRow[] = [];
   if (ftsQuery) {
     try {
       lexRows = runLex(ftsQuery);
-      // Manual recall defaults to strict AND (`opts.lexMatch === undefined`). When an
+      // Manual recall defaults to strict AND (`lexMatch === undefined`). When an
       // extra query term prevents any doc from matching ALL words (e.g. a multi-word
       // question against a terse note), fall back to OR ranked by BM25.
-      if (lexRows.length === 0 && opts.lexMatch === undefined && terms.length >= 2) {
+      if (lexRows.length === 0 && lexMatch === undefined && terms.length >= 2) {
         const orQuery = buildFtsQuery(query, 'any');
         if (orQuery && orQuery !== ftsQuery) {
           lexRows = runLex(orQuery);
@@ -860,33 +890,36 @@ export async function recall(
   }
   // bm25 floor for lex hits that can't be corroborated by the vector branch.
   const passesTermFloor = (h: RecallHit): boolean =>
-    opts.lexMinTermScore === undefined || h.score / termCount >= opts.lexMinTermScore;
+    lexMinTermScore === undefined || h.score / termCount >= lexMinTermScore;
   const embeddedById = new Map(lexRows.map((r) => [r.contentId, r.embedded === 1]));
-  /** Lexical-only result: lex mode, no dispatcher, no query vector, or a failed KNN. */
-  const lexOnly = (): RecallHit[] =>
-    finalize(
+  return { lexRows, lexHits, embeddedById, passesTermFloor };
+}
+
+function finishRecallRead(
+  db: RobinDb,
+  params: RecallReadParams,
+  lex: LexStage,
+  caps: SchemaCaps,
+  limit: number,
+  fetchLimit: number,
+  mode: 'lex' | 'vec' | 'hybrid',
+  source: 'auto' | 'manual',
+  kinds: readonly string[] | undefined,
+  q: QueryEmbedding | null,
+): RecallReadResult {
+  const lexOnly = (): RecallReadResult => ({
+    hits: finalizeRead(
       db,
-      query,
-      lexHits.filter(passesTermFloor),
+      params.query,
+      lex.lexHits.filter(lex.passesTermFloor),
       source,
-      sessionId,
-      opts.onLogged,
-      opts.deferLog,
-      'lex',
       limit,
-    );
+      params.nowMs,
+    ),
+    space: 'lex',
+  });
 
-  if (mode === 'lex' || !llm) {
-    return lexOnly();
-  }
-
-  const q: QueryEmbedding | null =
-    supplied !== undefined
-      ? supplied && (!opts.space || supplied.space === opts.space)
-        ? supplied
-        : null
-      : (embedHandle?.hit ?? (embedHandle?.promise ? await embedHandle.promise : null));
-  if (!q) {
+  if (mode === 'lex' || !q) {
     return lexOnly();
   }
 
@@ -894,7 +927,7 @@ export async function recall(
   /** Float distance of every KNN candidate (pre-floor) — the lexical corroboration lookup. */
   const knnDistance = new Map<number, number>();
   /** Whether a lex row has a vector in the space being searched (else: bm25 fallback). */
-  let isEmbedded = (contentId: number): boolean => embeddedById.get(contentId) === true;
+  let isEmbedded = (contentId: number): boolean => lex.embeddedById.get(contentId) === true;
   try {
     // A vector is only ever scored against its own space's table.
     const vecRows =
@@ -905,7 +938,7 @@ export async function recall(
       // `events_content.embedding` marks the Gemini vector; the local index has its own rows.
       const local = locallyEmbedded(
         db,
-        lexRows.map((r) => r.contentId),
+        lex.lexRows.map((r) => r.contentId),
       );
       isEmbedded = (contentId) => local.has(contentId);
     }
@@ -914,7 +947,7 @@ export async function recall(
       knnDistance.set(r.contentId, dist);
       // L2 distance floor: drop hits the embedding model considers far. Skipped when
       // maxDistance is undefined so existing callers see no behavior change.
-      if (opts.maxDistance !== undefined && dist > opts.maxDistance) continue;
+      if (params.maxDistance !== undefined && dist > params.maxDistance) continue;
       if (r.eventId !== null) {
         vecHits.push({
           eventId: r.eventId,
@@ -931,26 +964,19 @@ export async function recall(
   }
 
   if (mode === 'vec') {
-    return finalize(
-      db,
-      query,
-      vecHits,
-      source,
-      sessionId,
-      opts.onLogged,
-      opts.deferLog,
-      q.space,
-      limit,
-    );
+    return {
+      hits: finalizeRead(db, params.query, vecHits, source, limit, params.nowMs),
+      space: q.space,
+    };
   }
 
   // Lexical corroboration (lexMaxDistance): an embedded lex hit must also sit close in
   // vector space; an un-embedded one (embedder lag) falls back to the bm25 term floor.
   // Compute direct L2 distance for embedded FTS hits that weren't in the top-K KNN window
   // so strong lexical matches aren't dropped simply for ranking #K+1 in vector search.
-  let lexKept = lexHits;
-  if (opts.lexMaxDistance !== undefined) {
-    const missingIds = lexHits
+  let lexKept = lex.lexHits;
+  if (params.lexMaxDistance !== undefined) {
+    const missingIds = lex.lexHits
       .filter((h) => !knnDistance.has(h.contentId) && isEmbedded(h.contentId))
       .map((h) => h.contentId);
     if (missingIds.length > 0) {
@@ -958,15 +984,15 @@ export async function recall(
         knnDistance.set(id, dist);
       }
     }
-    const maxD = opts.lexMaxDistance;
+    const maxD = params.lexMaxDistance;
     lexKept = [];
-    for (const h of lexHits) {
+    for (const h of lex.lexHits) {
       const d = knnDistance.get(h.contentId);
       if (d !== undefined && d <= maxD) lexKept.push({ ...h, distance: d });
-      else if (!isEmbedded(h.contentId) && passesTermFloor(h)) lexKept.push(h);
+      else if (!isEmbedded(h.contentId) && lex.passesTermFloor(h)) lexKept.push(h);
     }
-  } else if (opts.lexMinTermScore !== undefined) {
-    lexKept = lexHits.filter(passesTermFloor);
+  } else if (params.lexMinTermScore !== undefined) {
+    lexKept = lex.lexHits.filter(lex.passesTermFloor);
   }
 
   // Carry the vector distance onto the fused hit whichever list it came from first, so
@@ -975,15 +1001,129 @@ export async function recall(
     const d = knnDistance.get(h.contentId);
     return h.distance === undefined && d !== undefined ? { ...h, distance: d } : h;
   });
-  return finalize(
+  return {
+    hits: finalizeRead(db, params.query, fused, source, limit, params.nowMs),
+    space: q.space,
+  };
+}
+
+/**
+ * Pure DB-side read path for `recall()`, runnable inside the read-only `worker_threads`
+ * worker or directly on main-thread `db`. Performs zero LLM calls and zero `recall_log` writes.
+ */
+export function executeRecallRead(db: RobinDb, params: RecallReadParams): RecallReadResult {
+  const limit = params.limit ?? 10;
+  const mode = params.mode ?? 'hybrid';
+  const source = params.source ?? 'manual';
+  const kinds = params.kinds && params.kinds.length > 0 ? params.kinds : undefined;
+  const fetchLimit = resolveFetchLimit(limit, source, kinds);
+  const caps = getSchemaCaps(db);
+  const lex = prepareLexStage(
+    db,
+    params.query,
+    kinds,
+    params.lexMatch,
+    params.lexMinTermScore,
+    fetchLimit,
+    caps,
+  );
+  const q: QueryEmbedding | null =
+    mode === 'lex' || !params.queryEmbedding
+      ? null
+      : params.space && params.queryEmbedding.space !== params.space
+        ? null
+        : params.queryEmbedding;
+  return finishRecallRead(db, params, lex, caps, limit, fetchLimit, mode, source, kinds, q);
+}
+
+export async function recall(
+  db: RobinDb,
+  llm: LLMDispatcher | null,
+  query: string,
+  opts: RecallOptions = {},
+): Promise<RecallHit[]> {
+  const limit = opts.limit ?? 10;
+  const mode = opts.mode ?? (llm ? 'hybrid' : 'lex');
+  const source = opts.source ?? 'manual';
+  const sessionId = opts.sessionId;
+  const kinds = opts.kinds && opts.kinds.length > 0 ? opts.kinds : undefined;
+  const fetchLimit = resolveFetchLimit(limit, source, kinds);
+
+  // At most one embed per recall, and none when the caller already embedded (or already
+  // failed to: `query: null`). Launch BEFORE synchronous FTS5 so embed network/Ollama I/O
+  // overlaps with lexical search. `startCachedQueryEmbed` attaches `.catch(() => null)` so
+  // synchronous errors before `await` never produce an unhandledRejection.
+  const supplied: QueryEmbedding | null | undefined =
+    opts.query !== undefined
+      ? opts.query
+      : opts.queryEmbedding !== undefined
+        ? { vec: opts.queryEmbedding, space: 'gemini' }
+        : undefined;
+  const embedHandle =
+    mode !== 'lex' && llm && supplied === undefined
+      ? startCachedQueryEmbed(
+          llm,
+          query.slice(0, MAX_EMBED_QUERY_CHARS),
+          {
+            preferLocal: opts.preferLocal ?? false,
+            ...(opts.space ? { only: opts.space } : {}),
+          },
+          opts.embedCache,
+        )
+      : undefined;
+
+  const caps = getSchemaCaps(db);
+  const lex = prepareLexStage(
     db,
     query,
-    fused,
+    kinds,
+    opts.lexMatch,
+    opts.lexMinTermScore,
+    fetchLimit,
+    caps,
+  );
+
+  const q: QueryEmbedding | null =
+    mode === 'lex' || !llm
+      ? null
+      : supplied !== undefined
+        ? supplied && (!opts.space || supplied.space === opts.space)
+          ? supplied
+          : null
+        : (embedHandle?.hit ?? (embedHandle?.promise ? await embedHandle.promise : null));
+
+  const readResult = finishRecallRead(
+    db,
+    {
+      query,
+      limit,
+      mode,
+      maxDistance: opts.maxDistance,
+      source,
+      kinds,
+      lexMatch: opts.lexMatch,
+      lexMaxDistance: opts.lexMaxDistance,
+      lexMinTermScore: opts.lexMinTermScore,
+      space: opts.space,
+    },
+    lex,
+    caps,
+    limit,
+    fetchLimit,
+    mode,
+    source,
+    kinds,
+    q,
+  );
+  logRecall(
+    db,
+    query,
+    readResult.hits,
     source,
     sessionId,
     opts.onLogged,
     opts.deferLog,
-    q.space,
-    limit,
+    readResult.space,
   );
+  return readResult.hits;
 }

@@ -7,6 +7,9 @@ import { buildDispatcherFromConfig } from '../../brain/llm/build-dispatcher.ts';
 import type { LLMDispatcher } from '../../brain/llm/dispatcher.ts';
 import { closeDb, openDb, type RobinDb } from '../../brain/memory/db.ts';
 import { allMigrations, applyMigrations } from '../../brain/memory/migrations/index.ts';
+import { QueryEmbedCache } from '../../brain/memory/query-embed-cache.ts';
+import { RecallLogQueue } from '../../brain/memory/recall-log-queue.ts';
+import { RecallReadWorker } from '../../brain/memory/recall-worker.ts';
 import type { WatcherHandle } from '../../integrations/_runtime/watch.ts';
 import { readRole, roleHoldsWork } from '../../lib/cloud/role.ts';
 import { createLogger } from '../../lib/logging/logger.ts';
@@ -77,6 +80,8 @@ export interface DaemonRunOptions {
   foreground?: boolean;
   /** Override the HTTP hook/health port. Falls back to ROBIN_DAEMON_HTTP_PORT, then 41273. Use 0 to bind an OS-assigned port (useful in tests). */
   httpPort?: number;
+  /** Override SQLite DB path (e.g. ':memory:' in tests). Defaults to `dbFilePath(userData)`. */
+  dbPath?: string;
   /** Test seams (cloud role): DB opener, scheduler constructor, process exit. */
   openDb?: typeof openDb;
   schedulerFactory?: (opts: ConstructorParameters<typeof Scheduler>[0]) => Scheduler;
@@ -93,6 +98,9 @@ export class Daemon {
   private handlers = new Map<string, JobHandler>();
   private llm?: LLMDispatcher;
   private http?: HttpHandle;
+  private readWorker?: RecallReadWorker;
+  private logQueue?: RecallLogQueue;
+  private embedCache?: QueryEmbedCache;
   private integrationWatcher?: WatcherHandle;
   private integrationCleanup?: () => Promise<void>;
   private healthMonitor?: import('./health-monitor.ts').HealthMonitor;
@@ -156,7 +164,7 @@ export class Daemon {
       file: join(userData, 'observability', 'logs', 'daemon.log'),
     });
 
-    const dbPath = dbFilePath(userData);
+    const dbPath = opts.dbPath ?? dbFilePath(userData);
     this.db = (opts.openDb ?? openDb)(dbPath);
     applyMigrations(this.db, allMigrations);
 
@@ -286,12 +294,27 @@ export class Daemon {
         : undefined;
       const httpPort =
         opts.httpPort ?? (envPort != null && envPort >= 0 && envPort <= 65535 ? envPort : 41273);
+      this.logQueue = new RecallLogQueue(db);
+      this.embedCache = new QueryEmbedCache();
+      // A worker thread cannot share an in-memory DB; skip RecallReadWorker when `:memory:`.
+      const isMemoryDb = dbPath === ':memory:' || db.memory || db.name === ':memory:';
+      if (!isMemoryDb) {
+        const workerDbPath = db.name && db.name !== '' ? db.name : dbPath;
+        try {
+          this.readWorker = new RecallReadWorker(workerDbPath);
+        } catch (err) {
+          this.log.warn({ err }, 'recall read worker failed to start; using main-thread db');
+        }
+      }
       this.http = await startHttpServer({
         db,
         llm: this.llm ?? null,
         userData,
         port: httpPort,
         isHealthy: () => this.running,
+        readWorker: this.readWorker,
+        logQueue: this.logQueue,
+        embedCache: this.embedCache,
         onHook: async (kind, payload) => {
           // Hook receipts are operational acks, not memories. We log them (pino) but do
           // NOT persist them as events — the previous `writeTelemetry('invariant.check',
@@ -349,6 +372,14 @@ export class Daemon {
       });
       this.log.info({ port: this.http.port }, 'http server listening');
     } catch (err) {
+      this.logQueue?.close();
+      this.logQueue = undefined;
+      if (this.readWorker) {
+        await this.readWorker.close().catch(() => {});
+        this.readWorker = undefined;
+      }
+      this.embedCache?.clear();
+      this.embedCache = undefined;
       this.log.warn({ err }, 'http server start failed; continuing without hooks');
     }
 
@@ -547,6 +578,18 @@ export class Daemon {
     if (this.http) {
       await this.http.close();
     }
+    if (this.logQueue) {
+      this.logQueue.close();
+      this.logQueue = undefined;
+    }
+    if (this.readWorker) {
+      await this.readWorker.close();
+      this.readWorker = undefined;
+    }
+    if (this.embedCache) {
+      this.embedCache.clear();
+      this.embedCache = undefined;
+    }
     if (this.integrationWatcher) {
       await this.integrationWatcher.close();
     }
@@ -580,5 +623,9 @@ export class Daemon {
 
   getHttpPort(): number | undefined {
     return this.http?.port;
+  }
+
+  getRecallReadWorker(): RecallReadWorker | undefined {
+    return this.readWorker;
   }
 }

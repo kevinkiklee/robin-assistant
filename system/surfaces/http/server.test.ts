@@ -1,13 +1,18 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { buildPrimer } from '../../brain/cognition/primer.ts';
+import { LLMDispatcher } from '../../brain/llm/dispatcher.ts';
+import type { LLMProvider } from '../../brain/llm/types.ts';
 import { __resetAutoRecallCache } from '../../brain/memory/auto-recall.ts';
 import { closeDb, openDb } from '../../brain/memory/db.ts';
 import { allMigrations, applyMigrations } from '../../brain/memory/migrations/index.ts';
+import { QueryEmbedCache } from '../../brain/memory/query-embed-cache.ts';
+import { RecallLogQueue } from '../../brain/memory/recall-log-queue.ts';
+import { RecallReadWorker } from '../../brain/memory/recall-worker.ts';
 import { getAgySession, upsertAgySession } from '../../lib/agy-session-registry.ts';
 import { createAgyHookHandlers, startHttpServer } from './server.ts';
 
@@ -971,6 +976,104 @@ test('http: agy hooks fail closed when cwd and workspacePaths are absent', async
     } finally {
       await h.close();
       closeDb(db);
+    }
+  });
+});
+
+test('http: HttpServerDeps forwards readWorker, logQueue, and embedCache on hook routes', async () => {
+  __resetAutoRecallCache();
+  const { userData, db } = freshUserData();
+  const dbPath = join(userData, 'state', 'db', 'robin.sqlite');
+  const allowedDir = join(userData, 'allowed-repo');
+  mkdirSync(allowedDir, { recursive: true });
+
+  let embedCalls = 0;
+  const provider: LLMProvider = {
+    name: 'mock',
+    capabilities: new Set(['embed']),
+    meta: { contextWindow: 0, inputPricePerM: 0, outputPricePerM: 0 },
+    embedModelId: 'gemini-embed-001',
+    invoke: async () => {
+      throw new Error('no invoke');
+    },
+    embed: async () => {
+      embedCalls++;
+      return [new Array(3072).fill(0.1)];
+    },
+  };
+  const llm = new LLMDispatcher();
+  llm.register('g', provider);
+  llm.assign('embed', 'g');
+
+  const readWorker = new RecallReadWorker(dbPath);
+  const logQueue = new RecallLogQueue(db, { flushIntervalMs: 60_000, maxBatch: 32 });
+  const embedCache = new QueryEmbedCache();
+  let workerCalls = 0;
+  const origRunAutoSlices = readWorker.runAutoSlices.bind(readWorker);
+  readWorker.runAutoSlices = async (req) => {
+    workerCalls++;
+    return origRunAutoSlices(req);
+  };
+
+  await withEnv({ ROBIN_USER_DATA_DIR: userData, ROBIN_ALLOWED_CWDS: allowedDir }, async () => {
+    const h = await startHttpServer({
+      db,
+      llm,
+      userData,
+      port: 0,
+      isHealthy: () => true,
+      readWorker,
+      logQueue,
+      embedCache,
+    });
+    try {
+      const ups = await postUps(h.port, {
+        prompt: 'which yarn should I use tonight',
+        session_id: 'deps-ups',
+        cwd: allowedDir,
+      });
+      assert.match(ups.hookSpecificOutput.additionalContext ?? '', /Acme Trail Saddle/);
+      assert.equal(embedCalls, 1);
+      assert.equal(workerCalls, 1);
+      assert.equal(embedCache.size, 1);
+      assert.equal(
+        (db.prepare('SELECT COUNT(*) AS n FROM recall_log').get() as { n: number }).n,
+        0,
+        'logQueue defers recall_log insert on /hooks/user_prompt_submit',
+      );
+
+      // Repeat the same prompt on /hooks/agy/pre_invocation (fresh session) → cache hit!
+      __resetAutoRecallCache();
+      const agy = await postAgyHook(h.port, '/hooks/agy/pre_invocation', {
+        conversationId: 'deps-agy',
+        cwd: allowedDir,
+        lastUserInput: 'which yarn should I use tonight',
+        invocationNum: 1,
+      });
+      assert.match(agy.injectSteps?.[0]?.systemMessage?.systemMessage ?? '', /Acme Trail Saddle/);
+      assert.equal(embedCalls, 1, 'embedCache shared with /hooks/agy/pre_invocation');
+      assert.equal(workerCalls, 2, 'readWorker called on /hooks/agy/pre_invocation');
+      assert.equal(
+        (db.prepare('SELECT COUNT(*) AS n FROM recall_log').get() as { n: number }).n,
+        0,
+        'logQueue defers recall_log insert on /hooks/agy/pre_invocation',
+      );
+
+      assert.equal(logQueue.flush(), 2);
+      const rows = db
+        .prepare('SELECT session_id, kept_json FROM recall_log ORDER BY id')
+        .all() as Array<{
+        session_id: string | null;
+        kept_json: string | null;
+      }>;
+      assert.equal(rows.length, 2);
+      assert.ok(rows.every((r) => r.kept_json !== null));
+    } finally {
+      await h.close();
+      logQueue.close();
+      await readWorker.close();
+      closeDb(db);
+      rmSync(userData, { recursive: true, force: true });
     }
   });
 });

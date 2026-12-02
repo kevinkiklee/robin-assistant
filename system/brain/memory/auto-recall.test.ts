@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -15,12 +15,15 @@ import {
   isSensitiveDoc,
   LOCAL_AUTO_RECALL_MAX_DISTANCE,
 } from './auto-recall.ts';
+import { believe } from './belief.ts';
 import { closeDb, openDb } from './db.ts';
 import { ingest } from './ingest.ts';
 import { allMigrations, applyMigrations } from './migrations/index.ts';
 import { embedCacheKey, QueryEmbedCache } from './query-embed-cache.ts';
 import { RecallLogQueue } from './recall-log-queue.ts';
+import { RecallReadWorker } from './recall-worker.ts';
 import { LOCAL_VEC_DIMS, writeLocalVec } from './vec-local.ts';
+import { quantizeToInt8Json } from './vec-quantize.ts';
 
 // Fixtures name the operator "Sam"; pin the profile so the name-aware topic and
 // claim filters see it instead of whatever user-data/config/operator.yaml holds.
@@ -1850,4 +1853,141 @@ test('composeAutoRecall: Layer 1 executes synchronously while embed Promise is s
   assert.doesNotMatch(out, /Version TWO after embed/);
 
   closeDb(db);
+});
+
+// ── Read worker offloading & crash fallback (fast-recall T5) ───────────────────
+
+test('composeAutoRecall: readWorker matches direct-DB output and falls back cleanly on crash', async () => {
+  __resetAutoRecallCache();
+  const { userData, db } = makeEnv();
+  const dbPath = join(userData, 'state', 'db', 'robin.sqlite');
+  writeDoc(userData, 'content/knowledge/knitting.md', '# Knitting\nMerino yarn weight chart');
+  writeYaml(userData, KNIT_YAML);
+  writePolicies(
+    userData,
+    'behavior:\n  injectHabits: true\nrecommendations:\n  injectOpenLoops: true\nfollowups:\n  enabled: true\n',
+  );
+
+  const b = believe(db, null, {
+    topic: 'yarn-gauge',
+    claim: 'Sam knits worsted yarn at 20 stitches per 10cm',
+    confidence: 0.9,
+    date: '2026-06-05',
+  });
+  const bContentId = (
+    db.prepare(`SELECT content_ref FROM events WHERE id = ?`).get(b.eventId) as {
+      content_ref: number;
+    }
+  ).content_ref;
+  const vec3072 = new Array<number>(3072).fill(0);
+  vec3072[0] = 0.25;
+  db.prepare(`INSERT INTO events_vec(rowid, tier, embedding) VALUES (?, ?, vec_int8(?))`).run(
+    BigInt(bContentId),
+    1n,
+    quantizeToInt8Json(vec3072),
+  );
+  addCorrectionWithVec(db, 'Never machine-dry hand-knit merino sweaters.', vec3072);
+  insertHabit(db, {
+    statement: 'Sam knits swatches before starting sweaters',
+    domain: 'creative',
+    patternKind: 'preference',
+    confidence: 0.85,
+    status: 'soft',
+    embedding: vec3072,
+  });
+  insertRecommendation(db, {
+    subject: 'Acme Circular Needles',
+    claim: 'buy the 4mm bamboo interchangeable set',
+    verdict: 'buy',
+    domain: 'creative',
+    confidence: 0.9,
+  });
+  insertRecommendation(db, {
+    kind: 'followup',
+    subject: 'check worsted yarn yardage for cardigan',
+    claim: 'check worsted yarn yardage for cardigan',
+    domain: 'creative',
+    confidence: 0.7,
+  });
+
+  const prompt = 'which yarn and Acme Circular Needles for worsted cardigan yardage?';
+  const llm = mockLLM(vec3072);
+
+  const directOut = await composeAutoRecall({
+    db,
+    llm,
+    prompt,
+    userData,
+  });
+  assert.ok(directOut);
+  assert.match(directOut, /Merino yarn weight chart/);
+  assert.match(directOut, /20 stitches per 10cm/);
+  assert.match(directOut, /Never machine-dry/);
+  assert.match(directOut, /knits swatches/);
+  assert.match(directOut, /Acme Circular Needles/);
+  assert.match(directOut, /follow-up #/);
+
+  const readWorker = new RecallReadWorker(dbPath);
+  const logQueue = new RecallLogQueue(db, { flushIntervalMs: 60_000, maxBatch: 32 });
+  const embedCache = new QueryEmbedCache();
+  try {
+    __resetAutoRecallCache();
+    const workerOut = await composeAutoRecall({
+      db,
+      llm,
+      prompt,
+      userData,
+      readWorker,
+      logQueue,
+      embedCache,
+    });
+    assert.equal(workerOut, directOut);
+    assert.equal(logQueue.flush(), 1);
+
+    // Mid-flight worker crash: in-flight runAutoSlices rejects, composeAutoRecall falls
+    // back to main-thread db, and subsequent call runs on the respawned healthy worker.
+    const origRun = readWorker.runAutoSlices.bind(readWorker);
+    let crashedOnce = false;
+    readWorker.runAutoSlices = async (req) => {
+      const pending = origRun(req);
+      if (!crashedOnce) {
+        crashedOnce = true;
+        void readWorker.__terminateWorkerForTest();
+      }
+      return pending;
+    };
+
+    __resetAutoRecallCache();
+    const fallbackOut = await composeAutoRecall({
+      db,
+      llm,
+      prompt,
+      userData,
+      readWorker,
+      logQueue,
+      embedCache,
+    });
+    assert.equal(crashedOnce, true);
+    assert.equal(fallbackOut, directOut);
+
+    // Next call uses the respawned worker cleanly.
+    readWorker.runAutoSlices = origRun;
+    __resetAutoRecallCache();
+    const recoveredOut = await composeAutoRecall({
+      db,
+      llm,
+      prompt,
+      userData,
+      readWorker,
+      logQueue,
+      embedCache,
+    });
+    assert.equal(recoveredOut, directOut);
+    assert.equal(readWorker.isReady, true);
+  } finally {
+    logQueue.close();
+    await readWorker.close();
+    closeDb(db);
+    rmSync(userData, { recursive: true, force: true });
+  }
 });

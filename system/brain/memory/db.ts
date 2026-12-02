@@ -36,12 +36,22 @@ export function registerDbInit(fn: Init): () => void {
   return register(inits, fn);
 }
 
+function configureDb(db: RobinDb, initConnection: (conn: RobinDb) => void): RobinDb {
+  try {
+    sqliteVec.load(db);
+    initConnection(db);
+    for (const init of [...inits]) init(db);
+  } catch (err) {
+    db.close();
+    throw err;
+  }
+  return db;
+}
+
 export function openDb(path: string): RobinDb {
   for (const g of [...guards]) g(path);
   mkdirSync(dirname(path), { recursive: true });
-  const db = new Database(path);
-  try {
-    sqliteVec.load(db);
+  return configureDb(new Database(path), (db) => {
     db.pragma('journal_mode = WAL');
     db.pragma('foreign_keys = ON');
     db.pragma('synchronous = NORMAL');
@@ -49,12 +59,20 @@ export function openDb(path: string): RobinDb {
     // Auto-checkpoints reset the WAL but never shrink the file, so it sat at
     // its 659 MB high-water mark (10/28). This truncates it after each reset.
     db.pragma(`journal_size_limit = ${64 * 1024 * 1024}`);
-    for (const init of [...inits]) init(db);
-  } catch (err) {
-    db.close();
-    throw err;
-  }
-  return db;
+  });
+}
+
+/**
+ * Open an existing SQLite DB in read-only mode (`{ readonly: true }`, `query_only = ON`)
+ * while still running registered lab guards and connection init hooks.
+ */
+export function openReadOnlyDb(path: string, opts: { busyTimeoutMs?: number } = {}): RobinDb {
+  for (const g of [...guards]) g(path);
+  const busyTimeout = Math.max(0, opts.busyTimeoutMs ?? 1000);
+  return configureDb(new Database(path, { readonly: true }), (db) => {
+    db.pragma('query_only = ON');
+    db.pragma(`busy_timeout = ${busyTimeout}`);
+  });
 }
 
 export function closeDb(db: RobinDb): void {

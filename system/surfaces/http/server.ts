@@ -5,6 +5,9 @@ import { buildPrimer } from '../../brain/cognition/primer.ts';
 import type { LLMDispatcher } from '../../brain/llm/dispatcher.ts';
 import { composeAutoRecall } from '../../brain/memory/auto-recall.ts';
 import type { RobinDb } from '../../brain/memory/db.ts';
+import type { QueryEmbedCache } from '../../brain/memory/query-embed-cache.ts';
+import type { RecallLogQueue } from '../../brain/memory/recall-log-queue.ts';
+import type { RecallReadWorker } from '../../brain/memory/recall-worker.ts';
 import { getAgySession, upsertAgySession } from '../../lib/agy-session-registry.ts';
 import { createLogger } from '../../lib/logging/logger.ts';
 import {
@@ -22,6 +25,12 @@ export interface HttpServerDeps {
   port?: number;
   onHook?: (kind: string, payload: unknown) => Promise<void> | void;
   isHealthy: () => boolean;
+  /** Off-thread SQLite read worker for non-blocking recall / auto-recall queries. */
+  readWorker?: RecallReadWorker;
+  /** Deferred batched writer for `recall_log`. */
+  logQueue?: RecallLogQueue;
+  /** Bounded LRU/TTL cache for query embeddings. */
+  embedCache?: QueryEmbedCache;
 }
 
 export interface HttpHandle {
@@ -121,7 +130,7 @@ export interface AgyHookHandlers {
  * Separated from the HTTP socket listener for readability and in-process unit testing.
  */
 export function createAgyHookHandlers(
-  deps: Pick<HttpServerDeps, 'db' | 'llm' | 'userData'>,
+  deps: Pick<HttpServerDeps, 'db' | 'llm' | 'userData' | 'readWorker' | 'logQueue' | 'embedCache'>,
 ): AgyHookHandlers {
   const lastPromptHash = new Map<string, string>();
 
@@ -199,6 +208,9 @@ export function createAgyHookHandlers(
               sessionId: fields.conversationId,
               cwd: fields.effectiveCwd,
               userData: deps.userData,
+              readWorker: deps.readWorker,
+              logQueue: deps.logQueue,
+              embedCache: deps.embedCache,
             })) ?? '';
         } catch {
           recalled = '';
@@ -371,6 +383,9 @@ export async function startHttpServer(deps: HttpServerDeps): Promise<HttpHandle>
                 sessionId,
                 cwd,
                 userData: deps.userData,
+                readWorker: deps.readWorker,
+                logQueue: deps.logQueue,
+                embedCache: deps.embedCache,
               });
               additionalContext = ctx ?? '';
             }
