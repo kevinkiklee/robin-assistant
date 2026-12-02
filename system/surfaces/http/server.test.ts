@@ -8,11 +8,15 @@ import { buildPrimer } from '../../brain/cognition/primer.ts';
 import { LLMDispatcher } from '../../brain/llm/dispatcher.ts';
 import type { LLMProvider } from '../../brain/llm/types.ts';
 import { __resetAutoRecallCache } from '../../brain/memory/auto-recall.ts';
+import { believe } from '../../brain/memory/belief.ts';
 import { closeDb, openDb } from '../../brain/memory/db.ts';
+import { ingest } from '../../brain/memory/ingest.ts';
 import { allMigrations, applyMigrations } from '../../brain/memory/migrations/index.ts';
 import { QueryEmbedCache } from '../../brain/memory/query-embed-cache.ts';
+import type { RecallHit } from '../../brain/memory/recall.ts';
 import { RecallLogQueue } from '../../brain/memory/recall-log-queue.ts';
 import { RecallReadWorker } from '../../brain/memory/recall-worker.ts';
+import { LOCAL_VEC_DIMS, writeLocalVec } from '../../brain/memory/vec-local.ts';
 import { getAgySession, upsertAgySession } from '../../lib/agy-session-registry.ts';
 import { createAgyHookHandlers, startHttpServer } from './server.ts';
 
@@ -1076,4 +1080,300 @@ test('http: HttpServerDeps forwards readWorker, logQueue, and embedCache on hook
       rmSync(userData, { recursive: true, force: true });
     }
   });
+});
+
+test('http: POST /recall enforces Host/Origin gate and validates query (400 on missing/empty)', async () => {
+  const db = freshDb();
+  const h = await startHttpServer({ db, llm: null, port: 0, isHealthy: () => true });
+  try {
+    const local = `127.0.0.1:${h.port}`;
+    assert.equal(
+      await rawRequest(
+        h.port,
+        '/recall',
+        { host: local, origin: 'https://evil.example', 'content-type': 'application/json' },
+        'POST',
+      ),
+      403,
+    );
+    assert.equal(
+      await rawRequest(
+        h.port,
+        '/recall',
+        { host: `evil.example:${h.port}`, 'content-type': 'application/json' },
+        'POST',
+      ),
+      403,
+    );
+
+    for (const badBody of [{}, { query: '' }, { query: '   ' }, { query: 42 }]) {
+      const res = await fetch(`http://${h.host}:${h.port}/recall`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(badBody),
+      });
+      assert.equal(res.status, 400, JSON.stringify(badBody));
+    }
+
+    const malformed = await fetch(`http://${h.host}:${h.port}/recall`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{not json',
+    });
+    assert.equal(malformed.status, 400);
+  } finally {
+    await h.close();
+    closeDb(db);
+  }
+});
+
+test('http: POST /recall returns enriched manual RecallHit[] with session dedup, curated filter, and strict space:local', async () => {
+  const { userData, db } = freshUserData();
+  const lq = new Array(LOCAL_VEC_DIMS).fill(0);
+  lq[0] = 0.25;
+
+  let geminiCalls = 0;
+  let localCalls = 0;
+  const mk = (name: 'gemini' | 'local', vec: number[]): LLMProvider => ({
+    name,
+    capabilities: new Set(['embed']),
+    meta: { contextWindow: 0, inputPricePerM: 0, outputPricePerM: 0 },
+    embedModelId: name === 'local' ? 'qwen3-embedding:0.6b' : 'gemini-embed-001',
+    invoke: async () => {
+      throw new Error('no invoke');
+    },
+    embed: async () => {
+      if (name === 'gemini') {
+        geminiCalls++;
+        return [vec];
+      }
+      localCalls++;
+      return [vec];
+    },
+  });
+  const llm = new LLMDispatcher();
+  llm.register('g', mk('gemini', new Array(3072).fill(0.1)));
+  llm.register('l', mk('local', lq));
+  llm.assign('embed', 'g');
+  llm.assign('embed-local', 'l');
+
+  const belief = believe(db, null, {
+    topic: 'cycling.tire.width',
+    claim: 'Gravel bike runs 40mm tubeless tires for sourdough delivery routes',
+    confidence: 0.92,
+  });
+  const beliefContentId = (
+    db.prepare('SELECT content_ref FROM events WHERE id = ?').get(belief.eventId) as {
+      content_ref: number;
+    }
+  ).content_ref;
+  writeLocalVec(db, beliefContentId, lq);
+
+  ingest(db, null, {
+    kind: 'session.captured',
+    source: 'capture',
+    content: '[USER] <local-command-caveat> ignore this harness noise about sourdough',
+  });
+  const duplicateSessionText =
+    'Discussed sourdough baking schedule and weekend gravel ride loop starting at dawn with hydration notes '.repeat(
+      2,
+    );
+  ingest(db, null, { kind: 'session.captured', source: 'capture', content: duplicateSessionText });
+  ingest(db, null, { kind: 'session.captured', source: 'capture', content: duplicateSessionText });
+
+  const h = await startHttpServer({ db, llm, userData, port: 0, isHealthy: () => true });
+  try {
+    const res = await fetch(`http://${h.host}:${h.port}/recall`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ query: 'sourdough', mode: 'hybrid', space: 'local', limit: 10 }),
+    });
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as { hits: RecallHit[]; space: string; latencyMs: number };
+    assert.equal(body.space, 'local');
+    assert.equal(typeof body.latencyMs, 'number');
+    assert.equal(geminiCalls, 0, 'strict space: local never calls Gemini');
+    assert.equal(localCalls, 1);
+
+    const beliefHit = body.hits.find((x) => x.kind === 'belief.update');
+    assert.ok(beliefHit, 'belief hit included');
+    assert.equal(beliefHit.confidence, 0.92);
+    assert.equal(typeof beliefHit.ageDays, 'number');
+    assert.equal(typeof beliefHit.distance, 'number');
+
+    const sessionHits = body.hits.filter((x) => x.kind === 'session.captured');
+    assert.equal(sessionHits.length, 1, 'duplicate session collapsed and caveat dropped');
+
+    // Curated filter drops session.captured completely.
+    const curatedRes = await fetch(`http://${h.host}:${h.port}/recall`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        query: 'sourdough',
+        mode: 'lex',
+        curated: true,
+        space: 'local',
+      }),
+    });
+    assert.equal(curatedRes.status, 200);
+    const curatedBody = (await curatedRes.json()) as { hits: RecallHit[]; space: string };
+    assert.ok(curatedBody.hits.every((x) => x.kind !== 'session.captured'));
+    assert.equal(geminiCalls, 0);
+  } finally {
+    await h.close();
+    closeDb(db);
+    rmSync(userData, { recursive: true, force: true });
+  }
+});
+
+test('http: POST /recall strict space:local never falls back to Gemini when local embed fails', async () => {
+  const { userData, db } = freshUserData();
+  let geminiCalls = 0;
+  let localCalls = 0;
+  const llm = new LLMDispatcher();
+  llm.register('g', {
+    name: 'gemini',
+    capabilities: new Set(['embed']),
+    meta: { contextWindow: 0, inputPricePerM: 0, outputPricePerM: 0 },
+    invoke: async () => {
+      throw new Error('no invoke');
+    },
+    embed: async () => {
+      geminiCalls++;
+      return [new Array(3072).fill(0.1)];
+    },
+  });
+  llm.register('l', {
+    name: 'local',
+    capabilities: new Set(['embed']),
+    meta: { contextWindow: 0, inputPricePerM: 0, outputPricePerM: 0 },
+    invoke: async () => {
+      throw new Error('no invoke');
+    },
+    embed: async () => {
+      localCalls++;
+      throw new Error('ollama offline');
+    },
+  });
+  llm.assign('embed', 'g');
+  llm.assign('embed-local', 'l');
+  ingest(db, null, {
+    kind: 'knowledge.doc',
+    source: 'ingest-docs',
+    content: 'Merino wool cycling socks resist blisters',
+  });
+
+  const h = await startHttpServer({ db, llm, userData, port: 0, isHealthy: () => true });
+  try {
+    const res = await fetch(`http://${h.host}:${h.port}/recall`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ query: 'merino', mode: 'hybrid', space: 'local' }),
+    });
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as { hits: RecallHit[]; space: string };
+    assert.equal(localCalls, 1);
+    assert.equal(geminiCalls, 0, 'strict space: local must never fall back to Gemini');
+    assert.equal(body.space, 'lex');
+    assert.equal(body.hits.length, 1);
+  } finally {
+    await h.close();
+    closeDb(db);
+    rmSync(userData, { recursive: true, force: true });
+  }
+});
+
+test('http: POST /recall routes via readWorker + embedCache + logQueue and falls back to deps.db on worker error', async () => {
+  const { userData, db } = freshUserData();
+  const dbPath = join(userData, 'state', 'db', 'robin.sqlite');
+  let embedCalls = 0;
+  const llm = new LLMDispatcher();
+  llm.register('g', {
+    name: 'mock-gemini',
+    capabilities: new Set(['embed']),
+    meta: { contextWindow: 0, inputPricePerM: 0, outputPricePerM: 0 },
+    embedModelId: 'gemini-embed-001',
+    invoke: async () => {
+      throw new Error('no invoke');
+    },
+    embed: async () => {
+      embedCalls++;
+      return [new Array(3072).fill(0.1)];
+    },
+  });
+  llm.assign('embed', 'g');
+  ingest(db, null, {
+    kind: 'knowledge.doc',
+    source: 'ingest-docs',
+    content: 'Brioche dough rests overnight in the fridge',
+  });
+
+  const readWorker = new RecallReadWorker(dbPath);
+  const logQueue = new RecallLogQueue(db, { flushIntervalMs: 60_000, maxBatch: 32 });
+  const embedCache = new QueryEmbedCache();
+  let workerCalls = 0;
+  let shouldThrow = false;
+  const origRunRecall = readWorker.runRecall.bind(readWorker);
+  readWorker.runRecall = async (req) => {
+    workerCalls++;
+    if (shouldThrow) throw new Error('simulated worker crash');
+    return origRunRecall(req);
+  };
+
+  const h = await startHttpServer({
+    db,
+    llm,
+    userData,
+    port: 0,
+    isHealthy: () => true,
+    readWorker,
+    logQueue,
+    embedCache,
+  });
+  try {
+    const first = await fetch(`http://${h.host}:${h.port}/recall`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ query: 'brioche', mode: 'hybrid' }),
+    });
+    assert.equal(first.status, 200);
+    const firstBody = (await first.json()) as { hits: RecallHit[]; space: string };
+    assert.equal(firstBody.hits.length, 1);
+    assert.equal(workerCalls, 1);
+    assert.equal(embedCalls, 1);
+    assert.equal(embedCache.size, 1);
+    assert.equal(
+      (db.prepare('SELECT COUNT(*) AS n FROM recall_log').get() as { n: number }).n,
+      0,
+      'logQueue defers recall_log write',
+    );
+
+    // Worker throws + query is cached → falls back to deps.db and hits embedCache!
+    shouldThrow = true;
+    const second = await fetch(`http://${h.host}:${h.port}/recall`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ query: 'brioche', mode: 'hybrid' }),
+    });
+    assert.equal(second.status, 200);
+    const secondBody = (await second.json()) as { hits: RecallHit[]; space: string };
+    assert.equal(secondBody.hits.length, 1);
+    assert.equal(workerCalls, 2);
+    assert.equal(embedCalls, 1, 'cached query embedding reused on repeat & fallback');
+
+    assert.equal(logQueue.flush(), 2);
+    const logged = db.prepare('SELECT source FROM recall_log ORDER BY id').all() as Array<{
+      source: string;
+    }>;
+    assert.deepEqual(
+      logged.map((r) => r.source),
+      ['manual', 'manual'],
+    );
+  } finally {
+    await h.close();
+    logQueue.close();
+    await readWorker.close();
+    closeDb(db);
+    rmSync(userData, { recursive: true, force: true });
+  }
 });

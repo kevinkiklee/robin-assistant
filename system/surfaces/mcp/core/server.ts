@@ -76,6 +76,7 @@ import { dbFilePath, resolveUserDataDir } from '../../../lib/paths.ts';
 import { loadEnvFile } from '../../../lib/secrets/load-env.ts';
 import { VERSION } from '../../../lib/version.ts';
 import { defaultSkillRoots } from '../../../skills/_runtime/loader.ts';
+import { tryDaemonRecall } from '../../http/recall-client.ts';
 import {
   assertDeepHashCoherent,
   createReloadableDispatch,
@@ -184,6 +185,7 @@ export function offlineCoreOptions(): CoreServerOptions {
   return {
     allow: new Set<string>(OFFLINE_TOOLS),
     readOnly: true,
+    offline: true,
     provenance: { localModel: true },
   };
 }
@@ -237,6 +239,19 @@ export interface CoreServerOptions {
    * operator instead of committing.
    */
   origin?: WriteOrigin;
+  /**
+   * Strict offline-session marker (`robin mcp core --offline`). When true, `recall`
+   * passes strict `space: 'local'` and never falls back to Gemini.
+   */
+  offline?: boolean;
+  /**
+   * Try the daemon's `POST /recall` endpoint before falling back to in-process
+   * `recall(db, llm, ...)`. Default false so unit tests stay isolated; enabled by
+   * `system/surfaces/mcp/core/run.ts`.
+   */
+  daemonRecall?: boolean;
+  /** Override the daemon HTTP port (test-only). */
+  daemonPort?: number;
 }
 
 /**
@@ -257,6 +272,12 @@ export interface ToolCallbackDeps {
   origin: WriteOrigin;
   /** User-data dir; absent (tests) → recall never prefers the local space. */
   userData?: string;
+  /** Strict offline mode (`space: 'local'` only). */
+  offline?: boolean;
+  /** Opt-in daemon `POST /recall` fast path. */
+  daemonRecall?: boolean;
+  /** Optional daemon HTTP port override (tests). */
+  daemonPort?: number;
 }
 
 interface ToolConfig {
@@ -293,7 +314,8 @@ function recSessionCap(): SessionRecCounter {
 }
 
 export function buildToolCallbacks(deps: ToolCallbackDeps): Map<string, ToolCallbackEntry> {
-  const { db, llm, readOnly, provenance, userData, origin } = deps;
+  const { db, llm, readOnly, provenance, userData, origin, offline, daemonRecall, daemonPort } =
+    deps;
   const callbacks = new Map<string, ToolCallbackEntry>();
 
   function add<InputArgs extends undefined | ZodRawShapeCompat | AnySchema = undefined>(
@@ -324,15 +346,40 @@ export function buildToolCallbacks(deps: ToolCallbackDeps): Map<string, ToolCall
       }),
     },
     async ({ query, limit, mode, curated, kinds }) => {
+      const isOffline = offline === true;
       // Offline (or unreachable) → embed straight into the local space. The policy is
       // read per call so a mode flip takes effect without restarting the server.
-      const preferLocal = userData ? recallPrefersLocal(userData) : false;
+      const preferLocal = isOffline ? true : userData ? recallPrefersLocal(userData) : false;
       const effectiveKinds =
         kinds && kinds.length > 0 ? kinds : curated ? [...CURATED_RECALL_KINDS] : undefined;
+
+      if (daemonRecall === true) {
+        const daemonRes = await tryDaemonRecall(
+          {
+            query,
+            ...(limit !== undefined ? { limit } : {}),
+            ...(mode !== undefined ? { mode } : {}),
+            ...(effectiveKinds
+              ? { kinds: effectiveKinds }
+              : curated !== undefined
+                ? { curated }
+                : {}),
+            ...(isOffline ? { space: 'local' as const } : userData ? { preferLocal } : {}),
+          },
+          daemonPort !== undefined ? { port: daemonPort } : undefined,
+        );
+        if (daemonRes) {
+          return {
+            content: [{ type: 'text' as const, text: renderMemoryRows(daemonRes.hits, ['body']) }],
+          };
+        }
+      }
+
       const hits = await recall(db, llm, query, {
         limit,
         mode,
         preferLocal,
+        ...(isOffline ? { space: 'local' as const } : {}),
         ...(effectiveKinds ? { kinds: effectiveKinds } : {}),
       });
       return { content: [{ type: 'text' as const, text: renderMemoryRows(hits, ['body']) }] };
@@ -1593,6 +1640,9 @@ export function buildCoreServer(deps: CoreServerDeps, opts: CoreServerOptions = 
           provenance: opts.provenance,
           origin,
           userData: freshDeps.userData,
+          offline: opts.offline === true,
+          daemonRecall: opts.daemonRecall === true,
+          daemonPort: opts.daemonPort,
         });
         const table = new Map<string, ToolCb>();
         for (const [name, entry] of freshCallbacks) table.set(name, entry.cb);
@@ -1621,6 +1671,9 @@ export function buildCoreServer(deps: CoreServerDeps, opts: CoreServerOptions = 
     provenance: opts.provenance,
     origin,
     userData: deps.userData,
+    offline: opts.offline === true,
+    daemonRecall: opts.daemonRecall === true,
+    daemonPort: opts.daemonPort,
   });
   for (const [name, entry] of initial) {
     register(name, entry.config, entry.cb);

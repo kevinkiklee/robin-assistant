@@ -1,12 +1,7 @@
 #!/usr/bin/env node
 import { argv, exit } from 'node:process';
-import { Daemon } from '../../kernel/runtime/daemon.ts';
-import { resolveClients } from '../../lib/agy-plugin/install.ts';
 import { VERSION } from '../../lib/version.ts';
 import { loadCliEnv, loadsCliEnv } from './cli-env.ts';
-import { parseClientFlag, runHooksCommand, runMcpInstall } from './client-install.ts';
-import { printDoctorHuman, runDoctor } from './doctor.ts';
-import { runIncognito, runOffline, runOnline, runPause, runResume, runStatus } from './power.ts';
 
 function extractFlag(args: string[], prefix: string): string | undefined {
   const found = args.find((a) => a.startsWith(prefix));
@@ -348,6 +343,7 @@ async function main(): Promise<void> {
       }
       const json = args.includes('--json');
       const fix = args.includes('--fix');
+      const { printDoctorHuman, runDoctor } = await import('./doctor.ts');
       const report = await runDoctor({ version: VERSION, fix });
       if (json) {
         console.log(JSON.stringify(report, null, 2));
@@ -357,6 +353,7 @@ async function main(): Promise<void> {
         // current runtime state (formerly the separate `integrations`/`status`
         // commands), so one command answers "is everything OK?".
         const { runIntegrationsReport, printIntegrationsHuman } = await import('./integrations.ts');
+        const { runStatus } = await import('./power.ts');
         console.log('');
         printIntegrationsHuman(runIntegrationsReport());
         console.log('');
@@ -478,6 +475,7 @@ async function main(): Promise<void> {
         }
       }
       const fg = args.includes('--foreground') || args.includes('-f');
+      const { Daemon } = await import('../../kernel/runtime/daemon.ts');
       const daemon = new Daemon();
       // Register a simple test handler so end-to-end tests can verify the loop
       daemon.registerHandler('test.noop', async () => {
@@ -488,6 +486,7 @@ async function main(): Promise<void> {
     }
 
     case 'init': {
+      const { parseClientFlag } = await import('./client-install.ts');
       let client: string | undefined;
       try {
         client = parseClientFlag(args.slice(1));
@@ -513,6 +512,7 @@ async function main(): Promise<void> {
     }
 
     case 'pause': {
+      const { runPause } = await import('./power.ts');
       runPause();
       exit(0);
       break;
@@ -526,6 +526,7 @@ async function main(): Promise<void> {
     }
 
     case 'resume': {
+      const { runResume } = await import('./power.ts');
       runResume();
       exit(0);
       break;
@@ -534,6 +535,7 @@ async function main(): Promise<void> {
     case 'incognito': {
       const dur =
         extractFlag(args, '--for=') ?? (args[1] && !args[1].startsWith('-') ? args[1] : undefined);
+      const { runIncognito } = await import('./power.ts');
       runIncognito(dur);
       exit(0);
       break;
@@ -626,12 +628,14 @@ async function main(): Promise<void> {
     }
 
     case 'offline': {
+      const { runOffline } = await import('./power.ts');
       runOffline();
       exit(0);
       break;
     }
 
     case 'online': {
+      const { runOnline } = await import('./power.ts');
       runOnline();
       exit(0);
       break;
@@ -871,6 +875,7 @@ async function main(): Promise<void> {
     }
 
     case 'hooks': {
+      const { runHooksCommand } = await import('./client-install.ts');
       try {
         exit(runHooksCommand(args.slice(1)));
       } catch (err) {
@@ -917,6 +922,8 @@ async function main(): Promise<void> {
       }
       if (sub === 'install') {
         const mcpArgs = args.slice(2);
+        const { resolveClients } = await import('../../lib/agy-plugin/install.ts');
+        const { parseClientFlag, runMcpInstall } = await import('./client-install.ts');
         try {
           resolveClients(parseClientFlag(mcpArgs));
         } catch (err) {

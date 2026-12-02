@@ -1,21 +1,26 @@
-import { buildDispatcherFromConfig } from '../../brain/llm/build-dispatcher.ts';
 import type { LLMDispatcher } from '../../brain/llm/dispatcher.ts';
-import { closeDb, openDb } from '../../brain/memory/db.ts';
 import { expandQueryTokens } from '../../brain/memory/fts-query.ts';
-import { allMigrations, applyMigrations } from '../../brain/memory/migrations/index.ts';
-import { recallPrefersLocal } from '../../brain/memory/query-embed.ts';
-import {
-  CURATED_RECALL_KINDS,
-  type RecallHit,
-  type RecallOptions,
-  recall,
-} from '../../brain/memory/recall.ts';
+import type { RecallHit, RecallOptions } from '../../brain/memory/recall.ts';
 import { sliceToRelevantSection } from '../../brain/memory/section-slice.ts';
-import { loadModels } from '../../kernel/config/load.ts';
-import { dbFilePath, resolveUserDataDir } from '../../lib/paths.ts';
-import { loadEnvFile } from '../../lib/secrets/load-env.ts';
+import {
+  type DaemonRecallRequest,
+  type DaemonRecallResponse,
+  tryDaemonRecall,
+} from '../http/recall-client.ts';
 
 const CLI_SNIPPET_CHARS = 360;
+
+export interface RecallCliDeps {
+  tryDaemon?: (
+    req: DaemonRecallRequest,
+    opts?: { port?: number; timeoutMs?: number },
+  ) => Promise<DaemonRecallResponse | null>;
+  port?: number;
+  userData?: string;
+  stdout?: (line: string) => void;
+  stderr?: (line: string) => void;
+  exit?: (code: number) => never;
+}
 
 function flagValue(args: string[], prefix: string): string | undefined {
   return args.find((a) => a.startsWith(prefix))?.slice(prefix.length);
@@ -50,21 +55,51 @@ export function formatCliRecallSnippet(hit: RecallHit, query: string): string {
   return `${start > 0 ? '…' : ''}${compact.slice(start, end)}${end < compact.length ? '…' : ''}`;
 }
 
+function printHits(
+  hits: RecallHit[],
+  query: string,
+  debug: boolean,
+  stdout: (line: string) => void,
+): void {
+  if (hits.length === 0) {
+    stdout('(no hits)');
+    return;
+  }
+  hits.forEach((h, i) => {
+    const tags = [h.source, h.kind].filter(Boolean).join(' ');
+    let head = `${i + 1}. [${tags}] score=${h.score.toFixed(4)}`;
+    if (debug) {
+      if (h.distance !== undefined) head += ` distance≈${h.distance.toFixed(4)}`;
+      else if (h.source === 'vec') head += ` distance≈${(1 - h.score).toFixed(4)}`;
+      if (h.ageDays !== undefined) head += ` age=${h.ageDays}d`;
+      if (h.confidence != null) head += ` conf=${h.confidence}`;
+    }
+    stdout(head);
+    stdout(`   ${formatCliRecallSnippet(h, query)}`);
+  });
+}
+
 /**
- * `robin recall [--debug] [--curated] [--kinds=a,b] [--limit=N] [--mode=lex|vec|hybrid] <query…>`
+ * `robin recall [--debug] [--curated] [--kinds=a,b] [--limit=N] [--mode=lex|vec|hybrid] [--direct] [--gemini] <query…>`
  *
- * The first real CLI surface over `recall()`. Also the L2-floor tuning tool:
- * `robin recall --debug --mode=vec "<query>"` prints each vec hit's distance
- * (derived from `1 - score`), so the conservative `maxDistance` floor used by
- * auto-recall can be set from measured numbers rather than guessed.
+ * Routes via the daemon's warm `POST /recall` endpoint by default so repeated queries
+ * avoid cold DB/migration/dispatcher startup, falling back transparently to direct-DB
+ * `recall()` when `--direct` is set or the daemon is unreachable.
  */
-export async function runRecall(args: string[]): Promise<void> {
+export async function runRecall(args: string[], deps: RecallCliDeps = {}): Promise<void> {
+  const stdout = deps.stdout ?? ((line: string) => console.log(line));
+  const stderr = deps.stderr ?? ((line: string) => console.error(line));
+  const exit = deps.exit ?? ((code: number): never => process.exit(code));
+
   const debug = args.includes('--debug');
   const curated = args.includes('--curated');
+  const direct = args.includes('--direct');
+  const gemini = args.includes('--gemini');
   const kindsRaw = flagValue(args, '--kinds=');
   const limitRaw = flagValue(args, '--limit=');
   const modeRaw = flagValue(args, '--mode=');
-  const limit = limitRaw ? Number(limitRaw) : 10;
+  const parsedLimit = limitRaw ? Number(limitRaw) : 10;
+  const limit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.floor(parsedLimit) : 10;
   const mode: RecallOptions['mode'] | undefined =
     modeRaw === 'lex' || modeRaw === 'vec' || modeRaw === 'hybrid' ? modeRaw : undefined;
   const kinds = kindsRaw
@@ -72,22 +107,57 @@ export async function runRecall(args: string[]): Promise<void> {
         .split(',')
         .map((k) => k.trim())
         .filter(Boolean)
-    : curated
-      ? [...CURATED_RECALL_KINDS]
-      : undefined;
+    : undefined;
 
   const query = args
     .filter((a) => !a.startsWith('--'))
     .join(' ')
     .trim();
   if (!query) {
-    console.error(
-      'usage: robin recall [--debug] [--curated] [--kinds=a,b] [--limit=N] [--mode=lex|vec|hybrid] <query…>',
+    stderr(
+      'usage: robin recall [--debug] [--curated] [--kinds=a,b] [--limit=N] [--mode=lex|vec|hybrid] [--direct] [--gemini] <query…>',
     );
-    process.exit(2);
+    exit(2);
   }
 
-  const userData = resolveUserDataDir();
+  if (!direct) {
+    const daemonRes = await (deps.tryDaemon ?? tryDaemonRecall)(
+      {
+        query,
+        limit,
+        ...(mode ? { mode } : {}),
+        ...(kinds && kinds.length > 0 ? { kinds } : curated ? { curated: true } : {}),
+        ...(gemini ? { space: 'gemini' as const } : {}),
+      },
+      deps.port !== undefined ? { port: deps.port } : undefined,
+    );
+    if (daemonRes) {
+      printHits(daemonRes.hits, query, debug, stdout);
+      return;
+    }
+  }
+
+  const [
+    { buildDispatcherFromConfig },
+    { closeDb, openDb },
+    { allMigrations, applyMigrations },
+    { recallPrefersLocal },
+    { CURATED_RECALL_KINDS, recall },
+    { loadModels },
+    { dbFilePath, resolveUserDataDir },
+    { loadEnvFile },
+  ] = await Promise.all([
+    import('../../brain/llm/build-dispatcher.ts'),
+    import('../../brain/memory/db.ts'),
+    import('../../brain/memory/migrations/index.ts'),
+    import('../../brain/memory/query-embed.ts'),
+    import('../../brain/memory/recall.ts'),
+    import('../../kernel/config/load.ts'),
+    import('../../lib/paths.ts'),
+    import('../../lib/secrets/load-env.ts'),
+  ]);
+
+  const userData = deps.userData ?? resolveUserDataDir();
   // MCP servers / daemon load env at their entry points; a standalone CLI must too,
   // or the embed provider sees no GEMINI_API_KEY and vec recall silently degrades.
   loadEnvFile(userData);
@@ -97,37 +167,25 @@ export async function runRecall(args: string[]): Promise<void> {
   try {
     dispatcher = buildDispatcherFromConfig(loadModels(userData), { lenient: true, userData });
   } catch (err) {
-    console.error(`(no LLM dispatcher; lex-only) ${err instanceof Error ? err.message : err}`);
+    stderr(`(no LLM dispatcher; lex-only) ${err instanceof Error ? err.message : err}`);
   }
 
   const db = openDb(dbFilePath(userData));
   applyMigrations(db, allMigrations);
   try {
-    // Offline (or unreachable) → the local embedding space, as the MCP recall tool does.
-    const preferLocal = recallPrefersLocal(userData);
+    const effectiveKinds =
+      kinds && kinds.length > 0 ? kinds : curated ? [...CURATED_RECALL_KINDS] : undefined;
+    // Offline (or unreachable) → the local embedding space, unless --gemini forced.
+    const preferLocal = gemini ? false : recallPrefersLocal(userData);
     const hits = await recall(db, dispatcher, query, {
       limit,
       mode,
-      kinds,
+      kinds: effectiveKinds,
       source: 'manual',
       preferLocal,
+      ...(gemini ? { space: 'gemini' as const } : {}),
     });
-    if (hits.length === 0) {
-      console.log('(no hits)');
-      return;
-    }
-    hits.forEach((h, i) => {
-      const tags = [h.source, h.kind].filter(Boolean).join(' ');
-      let head = `${i + 1}. [${tags}] score=${h.score.toFixed(4)}`;
-      if (debug) {
-        if (h.distance !== undefined) head += ` distance≈${h.distance.toFixed(4)}`;
-        else if (h.source === 'vec') head += ` distance≈${(1 - h.score).toFixed(4)}`;
-        if (h.ageDays !== undefined) head += ` age=${h.ageDays}d`;
-        if (h.confidence != null) head += ` conf=${h.confidence}`;
-      }
-      console.log(head);
-      console.log(`   ${formatCliRecallSnippet(h, query)}`);
-    });
+    printHits(hits, query, debug, stdout);
   } finally {
     closeDb(db);
   }

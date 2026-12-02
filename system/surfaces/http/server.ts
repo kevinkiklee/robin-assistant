@@ -5,7 +5,21 @@ import { buildPrimer } from '../../brain/cognition/primer.ts';
 import type { LLMDispatcher } from '../../brain/llm/dispatcher.ts';
 import { composeAutoRecall } from '../../brain/memory/auto-recall.ts';
 import type { RobinDb } from '../../brain/memory/db.ts';
-import type { QueryEmbedCache } from '../../brain/memory/query-embed-cache.ts';
+import { type EmbedSpace, recallPrefersLocal } from '../../brain/memory/query-embed.ts';
+import {
+  type QueryEmbedCache,
+  startCachedQueryEmbed,
+} from '../../brain/memory/query-embed-cache.ts';
+import {
+  buildRecallLogEntry,
+  CURATED_RECALL_KINDS,
+  MAX_EMBED_QUERY_CHARS,
+  type RecallHit,
+  type RecallLogEntry,
+  type RecallOptions,
+  recall,
+  writeRecallLog,
+} from '../../brain/memory/recall.ts';
 import type { RecallLogQueue } from '../../brain/memory/recall-log-queue.ts';
 import type { RecallReadWorker } from '../../brain/memory/recall-worker.ts';
 import { getAgySession, upsertAgySession } from '../../lib/agy-session-registry.ts';
@@ -271,6 +285,127 @@ export function isLocalClientRequest(req: IncomingMessage, port: number): boolea
   return host === `127.0.0.1:${port}` || host === `localhost:${port}` || host === `[::1]:${port}`;
 }
 
+async function handleRecallRequest(
+  deps: HttpServerDeps,
+  body: string,
+): Promise<
+  | { status: 400; body: { error: string } }
+  | { status: 200; body: { hits: RecallHit[]; space: string; latencyMs: number } }
+> {
+  const startedAt = performance.now();
+  const payload = parseJsonObject(body);
+  const query = typeof payload.query === 'string' ? payload.query.trim() : '';
+  if (!query) {
+    return { status: 400, body: { error: 'query is required' } };
+  }
+
+  const limit =
+    typeof payload.limit === 'number' && Number.isFinite(payload.limit) && payload.limit > 0
+      ? Math.floor(payload.limit)
+      : 10;
+  const mode: RecallOptions['mode'] =
+    payload.mode === 'lex' || payload.mode === 'vec' || payload.mode === 'hybrid'
+      ? payload.mode
+      : undefined;
+  const rawKinds = Array.isArray(payload.kinds)
+    ? payload.kinds.filter((k): k is string => typeof k === 'string' && k.trim().length > 0)
+    : undefined;
+  const kinds =
+    rawKinds && rawKinds.length > 0
+      ? rawKinds
+      : payload.curated === true
+        ? [...CURATED_RECALL_KINDS]
+        : undefined;
+  const space: EmbedSpace | undefined =
+    payload.space === 'gemini' || payload.space === 'local' ? payload.space : undefined;
+  const preferLocal =
+    typeof payload.preferLocal === 'boolean'
+      ? payload.preferLocal
+      : deps.userData
+        ? recallPrefersLocal(deps.userData)
+        : false;
+
+  const llm = deps.llm ?? null;
+  const effectiveMode = mode ?? (llm ? 'hybrid' : 'lex');
+
+  const recordLog = (entry: RecallLogEntry): void => {
+    if (deps.logQueue) {
+      try {
+        deps.logQueue.enqueue(entry);
+      } catch {
+        // Logging is best-effort; never disrupt recall response.
+      }
+      return;
+    }
+    writeRecallLog(deps.db, entry);
+  };
+
+  let hits: RecallHit[];
+  let resultSpace = 'lex';
+
+  if (deps.readWorker) {
+    const embedHandle =
+      effectiveMode !== 'lex' && llm
+        ? startCachedQueryEmbed(
+            llm,
+            query.slice(0, MAX_EMBED_QUERY_CHARS),
+            { preferLocal, ...(space ? { only: space } : {}) },
+            deps.embedCache,
+          )
+        : undefined;
+    const queryEmbedding = embedHandle
+      ? (embedHandle.hit ?? (embedHandle.promise ? await embedHandle.promise : null))
+      : null;
+
+    try {
+      const workerResult = await deps.readWorker.runRecall({
+        query,
+        limit,
+        mode: effectiveMode,
+        source: 'manual',
+        kinds,
+        queryEmbedding,
+        space,
+      });
+      hits = workerResult.hits;
+      resultSpace = workerResult.space;
+      recordLog(buildRecallLogEntry(query, hits, 'manual', undefined, workerResult.space));
+    } catch {
+      hits = await recall(deps.db, llm, query, {
+        limit,
+        mode: effectiveMode,
+        kinds,
+        source: 'manual',
+        preferLocal,
+        space,
+        ...(effectiveMode !== 'lex' && llm ? { query: queryEmbedding } : {}),
+        embedCache: deps.embedCache,
+        deferLog: (entry) => {
+          resultSpace = entry.space;
+          recordLog(entry);
+        },
+      });
+    }
+  } else {
+    hits = await recall(deps.db, llm, query, {
+      limit,
+      mode: effectiveMode,
+      kinds,
+      source: 'manual',
+      preferLocal,
+      space,
+      embedCache: deps.embedCache,
+      deferLog: (entry) => {
+        resultSpace = entry.space;
+        recordLog(entry);
+      },
+    });
+  }
+
+  const latencyMs = Math.max(0, Math.round((performance.now() - startedAt) * 100) / 100);
+  return { status: 200, body: { hits, space: resultSpace, latencyMs } };
+}
+
 export async function startHttpServer(deps: HttpServerDeps): Promise<HttpHandle> {
   const agyHooks = createAgyHookHandlers(deps);
 
@@ -415,6 +550,11 @@ export async function startHttpServer(deps: HttpServerDeps): Promise<HttpHandle>
         }
         if (req.method === 'POST' && req.url === '/hooks/agy/stop') {
           sendJson(res, agyHooks.stop(await readBody(req)));
+          return;
+        }
+        if (req.method === 'POST' && req.url === '/recall') {
+          const result = await handleRecallRequest(deps, await readBody(req));
+          sendJson(res, result.body, result.status);
           return;
         }
         if (req.method === 'POST' && req.url?.startsWith('/hooks/')) {
