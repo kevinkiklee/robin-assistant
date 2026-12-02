@@ -171,6 +171,33 @@ test("install --sandbox: excludes robin only, and removes an older install's exc
   assert.deepEqual(read(f).sandbox.excludedCommands, ['docker *', 'robin *']);
 });
 
+test('re-install and uninstall remove a denyWrite path an older install wrote, so enabled goes back', () => {
+  const f = fixture({ model: 'x' });
+  installSecretSandbox(opts(f));
+  // An earlier install wrote `~/.ssh/config`; a later one denies all of `~/.ssh`.
+  const s = read(f);
+  s.sandbox.filesystem.denyWrite.push('~/.ssh/config');
+  writeFileSync(f.settingsPath, JSON.stringify(s, null, 2));
+  const rec = JSON.parse(readFileSync(sandboxSidecarPath(f.userData), 'utf8'));
+  rec.added.denyWrite = [...rec.added.denyWrite, '~/.ssh/config'];
+  writeFileSync(sandboxSidecarPath(f.userData), JSON.stringify(rec));
+  // Uninstall straight from that record.
+  uninstallSecretSandbox({ home: f.home, userData: f.userData });
+  assert.equal(readFileSync(f.settingsPath, 'utf8'), f.original);
+  // And via a re-install first, which must not orphan it.
+  installSecretSandbox(opts(f));
+  const s2 = read(f);
+  s2.sandbox.filesystem.denyWrite.push('~/.ssh/config');
+  writeFileSync(f.settingsPath, JSON.stringify(s2, null, 2));
+  const rec2 = JSON.parse(readFileSync(sandboxSidecarPath(f.userData), 'utf8'));
+  rec2.added.denyWrite = [...rec2.added.denyWrite, '~/.ssh/config'];
+  writeFileSync(sandboxSidecarPath(f.userData), JSON.stringify(rec2));
+  installSecretSandbox(opts(f));
+  assert.equal(read(f).sandbox.filesystem.denyWrite.includes('~/.ssh/config'), false);
+  uninstallSecretSandbox({ home: f.home, userData: f.userData });
+  assert.equal(readFileSync(f.settingsPath, 'utf8'), f.original);
+});
+
 test('re-install with a changed protected set replaces only Robin entries', () => {
   const f = fixture();
   installSecretSandbox(opts(f));

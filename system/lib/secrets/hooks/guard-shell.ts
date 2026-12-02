@@ -24,6 +24,8 @@ interface Word {
   redirect: boolean;
   /** An input redirect target (`< file`, `<> file`): the command reads it. */
   input: boolean;
+  /** Any redirect target but a plain `< file` (`>`, `>>`, `&>`, `<>`, here-docs, fd dups). */
+  output: boolean;
 }
 
 /** How a command joins the one before it. `group`: a subshell, brace group, substitution or keyword. */
@@ -82,6 +84,8 @@ function lexInto(
   let pendingRedirect = false;
   let input = false;
   let pendingInput = false;
+  let output = false;
+  let pendingOutput = false;
   let sep: Sep = depth > 0 ? 'group' : 'seq';
   let parens = 0;
 
@@ -92,6 +96,8 @@ function lexInto(
     pendingRedirect = false;
     input = pendingInput;
     pendingInput = false;
+    output = pendingOutput;
+    pendingOutput = false;
   };
   const flush = (): void => {
     if (lit !== '') parts.push({ t: 'lit', s: lit, glob });
@@ -106,7 +112,7 @@ function lexInto(
   const endWord = (): void => {
     flush();
     if (!inWord) return;
-    const w: Word = { parts, quoted, bare, redirect, input };
+    const w: Word = { parts, quoted, bare, redirect, input, output };
     parts = [];
     inWord = false;
     quoted = false;
@@ -264,6 +270,7 @@ function lexInto(
         endWord();
         pendingRedirect = true;
         pendingInput = false;
+        pendingOutput = true;
         i += src[i + 2] === '>' ? 2 : 1;
       } else endCmd('seq');
     } else if (c === '|') {
@@ -324,6 +331,7 @@ function lexInto(
       // `<` and `<>` open a file for reading; here-docs and fd dups don't.
       const op = src.slice(i, j);
       pendingInput = op === '<' || op === '<>';
+      pendingOutput = op !== '<';
       i = j - 1;
     } else {
       const mid = inWord;
@@ -363,6 +371,8 @@ export interface ShellWord {
   glob: boolean;
   /** Set (true) only on an input redirect target (`< file`): the command reads it. */
   input?: true;
+  /** Set (true) on any redirect target but a plain `< file`: the command may write it. */
+  output?: true;
 }
 
 export interface ShellCommand {
@@ -524,7 +534,13 @@ function expand(w: Word, st: State): ShellWord {
       resolved = false;
     }
   }
-  return w.input ? { text, resolved, glob, input: true } : { text, resolved, glob };
+  return {
+    text,
+    resolved,
+    glob,
+    ...(w.input ? { input: true as const } : {}),
+    ...(w.output ? { output: true as const } : {}),
+  };
 }
 
 function cdTargets(from: Set<string>, t: string): Set<string> {

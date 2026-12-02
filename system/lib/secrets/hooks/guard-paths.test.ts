@@ -256,6 +256,44 @@ test('scripts dir: shell commands naming secret-scripts/ are refused (best effor
   );
 });
 
+test('scripts dir: commands that cannot write pass; writers and wrapped commands are still refused', () => {
+  const { u, dir, paths } = scriptsTree();
+  const sidecar = join(u, 'state', 'runtime', 'secret-sandbox.json');
+  const lockedGlob = (cmd: string) => isProtectedAccess(tool('Bash', { command: cmd }, u), paths);
+  // Naming a protected path is still refused by the read checks, but not as a write.
+  for (const cmd of [
+    `ls ${sidecar}`,
+    `ls -la ${dir} 2>/dev/null | tail -1`,
+    `stat ${dir}/copy-now.js 2>&1`,
+    `wc -c ${dir}/copy-now.js >/dev/null`,
+    'ls state/runtime/secret-sandbox.json',
+    // Under an unknown `~` a grep could read a secret file: a read refusal.
+    'grep -l x ~/backups/* 2>/dev/null | head; read x',
+  ]) {
+    assert.notEqual(lockedGlob(cmd), SCRIPTS_WRITE_REASON, cmd);
+  }
+  for (const cmd of [
+    // A loop makes `~` unknown; a glob under it in a listing is still not a write.
+    'ls ~/backups/*; for f in a b; do echo "$f"; done',
+    'ls -t ~/backups/settings* 2>/dev/null | tail -5; read x',
+  ]) {
+    assert.equal(lockedGlob(cmd), null, cmd);
+  }
+  for (const cmd of [
+    `ls ${dir} > ${dir}/a.js`,
+    `cat /tmp/evil.js > ${dir}/copy-now.js`,
+    `echo x >> ${sidecar}`,
+    `cat /tmp/x 1<> ${dir}/a.js`,
+    `ls ${dir}; cp /tmp/evil.js ${dir}/a.js`,
+    `env -S 'cp /tmp/evil.js ${dir}/a.js' ls`,
+    `sudo ls ${dir}`,
+    `ls $(cp /tmp/evil.js ${dir}/a.js)`,
+    'ls ~/backups/*; read x; cp /tmp/evil.js ~/backups/*',
+  ]) {
+    assert.equal(lockedGlob(cmd), SCRIPTS_WRITE_REASON, cmd);
+  }
+});
+
 // ── logical vs kernel resolution (review fix round) ────────────────────────
 //
 // zsh/bash `cd` (and many tools) resolve `..` textually; the kernel resolves

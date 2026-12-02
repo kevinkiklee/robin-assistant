@@ -350,6 +350,13 @@ export const OPEN_DENY_WRITE: readonly string[] = [
   '~/.config/yarn',
 ];
 
+/**
+ * Open-mode denyWrite paths an earlier install wrote and a later one dropped
+ * (`~/.ssh/config` became all of `~/.ssh`). Still Robin's to remove, or they
+ * outlive the sidecar and keep `sandbox.enabled` on after uninstall.
+ */
+const LEGACY_OPEN_DENY_WRITE: readonly string[] = ['~/.ssh/config'];
+
 type SandboxList = 'denyRead' | 'denyWrite' | 'allowWrite' | 'deny' | 'excludedCommands';
 
 /** Where each list lives in settings.json, as the dry run prints it. */
@@ -623,7 +630,12 @@ function robinShaped(
     );
   }
   if (which === 'allowWrite') return entry === OPEN_ALLOW_WRITE;
-  if (which === 'denyWrite' && OPEN_DENY_WRITE.includes(entry)) return true;
+  if (
+    which === 'denyWrite' &&
+    (OPEN_DENY_WRITE.includes(entry) || LEGACY_OPEN_DENY_WRITE.includes(entry))
+  ) {
+    return true;
+  }
   if (which === 'deny' && PROJECT_ENV_READ_DENY.includes(entry)) return true;
   if (desired[which].includes(entry)) return true;
   const p = which === 'deny' ? rulePath(entry) : entry;

@@ -1266,10 +1266,55 @@ function inertSedScripts(c: ShellCommand, active: RegExp): Set<ShellWord> {
 }
 
 /**
+ * Commands that list or read and have no option that writes a file or runs
+ * another command. The write tripwire below skips them.
+ */
+const NON_WRITING_COMMANDS = new Set([
+  'ls',
+  'stat',
+  'wc',
+  'du',
+  'head',
+  'tail',
+  'cat',
+  'grep',
+  'egrep',
+  'fgrep',
+  'readlink',
+  'realpath',
+  'basename',
+  'dirname',
+  'echo',
+  'test',
+  '[',
+  'true',
+  'shasum',
+  'cksum',
+  'cmp',
+]);
+
+/** Redirect targets that write no file: the null device, the terminal, an fd dup. */
+const HARMLESS_REDIRECT_RE = /^(?:\/dev\/(?:null|stdout|stderr|tty)|\d+-?|-)$/;
+
+/**
+ * A command that can't write a file: a non-writing tool named directly (no
+ * wrapper, path or leading assignment, so `env -S '…' ls` doesn't pass) whose
+ * every output redirect goes nowhere.
+ */
+function cannotWrite(c: ShellCommand): boolean {
+  const head = c.words[0];
+  if (!head?.resolved || head.glob || head.input || head.output) return false;
+  if (head.text !== c.name || !NON_WRITING_COMMANDS.has(c.name)) return false;
+  return c.words.every((w) => !w.output || (w.resolved && HARMLESS_REDIRECT_RE.test(w.text)));
+}
+
+/**
  * A write into a locked dir (`secret-scripts/`): any edit tool, or a shell
  * command naming a path inside it. The shell half is a best-effort tripwire
  * (a variable or script file evades it); the 0400 files and the guard's own
- * mode/inode checks on the hashed script are the backstop.
+ * mode/inode checks on the hashed script are the backstop. Commands that can't
+ * write (`ls`, `stat`, `cat` without `>`) are not writes and pass this check;
+ * the read checks still see them.
  */
 function lockedWrite(
   input: HookInput,
@@ -1291,10 +1336,13 @@ function lockedWrite(
   if (!isShellTool(input)) return null;
   const cmd = commandOf(input);
   if (!cmd || isRobinSecretCommand(cmd.trim(), ROBIN_SECRET_SAFE_CMD_RE)) return null;
+  const sh = analyzeShell(cmd, input.cwd ?? process.cwd());
+  // An unknown cwd also marks a parse that can't be trusted: then every command counts.
+  const writers = sh.unknownCwd ? sh.commands : sh.commands.filter((c) => !cannotWrite(c));
+  if (sh.commands.length > 0 && writers.length === 0) return null;
   if ([...(paths.locked ?? []), ...locked].some((d) => mentionsPath(cmd, d))) {
     return SCRIPTS_WRITE_REASON;
   }
-  const sh = analyzeShell(cmd, input.cwd ?? process.cwd());
   const cwds = sh.allCwds;
   const sets = canonicalSets(paths);
   const inLocked = (p: string): boolean => pathForms(p).some((f) => isUnder(f, locked));
@@ -1306,7 +1354,7 @@ function lockedWrite(
       return SCRIPTS_WRITE_REASON;
     }
   }
-  for (const c of sh.commands) {
+  for (const c of writers) {
     const inert = inertSedScripts(c, SED_WRITES_RE);
     for (const w of c.words) {
       if (inert.has(w)) continue;
