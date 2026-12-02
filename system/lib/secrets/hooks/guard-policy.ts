@@ -1336,13 +1336,10 @@ function lockedWrite(
   if (!isShellTool(input)) return null;
   const cmd = commandOf(input);
   if (!cmd || isRobinSecretCommand(cmd.trim(), ROBIN_SECRET_SAFE_CMD_RE)) return null;
-  const sh = analyzeShell(cmd, input.cwd ?? process.cwd());
-  // An unknown cwd also marks a parse that can't be trusted: then every command counts.
-  const writers = sh.unknownCwd ? sh.commands : sh.commands.filter((c) => !cannotWrite(c));
-  if (sh.commands.length > 0 && writers.length === 0) return null;
   if ([...(paths.locked ?? []), ...locked].some((d) => mentionsPath(cmd, d))) {
     return SCRIPTS_WRITE_REASON;
   }
+  const sh = analyzeShell(cmd, input.cwd ?? process.cwd());
   const cwds = sh.allCwds;
   const sets = canonicalSets(paths);
   const inLocked = (p: string): boolean => pathForms(p).some((f) => isUnder(f, locked));
@@ -1354,6 +1351,11 @@ function lockedWrite(
       return SCRIPTS_WRITE_REASON;
     }
   }
+  // The raw-text checks above stay first: the lexer doesn't follow every
+  // substitution (zsh `=(…)`, `$((…))`), so a writer it misses is still caught
+  // by a literal path. Only the parsed, per-word check skips commands that can't
+  // write; an unknown cwd also marks an untrusted parse, and then every command counts.
+  const writers = sh.unknownCwd ? sh.commands : sh.commands.filter((c) => !cannotWrite(c));
   for (const c of writers) {
     const inert = inertSedScripts(c, SED_WRITES_RE);
     for (const w of c.words) {

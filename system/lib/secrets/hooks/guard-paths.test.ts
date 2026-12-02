@@ -12,6 +12,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { secretsPaths } from '../store.ts';
 import { loadProtectedPaths } from './guard-paths.ts';
+import { analyzeShell } from './guard-shell.ts';
 import {
   canonicalPath,
   decideGuard,
@@ -260,18 +261,20 @@ test('scripts dir: commands that cannot write pass; writers and wrapped commands
   const { u, dir, paths } = scriptsTree();
   const sidecar = join(u, 'state', 'runtime', 'secret-sandbox.json');
   const lockedGlob = (cmd: string) => isProtectedAccess(tool('Bash', { command: cmd }, u), paths);
-  // Naming a protected path is still refused by the read checks, but not as a write.
+  // The raw-text tripwire still runs first: a locked path in the text is refused
+  // even under a non-writing command, since the parser can miss a writer.
   for (const cmd of [
     `ls ${sidecar}`,
     `ls -la ${dir} 2>/dev/null | tail -1`,
-    `stat ${dir}/copy-now.js 2>&1`,
-    `wc -c ${dir}/copy-now.js >/dev/null`,
     'ls state/runtime/secret-sandbox.json',
-    // Under an unknown `~` a grep could read a secret file: a read refusal.
-    'grep -l x ~/backups/* 2>/dev/null | head; read x',
   ]) {
-    assert.notEqual(lockedGlob(cmd), SCRIPTS_WRITE_REASON, cmd);
+    assert.notEqual(lockedGlob(cmd), null, cmd);
   }
+  // Under an unknown `~` a grep could read a secret file: a read refusal, not a write.
+  assert.notEqual(
+    lockedGlob('grep -l x ~/backups/* 2>/dev/null | head; read x'),
+    SCRIPTS_WRITE_REASON,
+  );
   for (const cmd of [
     // A loop makes `~` unknown; a glob under it in a listing is still not a write.
     'ls ~/backups/*; for f in a b; do echo "$f"; done',
@@ -288,10 +291,24 @@ test('scripts dir: commands that cannot write pass; writers and wrapped commands
     `env -S 'cp /tmp/evil.js ${dir}/a.js' ls`,
     `sudo ls ${dir}`,
     `ls $(cp /tmp/evil.js ${dir}/a.js)`,
+    // Writers the lexer doesn't follow: zsh `=(…)`, a substitution inside `$((…))`.
+    `ls =(cp /tmp/evil.js ${dir}/a.js)`,
+    `ls $(( $(cp /tmp/evil.js ${dir}/a.js) ))`,
+    `echo $(( \`cp /tmp/evil.js ${dir}/a.js\` ))`,
     'ls ~/backups/*; read x; cp /tmp/evil.js ~/backups/*',
   ]) {
     assert.equal(lockedGlob(cmd), SCRIPTS_WRITE_REASON, cmd);
   }
+  // The lexer follows those writers itself, and nesting past its depth cap
+  // marks the parse untrusted, so no command gets the non-writing skip.
+  for (const src of ['ls =(cp a b)', 'ls $(( $(cp a b) ))', 'ls $(( `cp a b` ))']) {
+    assert.ok(
+      analyzeShell(src, u).commands.some((c) => c.name === 'cp'),
+      src,
+    );
+  }
+  const deep = `ls ${'$('.repeat(10)}cp a b${')'.repeat(10)}`;
+  assert.equal(analyzeShell(deep, u).unknownCwd, true);
 });
 
 // ── logical vs kernel resolution (review fix round) ────────────────────────

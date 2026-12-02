@@ -140,8 +140,10 @@ function lexInto(
       sep = next;
     }
   };
+  // Past MAX_DEPTH the commands inside go unseen: the parse can't be trusted.
   const nested = (inner: string): void => {
     if (depth < MAX_DEPTH) lexInto(inner, 0, out, depth + 1, false, bad);
+    else bad.v = true;
   };
 
   /** `$…` at `i`; returns the index of its last character. */
@@ -153,13 +155,21 @@ function lexInto(
         let d = 0;
         for (let j = i + 1; j < src.length; j++) {
           if (src[j] === '(') d++;
-          else if (src[j] === ')' && --d === 0) return j;
+          else if (src[j] === ')' && --d === 0) {
+            // `$(( $(cmd) ))`: an arithmetic body can hold substitutions that run.
+            const body = src.slice(i + 3, j - 1);
+            if (body.includes('$(') || body.includes('`')) nested(body);
+            return j;
+          }
         }
         bad.v = true;
         return src.length - 1;
       }
       push({ t: 'dyn' });
-      if (depth >= MAX_DEPTH) return src.length - 1;
+      if (depth >= MAX_DEPTH) {
+        bad.v = true;
+        return src.length - 1;
+      }
       return lexInto(src, i + 2, out, depth + 1, true, bad) - 1;
     }
     if (n === '{') {
@@ -281,6 +291,12 @@ function lexInto(
         if (src[i + 1] === '&') i++;
         endCmd('pipe');
       }
+    } else if (c === '(' && inWord && !quoted && parts.length === 0 && lit === '=') {
+      // zsh `=(…)` process substitution at word start: a computed path, and commands of its own.
+      lit = '';
+      push({ t: 'dyn' });
+      i = depth >= MAX_DEPTH ? src.length : lexInto(src, i + 1, out, depth + 1, true, bad) - 1;
+      if (depth >= MAX_DEPTH) bad.v = true;
     } else if (c === '(' && inWord) {
       let d = 0;
       let j = i;
@@ -317,6 +333,7 @@ function lexInto(
       if (src[i + 1] === '(') {
         // Process substitution: a computed path, and commands of its own.
         push({ t: 'dyn' });
+        if (depth >= MAX_DEPTH) bad.v = true;
         i = depth >= MAX_DEPTH ? src.length : lexInto(src, i + 2, out, depth + 1, true, bad) - 1;
         continue;
       }
