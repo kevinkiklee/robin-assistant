@@ -291,20 +291,27 @@ export function dropBeliefVectorsOnSupersede(
 }
 
 /**
- * Bulk equivalent for the local index (reindex --force, model change). Also resets
- * the local pass's cursors and wrap state, so the refill starts from the first row
- * instead of waiting for its hourly wrap.
+ * Bulk equivalent for the local index (reindex --force, model change). Recreates
+ * `events_vec_local` with its live schema spec so sqlite-vec does not retain empty
+ * `*_vector_chunks00` pages after a full wipe, and resets the local pass's cursors
+ * and wrap state so the refill starts cleanly from the first row.
  */
 export function dropAllLocalVectors(db: RobinDb): void {
-  for (const sql of [
-    `DELETE FROM events_vec_local`,
-    `DELETE FROM local_embed_meta WHERE key IN ('local_cursor', 'local_cursor_curated', 'local_cursor_archive', 'local_battery_cursor', 'local_last_wrap_at')`,
-  ]) {
-    try {
-      db.exec(sql);
-    } catch (err) {
-      if (!isNoSuchTable(err)) throw err;
-    }
+  const master = db
+    .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'events_vec_local'`)
+    .get() as { sql: string } | undefined;
+  if (master?.sql) {
+    db.transaction(() => {
+      db.exec(`DROP TABLE events_vec_local`);
+      db.exec(master.sql);
+    })();
+  }
+  try {
+    db.exec(
+      `DELETE FROM local_embed_meta WHERE key IN ('local_cursor', 'local_cursor_curated', 'local_cursor_archive', 'local_battery_cursor', 'local_last_wrap_at')`,
+    );
+  } catch (err) {
+    if (!isNoSuchTable(err)) throw err;
   }
 }
 

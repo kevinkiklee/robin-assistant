@@ -407,6 +407,14 @@ test('localRecallFloorsFor returns 0.6b, 4b, and fallback 0.6b defaults', () => 
     habitMinSim: 0.6,
     habitSensitiveMinSim: 0.78,
   });
+  assert.deepEqual(localRecallFloorsFor('qwen3-embedding:4b'), {
+    maxDistance: 1.0,
+    lexMaxDistance: 1.03,
+    sensitiveMaxDistance: 0.98,
+    correctionMinSim: 0.66,
+    habitMinSim: 0.6,
+    habitSensitiveMinSim: 0.78,
+  });
   assert.deepEqual(
     localRecallFloorsFor('qwen3-embedding:4b'),
     LOCAL_RECALL_FLOORS['qwen3-embedding:4b'],

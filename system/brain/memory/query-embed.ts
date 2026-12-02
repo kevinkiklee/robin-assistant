@@ -55,12 +55,22 @@ const DEFAULT_LOCAL_RECALL_FLOORS: LocalRecallFloors = {
 /**
  * Per-model local retrieval floors for `events_vec_local`,
  * `correction_embeddings_local`, and `habit_embeddings_local`.
- * `qwen3-embedding:0.6b` holds its measured floors; `4b` starts with those
- * conservative defaults until `recall-replay --compare` calibrates its numbers.
+ *
+ * `qwen3-embedding:4b` calibrated via two-pool `recall-replay --compare` (1024-d,
+ * `num_ctx: 4096`, int8 scale 580): auto distance floors `1.00 / 1.03 / 0.98`;
+ * `correctionMinSim: 0.66` matches Gemini's false-positive prompt rate without
+ * relaxing authoritative correction precision.
  */
 export const LOCAL_RECALL_FLOORS: Record<string, LocalRecallFloors> = {
   'qwen3-embedding:0.6b': DEFAULT_LOCAL_RECALL_FLOORS,
-  'qwen3-embedding:4b': { ...DEFAULT_LOCAL_RECALL_FLOORS },
+  'qwen3-embedding:4b': {
+    maxDistance: 1.0,
+    lexMaxDistance: 1.03,
+    sensitiveMaxDistance: 0.98,
+    correctionMinSim: 0.66,
+    habitMinSim: 0.6,
+    habitSensitiveMinSim: 0.78,
+  },
 };
 
 /** Return the local retrieval floors for `model`, falling back to `0.6b` defaults. */

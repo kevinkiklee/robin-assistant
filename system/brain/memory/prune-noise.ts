@@ -1,6 +1,6 @@
 import type { RobinDb } from './db.ts';
 import { deniedKindSql } from './embed-policy.ts';
-import { dropVectors, hasTable, staleBeliefPredicateSql } from './vec-local.ts';
+import { contentTier, dropVectors, hasTable, staleBeliefPredicateSql } from './vec-local.ts';
 
 export interface PruneResult {
   /** events_vec rows removed. */
@@ -139,8 +139,10 @@ export function rebuildVecIndex(db: RobinDb, table = 'events_vec'): number {
         tier: number | null;
         embedding: Buffer;
       }>;
-      for (const r of rows)
-        ins.run(BigInt(r.rowid), r.tier != null ? BigInt(r.tier) : null, r.embedding);
+      for (const r of rows) {
+        const tier = r.tier != null ? BigInt(r.tier) : contentTier(db, r.rowid);
+        ins.run(BigInt(r.rowid), tier, r.embedding);
+      }
       return rows.length;
     }
     const ins = db.prepare(`INSERT INTO ${to}(rowid, embedding) VALUES (?, ${valueExpr})`);
