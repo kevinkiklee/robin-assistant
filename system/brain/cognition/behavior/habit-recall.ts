@@ -3,7 +3,11 @@ import { clockDate } from '../../../lib/clock.ts';
 import type { LLMDispatcher } from '../../llm/dispatcher.ts';
 import type { RobinDb } from '../../memory/db.ts';
 import { embedBodies } from '../../memory/embed-content.ts';
-import type { EmbedSpace, QueryEmbedding } from '../../memory/query-embed.ts';
+import {
+  type EmbedSpace,
+  localRecallFloorsFor,
+  type QueryEmbedding,
+} from '../../memory/query-embed.ts';
 import { isNoSuchTable } from '../../memory/vec-local.ts';
 import { listHabits } from './habits-store.ts';
 import type { Habit } from './types.ts';
@@ -53,12 +57,6 @@ export const SENSITIVE_DOMAINS: ReadonlySet<string> = new Set([
  */
 const NORMAL_INJECT_MIN_SIM = 0.6;
 const SENSITIVE_INJECT_MIN_SIM = 0.78;
-/**
- * Local-space twins of NORMAL_INJECT_MIN_SIM / SENSITIVE_INJECT_MIN_SIM. Conservative
- * defaults matching Gemini until per-model calibration (strict beats noisy).
- */
-const LOCAL_NORMAL_INJECT_MIN_SIM = 0.6;
-const LOCAL_SENSITIVE_INJECT_MIN_SIM = 0.78;
 
 /** Default cap on injected hints (design §9: "top 1–2"). Its own budget, never the factual one. */
 const DEFAULT_INJECT_CAP = 2;
@@ -285,16 +283,19 @@ export function selectHabitInjections(
   opts: SelectHabitInjectionsOpts = {},
 ): HabitInjection[] {
   if (!q) return [];
-  const space: EmbedSpace = isQueryEmbedding(q) ? q.space : 'gemini';
-  const queryEmbedding = isQueryEmbedding(q) ? q.vec : q;
+  const isQe = isQueryEmbedding(q);
+  const space: EmbedSpace = isQe ? q.space : 'gemini';
+  const model: string | undefined = isQe ? q.model : undefined;
+  const queryEmbedding = isQe ? q.vec : q;
   if (!queryEmbedding || queryEmbedding.length === 0) return [];
   const cap = opts.cap ?? DEFAULT_INJECT_CAP;
   if (cap <= 0) return [];
+  const localFloors = space === 'local' ? localRecallFloorsFor(model) : null;
   const normalFloor =
-    opts.minSimilarity ?? (space === 'local' ? LOCAL_NORMAL_INJECT_MIN_SIM : NORMAL_INJECT_MIN_SIM);
+    opts.minSimilarity ?? (localFloors ? localFloors.habitMinSim : NORMAL_INJECT_MIN_SIM);
   const sensitiveFloor =
     opts.sensitiveMinSimilarity ??
-    (space === 'local' ? LOCAL_SENSITIVE_INJECT_MIN_SIM : SENSITIVE_INJECT_MIN_SIM);
+    (localFloors ? localFloors.habitSensitiveMinSim : SENSITIVE_INJECT_MIN_SIM);
 
   // Candidates: soft + graduated only (retired habits must never resurface), strictly
   // scoped to the query's own embedding space.

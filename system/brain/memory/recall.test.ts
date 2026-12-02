@@ -27,6 +27,7 @@ import {
   contentTier,
   knnLocal,
   LOCAL_VEC_DIMS,
+  LOCAL_VEC_SCALES,
   writeLocalVec,
 } from './vec-local.ts';
 import { quantizeToInt8Json } from './vec-quantize.ts';
@@ -1474,4 +1475,76 @@ test('recall: deferLog receives complete RecallLogEntry and writes 0 synchronous
   assert.equal((db.prepare(`SELECT COUNT(*) AS n FROM recall_log`).get() as { n: number }).n, 0);
 
   closeDb(db);
+});
+
+test('recall: localVecRows and directVecDistances pass scale: localVecScaleFor(q.model)', async () => {
+  const db = freshDb();
+  const customModel = 'test-local-scale-200';
+  LOCAL_VEC_SCALES[customModel] = 200;
+  try {
+    const { llm } = spyLLM({ local: LQ });
+    // Two filler rows at distance 0.01 fill top-2 KNN window so `target` goes to directVecDistances.
+    for (let i = 0; i < 2; i++) {
+      const filler = ingest(db, null, {
+        kind: 'knowledge.doc',
+        source: 's',
+        content: `scale filler ${i}`,
+      });
+      writeLocalVec(db, filler.contentId as number, lvec(0.1, 0.01), { scale: 200 });
+    }
+    const target = ingest(db, null, {
+      kind: 'knowledge.doc',
+      source: 's',
+      content: 'spelt baguette autolyse note',
+    });
+    // True distance = 0.25 at scale 200. At wrong default scale 600, int8 dist 50 would read 0.083!
+    writeLocalVec(db, target.contentId as number, lvec(0.1, 0.25), { scale: 200 });
+
+    // 1. localVecRows in vec mode reports true distance ~0.25 (not 0.083)
+    const vecHits = await recall(db, llm, 'zzz', {
+      mode: 'vec',
+      limit: 5,
+      query: { vec: LQ, space: 'local', model: customModel },
+    });
+    const vecTarget = vecHits.find((h) => h.contentId === target.contentId);
+    assert.ok(vecTarget?.distance !== undefined);
+    assert.ok(
+      Math.abs(vecTarget.distance - 0.25) < 0.02,
+      `expected ~0.25 with scale=200, got ${vecTarget.distance}`,
+    );
+
+    // 2. directVecDistances in hybrid mode (outside top-2 KNN) uses scale=200 so 0.25 > 0.15 is dropped
+    const hybridDropped = await recall(db, llm, 'spelt baguette', {
+      mode: 'hybrid',
+      limit: 2,
+      maxDistance: 0.15,
+      lexMaxDistance: 0.15,
+      lexMatch: 'any',
+      query: { vec: LQ, space: 'local', model: customModel },
+    });
+    assert.equal(
+      hybridDropped.some((h) => h.contentId === target.contentId),
+      false,
+      'directVecDistances with scale=200 sees ~0.25 > 0.15 (would falsely pass at default scale=600 -> 0.083)',
+    );
+
+    // 3. Raising lexMaxDistance to 0.30 recovers it with true distance ~0.25
+    const hybridKept = await recall(db, llm, 'spelt baguette', {
+      mode: 'hybrid',
+      limit: 2,
+      maxDistance: 0.15,
+      lexMaxDistance: 0.3,
+      lexMatch: 'any',
+      query: { vec: LQ, space: 'local', model: customModel },
+    });
+    const keptTarget = hybridKept.find((h) => h.contentId === target.contentId);
+    assert.ok(keptTarget?.distance !== undefined);
+    assert.ok(
+      Math.abs(keptTarget.distance - 0.25) < 0.02,
+      `expected ~0.25 from directVecDistances, got ${keptTarget.distance}`,
+    );
+  } finally {
+    delete LOCAL_VEC_SCALES[customModel];
+    closeDb(db);
+  }
 });

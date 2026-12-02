@@ -11,6 +11,7 @@ import type { LLMProvider } from '../llm/types.ts';
 import {
   __resetAutoRecallCache,
   composeAutoRecall,
+  executeAutoSlices,
   isHarnessPrompt,
   isSensitiveDoc,
   LOCAL_AUTO_RECALL_MAX_DISTANCE,
@@ -19,6 +20,7 @@ import { believe } from './belief.ts';
 import { closeDb, openDb } from './db.ts';
 import { ingest } from './ingest.ts';
 import { allMigrations, applyMigrations } from './migrations/index.ts';
+import { LOCAL_ONLINE_TIMEOUT_MS, LOCAL_RECALL_FLOORS } from './query-embed.ts';
 import { embedCacheKey, QueryEmbedCache } from './query-embed-cache.ts';
 import { RecallLogQueue } from './recall-log-queue.ts';
 import { RecallReadWorker } from './recall-worker.ts';
@@ -2108,6 +2110,234 @@ test('composeAutoRecall: readWorker matches direct-DB output and falls back clea
   } finally {
     logQueue.close();
     await readWorker.close();
+    closeDb(db);
+    rmSync(userData, { recursive: true, force: true });
+  }
+});
+
+// ── Per-model local floors & online local-first routing (fast-recall T10) ──────
+
+test('auto-recall applies localRecallFloorsFor(queryEmbedding.model) across executeAutoSlices and sensitiveMaxDistance', async () => {
+  __resetAutoRecallCache();
+  const { userData, db } = makeEnv();
+  writeYaml(userData, TOPIC_YAML_NOMATCH);
+  writePolicies(userData, OFFLINE_POLICY);
+
+  const customModel = 'test-auto-floors-model';
+  LOCAL_RECALL_FLOORS[customModel] = {
+    maxDistance: 0.9,
+    lexMaxDistance: 0.94,
+    sensitiveMaxDistance: 0.85,
+    correctionMinSim: 0.85,
+    habitMinSim: 0.75,
+    habitSensitiveMinSim: 0.88,
+  };
+
+  try {
+    const q = localQueryVec();
+    const keptDoc = ingest(db, null, {
+      kind: 'knowledge.doc',
+      source: 's',
+      content: 'Track sprocket gearing chart',
+    });
+    writeLocalVec(db, keptDoc.contentId as number, localDocAt(0.88));
+    const droppedDoc = ingest(db, null, {
+      kind: 'knowledge.doc',
+      source: 's',
+      content: 'Spoke lacing cross pattern',
+    });
+    // 0.95 passes 0.6b (1.01) but fails custom maxDistance (0.90) and lexMaxDistance (0.94)
+    writeLocalVec(db, droppedDoc.contentId as number, localDocAt(0.95));
+
+    const sensKept = ingest(db, null, {
+      kind: 'knowledge.doc',
+      source: 's',
+      content: '---\nsensitive: true\n---\nAnkle sprain rehab protocol',
+    });
+    writeLocalVec(db, sensKept.contentId as number, localDocAt(0.83));
+    const sensDropped = ingest(db, null, {
+      kind: 'knowledge.doc',
+      source: 's',
+      content: '---\nsensitive: true\n---\nWrist brace checkup notes',
+    });
+    // 0.88 passes 0.6b sensitive (0.98) and custom general (0.90), fails custom sensitive (0.85)
+    writeLocalVec(db, sensDropped.contentId as number, localDocAt(0.88));
+
+    const lexKept = ingest(db, null, {
+      kind: 'knowledge.doc',
+      source: 's',
+      content: 'zephyr sprocket tolerance table',
+    });
+    writeLocalVec(db, lexKept.contentId as number, localDocAt(0.92));
+
+    // Direct executeAutoSlices honors model-specific maxDistance & lexMaxDistance
+    const slices = executeAutoSlices(db, {
+      prompt: 'what about zephyr gearing?',
+      embedText: 'what about zephyr gearing?',
+      queryEmbedding: { vec: q, space: 'local', model: customModel },
+      hasLlm: true,
+      injectHabits: false,
+      injectOpenLoops: false,
+      injectFollowups: false,
+    });
+    const sliceIds = new Set(slices.recallHits.map((h) => h.contentId));
+    assert.equal(sliceIds.has(keptDoc.contentId as number), true);
+    assert.equal(sliceIds.has(lexKept.contentId as number), true);
+    assert.equal(
+      sliceIds.has(droppedDoc.contentId as number),
+      false,
+      '0.95 dropped under model lexMaxDistance=0.94 & maxDistance=0.90',
+    );
+
+    // Full composeAutoRecall populates model and enforces custom sensitiveMaxDistance=0.85
+    const lProv: LLMProvider = {
+      name: 'local-custom',
+      capabilities: new Set(['embed']),
+      meta: { contextWindow: 0, inputPricePerM: 0, outputPricePerM: 0 },
+      embedModelId: customModel,
+      invoke: async () => {
+        throw new Error('no invoke');
+      },
+      embed: async () => [q],
+    };
+    const llm = new LLMDispatcher();
+    llm.register('l', lProv);
+    llm.assign('embed-local', 'l');
+
+    const out = await composeAutoRecall({
+      db,
+      llm,
+      prompt: 'what about the zephyr question',
+      userData,
+    });
+    assert.match(out ?? '', /Track sprocket gearing/);
+    assert.match(out ?? '', /Ankle sprain rehab/);
+    assert.doesNotMatch(out ?? '', /Spoke lacing cross/);
+    assert.doesNotMatch(out ?? '', /Wrist brace checkup/);
+  } finally {
+    delete LOCAL_RECALL_FLOORS[customModel];
+    closeDb(db);
+    rmSync(userData, { recursive: true, force: true });
+  }
+});
+
+test('composeAutoRecall: online policies.recall.preferLocal / autoPreferLocal route local-first (400ms cap) with Gemini fallback; offline has no cap or Gemini fallback', async () => {
+  __resetAutoRecallCache();
+  const { userData, db } = makeEnv();
+  writeYaml(userData, TOPIC_YAML_NOMATCH);
+
+  const gemDoc = ingest(db, null, {
+    kind: 'knowledge.doc',
+    source: 's',
+    content: 'Brioche proofing shelf temperatures',
+  });
+  const gemVec = new Array<number>(3072).fill(0);
+  gemVec[0] = 0.25;
+  db.prepare(`INSERT INTO events_vec(rowid, tier, embedding) VALUES (?, ?, vec_int8(?))`).run(
+    BigInt(gemDoc.contentId as number),
+    1n,
+    quantizeToInt8Json(gemVec),
+  );
+  const locDoc = ingest(db, null, {
+    kind: 'knowledge.doc',
+    source: 's',
+    content: 'Gravel tire sealant volume guide',
+  });
+  writeLocalVec(db, locDoc.contentId as number, localOneHot());
+
+  const localCalls: Array<{ timeoutMs?: number }> = [];
+  const gemCalls: number[] = [];
+  let localMode: 'throw' | 'ok' = 'throw';
+  const llm = new LLMDispatcher({ defaultEmbedTimeoutMs: 5000 });
+  llm.register('g', {
+    name: 'g',
+    capabilities: new Set(['embed']),
+    meta: { contextWindow: 0, inputPricePerM: 0, outputPricePerM: 0 },
+    invoke: async () => {
+      throw new Error('no invoke');
+    },
+    embed: async () => {
+      gemCalls.push(1);
+      return [gemVec];
+    },
+  });
+  llm.register('l', {
+    name: 'l',
+    capabilities: new Set(['embed']),
+    meta: { contextWindow: 0, inputPricePerM: 0, outputPricePerM: 0 },
+    embedModelId: 'qwen3-embedding:4b',
+    invoke: async () => {
+      throw new Error('no invoke');
+    },
+    embed: async (_text, opts) => {
+      localCalls.push({ timeoutMs: opts?.timeoutMs });
+      if (localMode === 'throw') throw new Error('local cold fail');
+      return [localOneHot()];
+    },
+  });
+  llm.assign('embed', 'g');
+  llm.assign('embed-local', 'l');
+
+  try {
+    // 1. Online + recall.autoPreferLocal: true -> tries local with 400ms cap, falls back to Gemini
+    writePolicies(
+      userData,
+      'network:\n  mode: online\nrecall:\n  preferLocal: false\n  autoPreferLocal: true\n',
+    );
+    const autoOut = await composeAutoRecall({
+      db,
+      llm,
+      prompt: 'unrelated zephyr prompt one',
+      userData,
+    });
+    assert.match(autoOut ?? '', /Brioche proofing/, 'online autoPreferLocal falls back to Gemini');
+    assert.equal(localCalls.length, 1);
+    assert.equal(localCalls[0].timeoutMs, LOCAL_ONLINE_TIMEOUT_MS);
+    assert.equal(gemCalls.length, 1);
+
+    // 2. Online + recall.preferLocal: true -> tries local with 400ms cap, falls back to Gemini
+    __resetAutoRecallCache();
+    writePolicies(userData, 'network:\n  mode: online\nrecall:\n  preferLocal: true\n');
+    const prefOut = await composeAutoRecall({
+      db,
+      llm,
+      prompt: 'unrelated zephyr prompt two',
+      userData,
+    });
+    assert.match(prefOut ?? '', /Brioche proofing/, 'online preferLocal falls back to Gemini');
+    assert.equal(localCalls.length, 2);
+    assert.equal(localCalls[1].timeoutMs, LOCAL_ONLINE_TIMEOUT_MS);
+    assert.equal(gemCalls.length, 2);
+
+    // 3. Offline -> NO 400ms cap and NEVER falls back to Gemini
+    __resetAutoRecallCache();
+    writePolicies(userData, OFFLINE_POLICY);
+    const offOut = await composeAutoRecall({
+      db,
+      llm,
+      prompt: 'unrelated zephyr prompt three',
+      userData,
+    });
+    assert.equal(offOut, null);
+    assert.equal(localCalls.length, 3);
+    assert.equal(localCalls[2].timeoutMs, 5000);
+    assert.equal(gemCalls.length, 2, 'offline must NEVER call Gemini');
+
+    // 4. Online + recall.preferLocal: true when local succeeds -> hits local with 400ms cap, no Gemini
+    __resetAutoRecallCache();
+    localMode = 'ok';
+    writePolicies(userData, 'network:\n  mode: online\nrecall:\n  preferLocal: true\n');
+    const localOkOut = await composeAutoRecall({
+      db,
+      llm,
+      prompt: 'unrelated zephyr prompt four',
+      userData,
+    });
+    assert.match(localOkOut ?? '', /Gravel tire sealant/);
+    assert.equal(localCalls.length, 4);
+    assert.equal(localCalls[3].timeoutMs, LOCAL_ONLINE_TIMEOUT_MS);
+    assert.equal(gemCalls.length, 2);
+  } finally {
     closeDb(db);
     rmSync(userData, { recursive: true, force: true });
   }

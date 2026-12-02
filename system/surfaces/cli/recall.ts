@@ -141,7 +141,7 @@ export async function runRecall(args: string[], deps: RecallCliDeps = {}): Promi
     { buildDispatcherFromConfig },
     { closeDb, openDb },
     { allMigrations, applyMigrations },
-    { recallPrefersLocal },
+    { recallIsOffline, recallPrefersLocal },
     { CURATED_RECALL_KINDS, recall },
     { loadModels },
     { dbFilePath, resolveUserDataDir },
@@ -175,14 +175,16 @@ export async function runRecall(args: string[], deps: RecallCliDeps = {}): Promi
   try {
     const effectiveKinds =
       kinds && kinds.length > 0 ? kinds : curated ? [...CURATED_RECALL_KINDS] : undefined;
-    // Offline (or unreachable) → the local embedding space, unless --gemini forced.
-    const preferLocal = gemini ? false : recallPrefersLocal(userData);
+    // Offline (or unreachable) → local-only; policies.recall.preferLocal → online local-first.
+    const offline = gemini ? false : recallIsOffline(userData);
+    const preferLocal = gemini ? false : recallPrefersLocal(userData, 'manual');
     const hits = await recall(db, dispatcher, query, {
       limit,
       mode,
       kinds: effectiveKinds,
       source: 'manual',
       preferLocal,
+      offline,
       ...(gemini ? { space: 'gemini' as const } : {}),
     });
     printHits(hits, query, debug, stdout);

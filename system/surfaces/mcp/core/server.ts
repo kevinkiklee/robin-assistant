@@ -50,7 +50,7 @@ import { explain } from '../../../brain/memory/explain.ts';
 import { ingest } from '../../../brain/memory/ingest.ts';
 import { allMigrations, applyMigrations } from '../../../brain/memory/migrations/index.ts';
 import { resolveOrigin, type WriteOrigin } from '../../../brain/memory/origin.ts';
-import { recallPrefersLocal } from '../../../brain/memory/query-embed.ts';
+import { recallIsOffline, recallPrefersLocal } from '../../../brain/memory/query-embed.ts';
 import { CURATED_RECALL_KINDS, recall } from '../../../brain/memory/recall.ts';
 import type { Logger } from '../../../integrations/_runtime/types.ts';
 import { loadModels, loadPolicies } from '../../../kernel/config/load.ts';
@@ -347,9 +347,14 @@ export function buildToolCallbacks(deps: ToolCallbackDeps): Map<string, ToolCall
     },
     async ({ query, limit, mode, curated, kinds }) => {
       const isOffline = offline === true;
+      const policyOffline = userData ? recallIsOffline(userData) : false;
       // Offline (or unreachable) → embed straight into the local space. The policy is
       // read per call so a mode flip takes effect without restarting the server.
-      const preferLocal = isOffline ? true : userData ? recallPrefersLocal(userData) : false;
+      const preferLocal = isOffline
+        ? true
+        : userData
+          ? recallPrefersLocal(userData, 'manual')
+          : false;
       const effectiveKinds =
         kinds && kinds.length > 0 ? kinds : curated ? [...CURATED_RECALL_KINDS] : undefined;
 
@@ -379,6 +384,7 @@ export function buildToolCallbacks(deps: ToolCallbackDeps): Map<string, ToolCall
         limit,
         mode,
         preferLocal,
+        offline: isOffline || policyOffline,
         ...(isOffline ? { space: 'local' as const } : {}),
         ...(effectiveKinds ? { kinds: effectiveKinds } : {}),
       });

@@ -5,7 +5,11 @@ import { buildPrimer } from '../../brain/cognition/primer.ts';
 import type { LLMDispatcher } from '../../brain/llm/dispatcher.ts';
 import { composeAutoRecall } from '../../brain/memory/auto-recall.ts';
 import type { RobinDb } from '../../brain/memory/db.ts';
-import { type EmbedSpace, recallPrefersLocal } from '../../brain/memory/query-embed.ts';
+import {
+  type EmbedSpace,
+  recallIsOffline,
+  recallPrefersLocal,
+} from '../../brain/memory/query-embed.ts';
 import {
   type QueryEmbedCache,
   startCachedQueryEmbed,
@@ -318,11 +322,12 @@ async function handleRecallRequest(
         : undefined;
   const space: EmbedSpace | undefined =
     payload.space === 'gemini' || payload.space === 'local' ? payload.space : undefined;
+  const offline = deps.userData ? recallIsOffline(deps.userData) : false;
   const preferLocal =
     typeof payload.preferLocal === 'boolean'
       ? payload.preferLocal
       : deps.userData
-        ? recallPrefersLocal(deps.userData)
+        ? recallPrefersLocal(deps.userData, 'manual')
         : false;
 
   const llm = deps.llm ?? null;
@@ -349,7 +354,7 @@ async function handleRecallRequest(
         ? startCachedQueryEmbed(
             llm,
             query.slice(0, MAX_EMBED_QUERY_CHARS),
-            { preferLocal, ...(space ? { only: space } : {}) },
+            { preferLocal, offline, ...(space ? { only: space } : {}) },
             deps.embedCache,
           )
         : undefined;
@@ -377,6 +382,7 @@ async function handleRecallRequest(
         kinds,
         source: 'manual',
         preferLocal,
+        offline,
         space,
         ...(effectiveMode !== 'lex' && llm ? { query: queryEmbedding } : {}),
         embedCache: deps.embedCache,
@@ -393,6 +399,7 @@ async function handleRecallRequest(
       kinds,
       source: 'manual',
       preferLocal,
+      offline,
       space,
       embedCache: deps.embedCache,
       deferLog: (entry) => {

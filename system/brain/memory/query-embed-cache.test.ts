@@ -9,7 +9,7 @@ import { closeDb, openDb } from './db.ts';
 import { ingest } from './ingest.ts';
 import { allMigrations, applyMigrations } from './migrations/index.ts';
 import type { QueryEmbedding } from './query-embed.ts';
-import { embedCacheKey, QueryEmbedCache } from './query-embed-cache.ts';
+import { embedCacheKey, QueryEmbedCache, startCachedQueryEmbed } from './query-embed-cache.ts';
 import { CURATED_RECALL_KINDS, recall } from './recall.ts';
 import { LOCAL_VEC_DIMS, writeLocalVec } from './vec-local.ts';
 import { quantizeToInt8Json } from './vec-quantize.ts';
@@ -306,4 +306,72 @@ test('recall: overlaps FTS5 lexical query while embedPromise is in flight and ha
   }
 
   closeDb(db);
+});
+
+test('startCachedQueryEmbed: honors offline=true vs online preferLocal=true and populates model', async () => {
+  const calls = { gemini: 0, local: 0 };
+  let failLocal = false;
+  const mk = (space: 'gemini' | 'local'): LLMProvider => ({
+    name: space,
+    capabilities: new Set(['embed']),
+    meta: { contextWindow: 0, inputPricePerM: 0, outputPricePerM: 0 },
+    embedModelId: space === 'local' ? 'qwen3-embedding:4b' : undefined,
+    invoke: async () => {
+      throw new Error('no invoke');
+    },
+    embed: async () => {
+      calls[space]++;
+      if (space === 'local' && failLocal) throw new Error('ollama cold');
+      return [space === 'gemini' ? geminiVec(0.25) : localVec(0.1)];
+    },
+  });
+  const llm = new LLMDispatcher();
+  llm.register('g', mk('gemini'));
+  llm.register('l', mk('local'));
+  llm.assign('embed', 'g');
+  llm.assign('embed-local', 'l');
+
+  const cache = new QueryEmbedCache();
+
+  // 1. Online preferLocal=true with local failure falls back to Gemini and caches under gemini (NOT local).
+  failLocal = true;
+  const h1 = startCachedQueryEmbed(
+    llm,
+    'levain feeding',
+    { preferLocal: true, offline: false },
+    cache,
+  );
+  assert.equal(h1.hit, undefined);
+  const r1 = await h1.promise;
+  assert.equal(r1?.space, 'gemini');
+  assert.deepEqual(calls, { gemini: 1, local: 1 });
+  assert.equal(
+    cache.get(embedCacheKey('local', 'qwen3-embedding:4b', 'levain feeding')),
+    undefined,
+  );
+  assert.equal(cache.get(embedCacheKey('gemini', undefined, 'levain feeding'))?.space, 'gemini');
+
+  // 2. When local recovers, online preferLocal misses 'local' cache, hits local, and populates model.
+  failLocal = false;
+  const h2 = startCachedQueryEmbed(
+    llm,
+    'levain feeding',
+    { preferLocal: true, offline: false },
+    cache,
+  );
+  const r2 = await h2.promise;
+  assert.equal(r2?.space, 'local');
+  assert.equal(r2?.model, 'qwen3-embedding:4b');
+  assert.deepEqual(calls, { gemini: 1, local: 2 });
+
+  // 3. Offline: hits local cache even if preferLocal=false is passed alongside offline=true.
+  const h3 = startCachedQueryEmbed(
+    llm,
+    'levain feeding',
+    { preferLocal: false, offline: true },
+    cache,
+  );
+  assert.equal(h3.hit?.space, 'local');
+  assert.equal(h3.hit?.model, 'qwen3-embedding:4b');
+  assert.deepEqual(calls, { gemini: 1, local: 2 });
 });

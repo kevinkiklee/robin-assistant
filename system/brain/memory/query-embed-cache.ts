@@ -108,7 +108,8 @@ export function startCachedQueryEmbed(
   cache?: QueryEmbedCache,
 ): { hit?: QueryEmbedding; promise?: Promise<QueryEmbedding | null> } {
   if (cache) {
-    const targetSpace: EmbedSpace = opts.only ?? (opts.preferLocal ? 'local' : 'gemini');
+    const targetSpace: EmbedSpace =
+      opts.only ?? (opts.preferLocal || opts.offline ? 'local' : 'gemini');
     const targetModel = safeEmbedModel(llm, targetSpace);
     const cached = cache.get(embedCacheKey(targetSpace, targetModel, text));
     if (cached && (!opts.only || cached.space === opts.only)) {
@@ -119,7 +120,10 @@ export function startCachedQueryEmbed(
     .then((res) => {
       if (res && cache) {
         try {
-          cache.set(embedCacheKey(res.space, safeEmbedModel(llm, res.space), text), res);
+          cache.set(
+            embedCacheKey(res.space, res.model ?? safeEmbedModel(llm, res.space), text),
+            res,
+          );
         } catch {
           // Cache write failure must never disrupt recall or reject.
         }

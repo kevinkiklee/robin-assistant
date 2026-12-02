@@ -14,6 +14,7 @@ import {
 } from './correction-recall.ts';
 import { closeDb, openDb, type RobinDb } from './db.ts';
 import { allMigrations, applyMigrations } from './migrations/index.ts';
+import { LOCAL_RECALL_FLOORS } from './query-embed.ts';
 
 function freshDb(): RobinDb {
   const dir = mkdtempSync(join(tmpdir(), 'robin-corr-recall-'));
@@ -295,4 +296,56 @@ test('selectRelevantCorrections: a lone operator row is kept, remaining slots go
   );
   assert.ok(!hits.some((h) => h.id === a3));
   closeDb(db);
+});
+
+test('selectRelevantCorrections: local space uses localRecallFloorsFor(q.model).correctionMinSim', () => {
+  const db = freshDb();
+  const customModel = 'test-corr-floors-model';
+  LOCAL_RECALL_FLOORS[customModel] = {
+    maxDistance: 1.01,
+    lexMaxDistance: 1.04,
+    sensitiveMaxDistance: 0.98,
+    correctionMinSim: 0.85,
+    habitMinSim: 0.6,
+    habitSensitiveMinSim: 0.78,
+  };
+  try {
+    // Cosine to [1, 0, 0]: mid = 0.78 (above 0.6b's 0.70, below custom 0.85), strong = 0.92
+    const mid = addCorrection(
+      db,
+      'Robin suggested 65% hydration',
+      'Rye loaves prefer 75% hydration.',
+    );
+    const strong = addCorrection(db, 'Robin said instant yeast', 'Use active sourdough levain.');
+    seedCorrectionVec(db, 'correction_embeddings_local', mid, [0.78, Math.sqrt(1 - 0.78 ** 2), 0]);
+    seedCorrectionVec(db, 'correction_embeddings_local', strong, [
+      0.92,
+      Math.sqrt(1 - 0.92 ** 2),
+      0,
+    ]);
+
+    assert.deepEqual(
+      selectRelevantCorrections(db, { vec: FLIGHT, space: 'local', model: customModel }).map(
+        (h) => h.id,
+      ),
+      [strong],
+      'custom model floor 0.85 drops 0.78 while keeping 0.92',
+    );
+    assert.deepEqual(
+      selectRelevantCorrections(
+        db,
+        {
+          vec: FLIGHT,
+          space: 'local',
+          model: 'qwen3-embedding:0.6b',
+        },
+        { window: 0.25 },
+      ).map((h) => h.id),
+      [strong, mid],
+      '0.6b floor 0.70 keeps both when window permits',
+    );
+  } finally {
+    delete LOCAL_RECALL_FLOORS[customModel];
+    closeDb(db);
+  }
 });

@@ -21,7 +21,7 @@ import {
 } from './correction-recall.ts';
 import type { RobinDb } from './db.ts';
 import { contentTerms } from './fts-query.ts';
-import type { QueryEmbedding } from './query-embed.ts';
+import { localRecallFloorsFor, policiesPreferLocal, type QueryEmbedding } from './query-embed.ts';
 import { type QueryEmbedCache, startCachedQueryEmbed } from './query-embed-cache.ts';
 import {
   buildRecallLogEntry,
@@ -109,9 +109,8 @@ const AUTO_RECALL_MAX_DISTANCE = 0.82;
  * - Sensitive floor 0.98 = 1.01 x (Gemini 0.80 / 0.82).
  * Recall@10 (LLM judge): lexical 0.778, local hybrid 0.833 (loose questions 0.750 vs 0.833).
  */
-export const LOCAL_AUTO_RECALL_MAX_DISTANCE = 1.01;
-const LOCAL_AUTO_RECALL_LEX_MAX_DISTANCE = 1.04;
-const LOCAL_SENSITIVE_MAX_DISTANCE = 0.98;
+export const LOCAL_AUTO_RECALL_MAX_DISTANCE =
+  localRecallFloorsFor('qwen3-embedding:0.6b').maxDistance;
 
 /**
  * Auto-recall is an *authoritative-context* injection, so its Layer-2 snippets are drawn
@@ -270,7 +269,10 @@ export interface AutoSlicesResult {
  * main-thread `db`. Best-effort per slice so one missing table never breaks the rest.
  */
 export function executeAutoSlices(db: RobinDb, params: AutoSlicesParams): AutoSlicesResult {
-  const localSpace = params.queryEmbedding?.space === 'local';
+  const localFloors =
+    params.queryEmbedding?.space === 'local'
+      ? localRecallFloorsFor(params.queryEmbedding.model)
+      : null;
 
   let recallOk = false;
   let recallHits: RecallHit[] = [];
@@ -280,15 +282,13 @@ export function executeAutoSlices(db: RobinDb, params: AutoSlicesParams): AutoSl
       query: params.embedText,
       limit: SNIPPET_RECALL_LIMIT,
       mode: params.hasLlm ? 'hybrid' : 'lex',
-      maxDistance: localSpace ? LOCAL_AUTO_RECALL_MAX_DISTANCE : AUTO_RECALL_MAX_DISTANCE,
+      maxDistance: localFloors ? localFloors.maxDistance : AUTO_RECALL_MAX_DISTANCE,
       // Curated kinds only, filtered inside retrieval so transcripts can't fill the pool.
       kinds: [...CURATED_RECALL_KINDS],
       // Conversational prompts: OR the content terms, then gate lexical hits on vector
       // corroboration (or, un-embedded, a bm25 floor) — see the constants above.
       lexMatch: 'any',
-      lexMaxDistance: localSpace
-        ? LOCAL_AUTO_RECALL_LEX_MAX_DISTANCE
-        : AUTO_RECALL_LEX_MAX_DISTANCE,
+      lexMaxDistance: localFloors ? localFloors.lexMaxDistance : AUTO_RECALL_LEX_MAX_DISTANCE,
       lexMinTermScore: AUTO_RECALL_LEX_MIN_TERM_SCORE,
       source: 'auto',
       queryEmbedding: params.queryEmbedding,
@@ -404,9 +404,10 @@ export async function composeAutoRecall(input: AutoRecallInput): Promise<string 
   // slicing. `startCachedQueryEmbed` attaches `.catch(() => null)` so errors before
   // `await` never produce an unhandledRejection.
   const embedText = prompt.slice(0, MAX_EMBED_QUERY_CHARS);
-  const preferLocal = policies ? isOfflineNetwork(policies.network) : false;
+  const offline = policies ? isOfflineNetwork(policies.network) : false;
+  const preferLocal = policies ? policiesPreferLocal(policies, 'auto') : false;
   const embedHandle = llm
-    ? startCachedQueryEmbed(llm, embedText, { preferLocal }, input.embedCache)
+    ? startCachedQueryEmbed(llm, embedText, { preferLocal, offline }, input.embedCache)
     : undefined;
 
   // ── Layer 1: canonical docs (keyword map, no embedding) ──
@@ -453,7 +454,9 @@ export async function composeAutoRecall(input: AutoRecallInput): Promise<string 
     ? (embedHandle.hit ?? (embedHandle.promise ? await embedHandle.promise : null))
     : null;
   const localSpace = queryEmbedding?.space === 'local';
-  const sensitiveMaxDistance = localSpace ? LOCAL_SENSITIVE_MAX_DISTANCE : SENSITIVE_MAX_DISTANCE;
+  const sensitiveMaxDistance = localSpace
+    ? localRecallFloorsFor(queryEmbedding?.model).sensitiveMaxDistance
+    : SENSITIVE_MAX_DISTANCE;
 
   // Execute all DB read slices off-thread in `readWorker` when available, falling back
   // transparently to main-thread `db` on worker crash or when no worker is configured.

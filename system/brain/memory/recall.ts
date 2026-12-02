@@ -147,10 +147,15 @@ export interface RecallOptions {
    */
   query?: QueryEmbedding | null;
   /**
-   * Embed straight into the local space (offline / unreachable) when recall embeds
-   * itself. Ignored when `query` or `queryEmbedding` is supplied. Default false.
+   * Embed straight into the local space when recall embeds itself. Online callers pair
+   * this with `offline: false` (400 ms local cap → Gemini fallback). Default false.
    */
   preferLocal?: boolean;
+  /**
+   * True offline/unreachable mode: embed locally with no 400 ms cap and never call
+   * Gemini. Ignored when `query` or `queryEmbedding` is supplied.
+   */
+  offline?: boolean;
   /**
    * Strict space: use ONLY this embedding space — no Gemini→local fallback, and a
    * supplied query vector from the other space is treated as no vector (lexical-only).
@@ -661,6 +666,7 @@ function localVecRows(
   limit: number,
   kinds: readonly string[] | undefined,
   caps: SchemaCaps,
+  opts?: { scale?: number },
 ): VecRow[] {
   const exactCurated = isExactCuratedKinds(kinds);
   const tier = caps.localVecTier ? tierForKinds(kinds) : undefined;
@@ -668,7 +674,7 @@ function localVecRows(
     !kinds || (exactCurated && tier !== undefined)
       ? limit
       : Math.max(Math.min(limit * VEC_KIND_OVERFETCH, VEC_MAX_K), limit);
-  const scale = localVecScaleFor();
+  const scale = opts?.scale ?? localVecScaleFor();
   const knn = knnLocal(db, vec, k, tier !== undefined ? { tier, scale } : { scale });
   if (knn.length === 0) return [];
   const ph = knn.map(() => '?').join(',');
@@ -726,11 +732,12 @@ function directVecDistances(
   space: EmbedSpace,
   vec: number[],
   ids: number[],
+  opts?: { scale?: number },
 ): Map<number, number> {
   const out = new Map<number, number>();
   if (ids.length === 0) return out;
   const table = space === 'local' ? 'events_vec_local' : 'events_vec';
-  const scale = space === 'local' ? localVecScaleFor() : VEC_SCALE;
+  const scale = space === 'local' ? (opts?.scale ?? localVecScaleFor()) : VEC_SCALE;
   try {
     const q8 = quantizeToInt8Json(vec, scale);
     const ph = ids.map(() => '?').join(',');
@@ -932,7 +939,7 @@ function finishRecallRead(
     // A vector is only ever scored against its own space's table.
     const vecRows =
       q.space === 'local'
-        ? localVecRows(db, q.vec, fetchLimit, kinds, caps)
+        ? localVecRows(db, q.vec, fetchLimit, kinds, caps, { scale: localVecScaleFor(q.model) })
         : geminiVecRows(db, q.vec, fetchLimit, kinds, caps);
     if (q.space === 'local') {
       // `events_content.embedding` marks the Gemini vector; the local index has its own rows.
@@ -980,7 +987,13 @@ function finishRecallRead(
       .filter((h) => !knnDistance.has(h.contentId) && isEmbedded(h.contentId))
       .map((h) => h.contentId);
     if (missingIds.length > 0) {
-      for (const [id, dist] of directVecDistances(db, q.space, q.vec, missingIds)) {
+      for (const [id, dist] of directVecDistances(
+        db,
+        q.space,
+        q.vec,
+        missingIds,
+        q.space === 'local' ? { scale: localVecScaleFor(q.model) } : undefined,
+      )) {
         knnDistance.set(id, dist);
       }
     }
@@ -1066,6 +1079,7 @@ export async function recall(
           query.slice(0, MAX_EMBED_QUERY_CHARS),
           {
             preferLocal: opts.preferLocal ?? false,
+            ...(opts.offline !== undefined ? { offline: opts.offline } : {}),
             ...(opts.space ? { only: opts.space } : {}),
           },
           opts.embedCache,

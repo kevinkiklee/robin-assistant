@@ -12,6 +12,7 @@ import { believe } from '../../brain/memory/belief.ts';
 import { closeDb, openDb } from '../../brain/memory/db.ts';
 import { ingest } from '../../brain/memory/ingest.ts';
 import { allMigrations, applyMigrations } from '../../brain/memory/migrations/index.ts';
+import { LOCAL_ONLINE_TIMEOUT_MS } from '../../brain/memory/query-embed.ts';
 import { QueryEmbedCache } from '../../brain/memory/query-embed-cache.ts';
 import type { RecallHit } from '../../brain/memory/recall.ts';
 import { RecallLogQueue } from '../../brain/memory/recall-log-queue.ts';
@@ -1373,6 +1374,115 @@ test('http: POST /recall routes via readWorker + embedCache + logQueue and falls
     await h.close();
     logQueue.close();
     await readWorker.close();
+    closeDb(db);
+    rmSync(userData, { recursive: true, force: true });
+  }
+});
+
+test('http: POST /recall passes offline separately from policies.recall.preferLocal', async () => {
+  const { userData, db } = freshUserData();
+  const localTimeouts: Array<number | undefined> = [];
+  let geminiCalls = 0;
+  let localShouldThrow = true;
+
+  const llm = new LLMDispatcher({ defaultEmbedTimeoutMs: 5000 });
+  llm.register('g', {
+    name: 'gemini',
+    capabilities: new Set(['embed']),
+    meta: { contextWindow: 0, inputPricePerM: 0, outputPricePerM: 0 },
+    invoke: async () => {
+      throw new Error('no invoke');
+    },
+    embed: async () => {
+      geminiCalls++;
+      return [new Array(3072).fill(0.1)];
+    },
+  });
+  llm.register('l', {
+    name: 'local',
+    capabilities: new Set(['embed']),
+    meta: { contextWindow: 0, inputPricePerM: 0, outputPricePerM: 0 },
+    embedModelId: 'qwen3-embedding:4b',
+    invoke: async () => {
+      throw new Error('no invoke');
+    },
+    embed: async (_text, opts) => {
+      localTimeouts.push(opts?.timeoutMs);
+      if (localShouldThrow) throw new Error('local down');
+      return [new Array(LOCAL_VEC_DIMS).fill(0.1)];
+    },
+  });
+  llm.assign('embed', 'g');
+  llm.assign('embed-local', 'l');
+  ingest(db, null, {
+    kind: 'knowledge.doc',
+    source: 'ingest-docs',
+    content: 'Sourdough autolyse schedule',
+  });
+
+  const h = await startHttpServer({ db, llm, userData, port: 0, isHealthy: () => true });
+  try {
+    // 1. Online + recall.preferLocal: true -> local capped at 400ms, falls back to Gemini
+    writeFileSync(
+      join(userData, 'config', 'policies.yaml'),
+      'network:\n  mode: online\nrecall:\n  preferLocal: true\n',
+    );
+    const onlinePref = await fetch(`http://${h.host}:${h.port}/recall`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ query: 'autolyse', mode: 'hybrid' }),
+    });
+    assert.equal(onlinePref.status, 200);
+    const onlinePrefBody = (await onlinePref.json()) as { space: string };
+    assert.equal(onlinePrefBody.space, 'gemini');
+    assert.equal(localTimeouts[0], LOCAL_ONLINE_TIMEOUT_MS);
+    assert.equal(geminiCalls, 1);
+
+    // 2. Online + autoPreferLocal: true only -> manual /recall uses Gemini directly (does not hit local)
+    writeFileSync(
+      join(userData, 'config', 'policies.yaml'),
+      'network:\n  mode: online\nrecall:\n  preferLocal: false\n  autoPreferLocal: true\n',
+    );
+    const manualRes = await fetch(`http://${h.host}:${h.port}/recall`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ query: 'autolyse', mode: 'hybrid' }),
+    });
+    assert.equal(manualRes.status, 200);
+    assert.equal(((await manualRes.json()) as { space: string }).space, 'gemini');
+    assert.equal(localTimeouts.length, 1);
+    assert.equal(geminiCalls, 2);
+
+    // 3. Offline -> no 400ms cap and NEVER falls back to Gemini
+    writeFileSync(join(userData, 'config', 'policies.yaml'), 'network:\n  mode: offline\n');
+    const offRes = await fetch(`http://${h.host}:${h.port}/recall`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ query: 'autolyse', mode: 'hybrid' }),
+    });
+    assert.equal(offRes.status, 200);
+    assert.equal(((await offRes.json()) as { space: string }).space, 'lex');
+    assert.equal(localTimeouts.length, 2);
+    assert.equal(localTimeouts[1], 5000);
+    assert.equal(geminiCalls, 2, 'offline policy must never fall back to Gemini');
+
+    // 4. Online + recall.preferLocal: true when local is healthy -> hits local with 400ms cap
+    localShouldThrow = false;
+    writeFileSync(
+      join(userData, 'config', 'policies.yaml'),
+      'network:\n  mode: online\nrecall:\n  preferLocal: true\n',
+    );
+    const localOk = await fetch(`http://${h.host}:${h.port}/recall`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ query: 'autolyse', mode: 'hybrid' }),
+    });
+    assert.equal(localOk.status, 200);
+    assert.equal(((await localOk.json()) as { space: string }).space, 'local');
+    assert.equal(localTimeouts[2], LOCAL_ONLINE_TIMEOUT_MS);
+    assert.equal(geminiCalls, 2);
+  } finally {
+    await h.close();
     closeDb(db);
     rmSync(userData, { recursive: true, force: true });
   }

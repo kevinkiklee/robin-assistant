@@ -7,6 +7,7 @@ import { LLMDispatcher } from '../../llm/dispatcher.ts';
 import type { LLMProvider } from '../../llm/types.ts';
 import { closeDb, openDb, type RobinDb } from '../../memory/db.ts';
 import { allMigrations, applyMigrations } from '../../memory/migrations/index.ts';
+import { LOCAL_RECALL_FLOORS } from '../../memory/query-embed.ts';
 import {
   embedPendingHabitsLocal,
   habitHintLine,
@@ -506,4 +507,69 @@ test('selectHabitInjections: WeakMap cache reuses local vectors and invalidates 
   db.exec(`DROP TABLE habit_embeddings_local`);
   assert.deepEqual(selectHabitInjections(db, { vec: Q, space: 'local' }), []);
   closeDb(db);
+});
+
+test('selectHabitInjections: local space uses localRecallFloorsFor(q.model)', () => {
+  const db = freshDb();
+  const customModel = 'test-habit-floors-model';
+  LOCAL_RECALL_FLOORS[customModel] = {
+    maxDistance: 1.01,
+    lexMaxDistance: 1.04,
+    sensitiveMaxDistance: 0.98,
+    correctionMinSim: 0.7,
+    habitMinSim: 0.75,
+    habitSensitiveMinSim: 0.88,
+  };
+  try {
+    const normalMid = insertHabit(db, {
+      statement: 'preheats Dutch oven for 45 minutes before baking',
+      domain: 'creative',
+      patternKind: 'preference',
+    });
+    const normalStrong = insertHabit(db, {
+      statement: 'checks spoke tension monthly',
+      domain: 'creative',
+      patternKind: 'temporal',
+    });
+    const healthMid = insertHabit(db, {
+      statement: 'stretches calves after hilly rides',
+      domain: 'health',
+      patternKind: 'temporal',
+    });
+    const healthStrong = insertHabit(db, {
+      statement: 'logs resting heart rate every Sunday',
+      domain: 'health',
+      patternKind: 'temporal',
+    });
+
+    seedLocalHabitVec(db, normalMid.id, [0.68, Math.sqrt(1 - 0.68 ** 2)]);
+    seedLocalHabitVec(db, normalStrong.id, [0.8, Math.sqrt(1 - 0.8 ** 2)]);
+    seedLocalHabitVec(db, healthMid.id, [0.82, Math.sqrt(1 - 0.82 ** 2)]);
+    seedLocalHabitVec(db, healthStrong.id, [0.92, Math.sqrt(1 - 0.92 ** 2)]);
+
+    const customHits = selectHabitInjections(
+      db,
+      { vec: Q, space: 'local', model: customModel },
+      { cap: 10 },
+    );
+    assert.deepEqual(
+      customHits.map((h) => h.habitId),
+      [healthStrong.id, normalStrong.id],
+      'custom model uses habitMinSim=0.75 and habitSensitiveMinSim=0.88',
+    );
+
+    const defaultHits = selectHabitInjections(
+      db,
+      { vec: Q, space: 'local', model: 'qwen3-embedding:0.6b' },
+      { cap: 10 },
+    );
+    assert.deepEqual(
+      defaultHits.map((h) => h.habitId),
+      [healthStrong.id, healthMid.id, normalStrong.id, normalMid.id],
+      '0.6b uses habitMinSim=0.60 and habitSensitiveMinSim=0.78',
+    );
+  } finally {
+    delete LOCAL_RECALL_FLOORS[customModel];
+    closeDb(db);
+  }
 });

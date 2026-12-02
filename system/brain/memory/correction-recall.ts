@@ -3,7 +3,7 @@ import { clockDate } from '../../lib/clock.ts';
 import type { LLMDispatcher } from '../llm/dispatcher.ts';
 import type { RobinDb } from './db.ts';
 import { embedBodies } from './embed-content.ts';
-import type { EmbedSpace, QueryEmbedding } from './query-embed.ts';
+import { type EmbedSpace, localRecallFloorsFor, type QueryEmbedding } from './query-embed.ts';
 
 /**
  * Prompt-relevant corrections for auto-recall.
@@ -34,7 +34,8 @@ export const CORRECTION_MIN_SIM = 0.7;
  * strict beats noisy). Local best-match cosine per question: median 0.527, max 0.746,
  * so 0.70 passes ~8% of questions.
  */
-export const LOCAL_CORRECTION_MIN_SIM = 0.7;
+export const LOCAL_CORRECTION_MIN_SIM =
+  localRecallFloorsFor('qwen3-embedding:0.6b').correctionMinSim;
 /** Keep a 2nd/3rd correction only when it is this close to the best one. */
 export const CORRECTION_SIM_WINDOW = 0.05;
 export const CORRECTION_INJECT_CAP = 3;
@@ -227,7 +228,7 @@ export interface RelevantCorrection {
 }
 
 function isQueryEmbedding(q: ArrayLike<number> | QueryEmbedding): q is QueryEmbedding {
-  return 'space' in q && 'vec' in q;
+  return typeof q === 'object' && q !== null && 'space' in q && 'vec' in q;
 }
 
 /**
@@ -243,10 +244,14 @@ export function selectRelevantCorrections(
   q: ArrayLike<number> | QueryEmbedding,
   opts: { cap?: number; minSim?: number; window?: number } = {},
 ): RelevantCorrection[] {
-  const space: EmbedSpace = isQueryEmbedding(q) ? q.space : 'gemini';
-  const queryEmbedding = isQueryEmbedding(q) ? q.vec : q;
+  const isQe = isQueryEmbedding(q);
+  const space: EmbedSpace = isQe ? q.space : 'gemini';
+  const model: string | undefined = isQe ? q.model : undefined;
+  const queryEmbedding = isQe ? q.vec : q;
   const cap = opts.cap ?? CORRECTION_INJECT_CAP;
-  const minSim = opts.minSim ?? (space === 'local' ? LOCAL_CORRECTION_MIN_SIM : CORRECTION_MIN_SIM);
+  const minSim =
+    opts.minSim ??
+    (space === 'local' ? localRecallFloorsFor(model).correctionMinSim : CORRECTION_MIN_SIM);
   const window = opts.window ?? CORRECTION_SIM_WINDOW;
   try {
     const scored = loadEmbedded(db, space)
