@@ -193,7 +193,9 @@ test('tier constants, LOCAL_VEC_SCALES, and localVecScaleFor defaults', () => {
   assert.equal(CURATED_TIER, 1n);
   assert.equal(ARCHIVE_TIER, 2n);
   assert.equal(LOCAL_VEC_SCALES['qwen3-embedding:0.6b'], 600);
+  assert.equal(LOCAL_VEC_SCALES['qwen3-embedding:4b'], 580);
   assert.equal(localVecScaleFor('qwen3-embedding:0.6b'), 600);
+  assert.equal(localVecScaleFor('qwen3-embedding:4b'), 580);
   assert.equal(localVecScaleFor('unknown-model'), 600);
   assert.equal(localVecScaleFor(), 600);
 });

@@ -17,9 +17,16 @@ export const ARCHIVE_TIER = 2n;
  */
 export const LOCAL_VEC_SCALE = 600;
 
-/** Per-model int8 quantization scales for `events_vec_local`. */
+/**
+ * Per-model int8 quantization scales for `events_vec_local`.
+ *
+ * `qwen3-embedding:4b` measured on 500 random embedded rows at 1024-d,
+ * `num_ctx: 4096`, L2-normalized: p99 0.0860, p99.9 0.1221, p99.99 0.1631,
+ * max 0.1982. 580 maps the max to +/-115 and clips only beyond 127/580 = 0.2190.
+ */
 export const LOCAL_VEC_SCALES: Record<string, number> = {
   'qwen3-embedding:0.6b': LOCAL_VEC_SCALE,
+  'qwen3-embedding:4b': 580,
 };
 
 /** Return the configured int8 quantization scale for a local embedding model. */
