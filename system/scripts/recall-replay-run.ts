@@ -1,65 +1,177 @@
 import { writeFile } from 'node:fs/promises';
 import { buildDispatcherFromConfig } from '../brain/llm/build-dispatcher.ts';
-import { closeDb, openDb } from '../brain/memory/db.ts';
-import { runReplay } from '../brain/memory/recall-replay.ts';
+import type { LLMDispatcher } from '../brain/llm/dispatcher.ts';
+import { closeDb, openDb, type RobinDb } from '../brain/memory/db.ts';
+import {
+  type HeadToHeadReport,
+  runHeadToHeadReplay,
+  runReplay,
+} from '../brain/memory/recall-replay.ts';
 import { loadModels } from '../kernel/config/load.ts';
 import { dbFilePath, resolveUserDataDir } from '../lib/paths.ts';
 import { loadEnvFile } from '../lib/secrets/load-env.ts';
 
 /**
- * Offline recall-replay run (Wave C):
+ * Offline recall-replay run (Wave C + Fast-Recall Parity Gate):
  *
  *   pnpm exec tsx system/scripts/recall-replay-run.ts --limit 25 --out <path>
+ *   pnpm exec tsx system/scripts/recall-replay-run.ts --compare --limit 30 --out <path>
  *
- * Samples recent captured prompts, replays them through wide vec recall, judges
- * candidates once per prompt via the classify role, sweeps candidate distance
- * floors, and writes the JSON report to --out (stdout when omitted).
+ * In default mode, replays captured prompts through wide Gemini vec recall and
+ * sweeps candidate distance floors.
  *
- * Read-only in intent, with one documented side effect: recall() logs each
- * replayed query to recall_log tagged source='manual' — accepted noise, kept
- * separable from the auto-recall hot path by that tag.
+ * In `--compare` mode, runs the two-pool head-to-head parity gate (`local` vs
+ * `gemini`) across an unstratified general pool (auto Hit@4/MRR, manual Hit@10,
+ * correction FP-prompt rate, informational habits) and a correction-triggering
+ * pool (sweeping local correction cosine floor), returning explicit
+ * `{ gatePassed, autoPassed, manualPassed, correctionsPassed, recommendedFloors }`.
+ * Replay queries pass `deferLog: () => {}` so `recall_log` stays untouched.
  */
 
-function parseArgs(argv: string[]): { limit: number; out: string | undefined } {
-  let limit = 25;
-  let out: string | undefined;
-  for (let i = 0; i < argv.length; i++) {
-    if (argv[i] === '--limit') {
-      limit = Number(argv[++i]);
-    } else if (argv[i] === '--out') {
-      out = argv[++i];
-    }
-  }
-  if (!Number.isFinite(limit) || limit <= 0) limit = 25;
-  return { limit, out };
+export interface RecallReplayCliArgs {
+  compare: boolean;
+  limit: number;
+  correctionLimit: number;
+  out: string | undefined;
 }
 
-async function main(): Promise<void> {
-  const { limit, out } = parseArgs(process.argv.slice(2));
-  const userData = resolveUserDataDir();
-  loadEnvFile(userData);
-  const llm = buildDispatcherFromConfig(loadModels(userData));
-  const db = openDb(dbFilePath(userData));
+export interface RecallReplayCliDeps {
+  db?: RobinDb;
+  llm?: LLMDispatcher;
+  stdout?: (text: string) => void;
+  stderr?: (text: string) => void;
+}
+
+export function parseRecallReplayArgs(argv: string[]): RecallReplayCliArgs {
+  let compare = false;
+  let explicitLimit: number | undefined;
+  let correctionLimit = 20;
+  let out: string | undefined;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--compare') {
+      compare = true;
+    } else if (arg === '--limit') {
+      explicitLimit = Number(argv[++i]);
+    } else if (arg.startsWith('--limit=')) {
+      explicitLimit = Number(arg.slice('--limit='.length));
+    } else if (arg === '--correction-limit') {
+      correctionLimit = Number(argv[++i]);
+    } else if (arg.startsWith('--correction-limit=')) {
+      correctionLimit = Number(arg.slice('--correction-limit='.length));
+    } else if (arg === '--out') {
+      out = argv[++i];
+    } else if (arg.startsWith('--out=')) {
+      out = arg.slice('--out='.length);
+    }
+  }
+  const defaultLimit = compare ? 30 : 25;
+  const limit =
+    explicitLimit !== undefined && Number.isFinite(explicitLimit) && explicitLimit > 0
+      ? Math.floor(explicitLimit)
+      : defaultLimit;
+  if (!Number.isFinite(correctionLimit) || correctionLimit <= 0) correctionLimit = 20;
+  return { compare, limit, correctionLimit: Math.floor(correctionLimit), out };
+}
+
+function formatPct(n: number): string {
+  return `${(n * 100).toFixed(1)}%`;
+}
+
+function formatCompareLines(report: HeadToHeadReport): string[] {
+  const { general, correctionPool, recommendedFloors } = report;
+  const lines: string[] = [
+    `compare: model=${report.localModel ?? 'unknown'} gatePassed=${report.gatePassed} autoPassed=${report.autoPassed} manualPassed=${report.manualPassed} correctionsPassed=${report.correctionsPassed}`,
+    `  auto (n=${general.auto.gemini.evaluatedPrompts}/${general.samples}): gemini Hit@4=${formatPct(general.auto.gemini.hitAt4)} MRR=${general.auto.gemini.mrr.toFixed(3)} | local Hit@4=${formatPct(general.auto.local.hitAt4)} MRR=${general.auto.local.mrr.toFixed(3)}`,
+    `  manual (n=${general.manual.gemini.evaluatedPrompts}/${general.samples}): gemini Hit@10=${formatPct(general.manual.gemini.hitAt10)} | local Hit@10=${formatPct(general.manual.local.hitAt10)}`,
+    `  corrections (pool=${correctionPool.samples}, items=${correctionPool.totalGeminiItems}): recall=${formatPct(correctionPool.recallAtRecommended)} @ minSim=${correctionPool.recommendedFloor.toFixed(2)} | general FP prompt rate: gemini=${formatPct(general.corrections.gemini.fpPromptRate)} local=${formatPct(general.corrections.localAtRecommended.fpPromptRate)}`,
+    `  recommendedFloors: maxDistance=${recommendedFloors.maxDistance} lexMaxDistance=${recommendedFloors.lexMaxDistance} sensitiveMaxDistance=${recommendedFloors.sensitiveMaxDistance} correctionMinSim=${recommendedFloors.correctionMinSim}`,
+    `  habits (informational, non-gating): gemini=${general.habits.geminiMatchedPrompts}/${general.samples} local=${general.habits.localMatchedPrompts}/${general.samples} overlap=${general.habits.overlapPrompts}`,
+  ];
+  for (const m of general.habits.matches) {
+    const gemSummary =
+      m.gemini.map((h) => `#${h.habitId}(${h.similarity.toFixed(2)}): ${h.statement}`).join('; ') ||
+      'none';
+    const locSummary =
+      m.local.map((h) => `#${h.habitId}(${h.similarity.toFixed(2)}): ${h.statement}`).join('; ') ||
+      'none';
+    lines.push(
+      `    habit prompt="${m.prompt.slice(0, 70)}": gemini=[${gemSummary}] | local=[${locSummary}]`,
+    );
+  }
+  return lines;
+}
+
+export async function runRecallReplayCli(
+  argv: string[],
+  deps: RecallReplayCliDeps = {},
+): Promise<number> {
+  const { compare, limit, correctionLimit, out } = parseRecallReplayArgs(argv);
+  const stdout = deps.stdout ?? ((s: string) => console.log(s));
+  const stderr = deps.stderr ?? ((s: string) => console.error(s));
+
+  const ownsDb = !deps.db;
+  let userData: string | undefined;
+  const ensureUserData = () => {
+    if (!userData) {
+      userData = resolveUserDataDir();
+      loadEnvFile(userData);
+    }
+    return userData;
+  };
+  const llm = deps.llm ?? buildDispatcherFromConfig(loadModels(ensureUserData()));
+  const db = deps.db ?? openDb(dbFilePath(ensureUserData()));
+
   try {
+    if (compare) {
+      const report = await runHeadToHeadReplay(db, llm, {
+        generalLimit: limit,
+        correctionLimit,
+      });
+      const json = `${JSON.stringify({ ts: new Date().toISOString(), generalLimit: limit, correctionLimit, ...report }, null, 2)}\n`;
+      if (out) {
+        await writeFile(out, json);
+        for (const line of formatCompareLines(report)) stdout(line);
+        stdout(`  report → ${out} (judgeFailures=${report.judgeFailures})`);
+      } else {
+        if (deps.stdout) deps.stdout(json);
+        else process.stdout.write(json);
+        for (const line of formatCompareLines(report)) stderr(line);
+      }
+      if (report.general.samples > 0 && report.judgeFailures >= report.general.samples) {
+        stderr(
+          'replay: EVERY judge call failed — the comparison is all-false garbage, not a measurement. Check the classify role assignment in models.yaml.',
+        );
+        return 1;
+      }
+      return 0;
+    }
+
     const report = await runReplay(db, llm, { promptLimit: limit });
     const json = `${JSON.stringify({ ts: new Date().toISOString(), promptLimit: limit, ...report }, null, 2)}\n`;
     if (out) {
       await writeFile(out, json);
-      console.log(
+      stdout(
         `replay: ${report.samples} prompts, ${report.judgedPairs} judged pairs, ${report.judgeFailures} judge failures → ${out}`,
       );
     } else {
-      process.stdout.write(json);
+      if (deps.stdout) deps.stdout(json);
+      else process.stdout.write(json);
     }
     if (report.samples > 0 && report.judgeFailures === report.samples) {
-      console.error(
+      stderr(
         'replay: EVERY judge call failed — the sweep is all-false garbage, not a measurement. Check the classify role assignment in models.yaml.',
       );
-      process.exitCode = 1;
+      return 1;
     }
+    return 0;
   } finally {
-    closeDb(db);
+    if (ownsDb) closeDb(db);
   }
+}
+
+async function main(): Promise<void> {
+  process.exitCode = await runRecallReplayCli(process.argv.slice(2));
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
