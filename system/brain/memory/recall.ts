@@ -13,7 +13,12 @@ import {
   knnLocal,
   localVecScaleFor,
 } from './vec-local.ts';
-import { int8DistanceToFloat, quantizeToInt8Json, VEC_SCALE } from './vec-quantize.ts';
+import {
+  int8DistanceToFloat,
+  quantizeToInt8,
+  quantizeToInt8Json,
+  VEC_SCALE,
+} from './vec-quantize.ts';
 
 /**
  * Curated, durable memory kinds — shared by auto-recall and the `--curated` /
@@ -712,13 +717,15 @@ function localVecRows(
 
 /** Content ids (of `ids`) that have a vector in the local index. */
 function locallyEmbedded(db: RobinDb, ids: number[]): Set<number> {
-  if (ids.length === 0) return new Set();
-  const rows = db
-    .prepare(
-      `SELECT rowid AS id FROM events_vec_local WHERE rowid IN (${ids.map(() => '?').join(',')})`,
-    )
-    .all(...ids.map((id) => BigInt(id))) as Array<{ id: number | bigint }>;
-  return new Set(rows.map((r) => Number(r.id)));
+  const found = new Set<number>();
+  if (ids.length === 0) return found;
+  // Point lookups (`WHERE rowid = ?`) hit vec0's rowid index in O(1); `WHERE rowid IN (...)`
+  // triggers a full virtual-table scan in sqlite-vec (~30x slower).
+  const stmt = db.prepare(`SELECT 1 FROM events_vec_local WHERE rowid = ?`);
+  for (const id of ids) {
+    if (stmt.get(BigInt(id)) !== undefined) found.add(id);
+  }
+  return found;
 }
 
 /**
@@ -739,21 +746,17 @@ function directVecDistances(
   const table = space === 'local' ? 'events_vec_local' : 'events_vec';
   const scale = space === 'local' ? (opts?.scale ?? localVecScaleFor()) : VEC_SCALE;
   try {
-    const q8 = quantizeToInt8Json(vec, scale);
-    const ph = ids.map(() => '?').join(',');
-    const rows = db
-      .prepare(
-        `SELECT rowid AS contentId, vec_distance_L2(embedding, vec_int8(?)) AS distance
-           FROM ${table}
-          WHERE rowid IN (${ph})`,
-      )
-      .all(q8, ...ids.map((id) => BigInt(id))) as Array<{
-      contentId: number | bigint;
-      distance: number;
-    }>;
-    for (const r of rows) {
-      if (typeof r.distance === 'number' && Number.isFinite(r.distance)) {
-        out.set(Number(r.contentId), int8DistanceToFloat(r.distance, scale));
+    const q8 = quantizeToInt8(vec, scale);
+    const qBuf = Buffer.from(q8.buffer, q8.byteOffset, q8.byteLength);
+    // Single-rowid point lookups with a raw int8 Buffer avoid vec0's `IN (...)` full scan
+    // and skip JSON stringify/parse (~30x faster on 50-row auto-recall corroboration).
+    const stmt = db.prepare(
+      `SELECT vec_distance_L2(embedding, vec_int8(?)) AS distance FROM ${table} WHERE rowid = ?`,
+    );
+    for (const id of ids) {
+      const r = stmt.get(qBuf, BigInt(id)) as { distance: number } | undefined;
+      if (r && typeof r.distance === 'number' && Number.isFinite(r.distance)) {
+        out.set(id, int8DistanceToFloat(r.distance, scale));
       }
     }
   } catch {

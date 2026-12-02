@@ -29,6 +29,20 @@ function topicsFilePath(userData: string): string {
   return join(userData, 'config', 'recall-topics.yaml');
 }
 
+const TOPICS_CACHE_MAX = 32;
+const topicsCache = new Map<string, { sig: string; rules: TopicRule[] }>();
+const TERM_REGEX_CACHE_MAX = 4096;
+const termRegexCache = new Map<string, RegExp>();
+
+function topicsStatSig(path: string): string | null {
+  try {
+    const st = statSync(path, { bigint: true });
+    return `${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Load + validate the curated topic→canonical-doc map from
  * `<userData>/config/recall-topics.yaml` (shape `{ topics: TopicRule[] }`).
@@ -39,7 +53,13 @@ function topicsFilePath(userData: string): string {
  */
 export function loadRecallTopics(userData: string): TopicRule[] {
   const path = topicsFilePath(userData);
-  if (!existsSync(path)) return [];
+  const sig = topicsStatSig(path);
+  if (sig === null) {
+    topicsCache.delete(path);
+    return [];
+  }
+  const cached = topicsCache.get(path);
+  if (cached && cached.sig === sig) return cached.rules;
   try {
     const raw = parseYaml(readFileSync(path, 'utf8')) as { topics?: unknown };
     const topics = raw?.topics;
@@ -66,8 +86,14 @@ export function loadRecallTopics(userData: string): TopicRule[] {
         docs,
       });
     }
+    if (topicsCache.size >= TOPICS_CACHE_MAX && !topicsCache.has(path)) {
+      const oldest = topicsCache.keys().next().value;
+      if (oldest !== undefined) topicsCache.delete(oldest);
+    }
+    topicsCache.set(path, { sig, rules });
     return rules;
   } catch (err) {
+    topicsCache.delete(path);
     // biome-ignore lint/suspicious/noConsole: surface a malformed topic map to the operator
     console.error(
       `[recall-topics] failed to load ${path}: ${err instanceof Error ? err.message : err}`,
@@ -80,22 +106,35 @@ function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+function regexForTerm(normalizedTerm: string): RegExp {
+  let re = termRegexCache.get(normalizedTerm);
+  if (!re) {
+    if (termRegexCache.size >= TERM_REGEX_CACHE_MAX) {
+      termRegexCache.clear();
+    }
+    re = new RegExp(`\\b${escapeRegExp(normalizedTerm)}\\b`, 'i');
+    termRegexCache.set(normalizedTerm, re);
+  }
+  return re;
+}
+
 /**
  * Return the rules whose ANY match term appears in `prompt` as a whole word
  * (case-insensitive, `\b` word boundaries — so "art" does not fire on
  * "started"). Result preserves map order; each rule appears at most once.
  */
 export function matchTopics(prompt: string, rules: TopicRule[]): TopicRule[] {
+  const normalizedPrompt = normalizeQuotes(prompt);
   const hits: TopicRule[] = [];
   for (const rule of rules) {
     if (
       rule.require_any &&
       rule.require_any.length > 0 &&
-      !rule.require_any.some((term) => termHits(prompt, term))
+      !rule.require_any.some((term) => termHitsNormalized(normalizedPrompt, term))
     ) {
       continue;
     }
-    const hit = rule.match.some((term) => termHits(prompt, term));
+    const hit = rule.match.some((term) => termHitsNormalized(normalizedPrompt, term));
     if (hit) hits.push(rule);
   }
   return hits;
@@ -105,10 +144,10 @@ function normalizeQuotes(s: string): string {
   return s.replace(/[\u2018\u2019]/g, "'");
 }
 
-function termHits(prompt: string, term: string): boolean {
+function termHitsNormalized(normalizedPrompt: string, term: string): boolean {
   const t = normalizeQuotes(term).trim();
   if (!t) return false;
-  return new RegExp(`\\b${escapeRegExp(t)}\\b`, 'i').test(normalizeQuotes(prompt));
+  return regexForTerm(t).test(normalizedPrompt);
 }
 
 /**
@@ -118,8 +157,13 @@ function termHits(prompt: string, term: string): boolean {
  * higher bar than "any one keyword" — see auto-recall's SENSITIVE_MIN_TERM_HITS.
  */
 export function countTopicTermHits(prompt: string, rule: TopicRule): number {
+  const normalizedPrompt = normalizeQuotes(prompt);
   const matched = [
-    ...new Set(rule.match.map((m) => m.trim().toLowerCase()).filter((t) => termHits(prompt, t))),
+    ...new Set(
+      rule.match
+        .map((m) => m.trim().toLowerCase())
+        .filter((t) => termHitsNormalized(normalizedPrompt, t)),
+    ),
   ];
   return matched.filter((t) => !matched.some((o) => o !== t && o.includes(t))).length;
 }

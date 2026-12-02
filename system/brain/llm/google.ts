@@ -1,3 +1,5 @@
+import http from 'node:http';
+import https from 'node:https';
 import { estimateCostUsd, priceFor } from '../../agent/pricing.ts';
 import { ProviderAuthError, ProviderLimitError } from './errors.ts';
 import { parseStructuredOutput, zodToCleanJsonSchema } from './schema-util.ts';
@@ -36,6 +38,117 @@ const CACHE_READ_MULTIPLIER = 0.1;
 const MAX_ATTEMPTS = 4;
 const MAX_RETRY_AFTER_MS = 10_000;
 const RETRY_STATUS = new Set([429, 500, 502, 503]);
+const DEFAULT_FETCH = globalThis.fetch;
+
+/**
+ * Shared HTTP(S) keep-alive agents for Google API requests. Node's built-in undici
+ * `fetch` tears down idle sockets after 4s (`keepAliveTimeout`), forcing a fresh
+ * TCP+TLS handshake on every interactive prompt after a normal typing/reading pause.
+ * Keeping sockets warm for 30s+ saves ~25–40 ms per turn; idle pooled sockets in
+ * Node's `http(s).Agent` are unref'd automatically so short-lived CLIs exit cleanly.
+ */
+let sharedHttpsAgent: https.Agent | null = null;
+let sharedHttpAgent: http.Agent | null = null;
+
+function keepAliveAgentFor(protocol: string): https.Agent | http.Agent {
+  if (protocol === 'http:') {
+    if (!sharedHttpAgent) {
+      sharedHttpAgent = new http.Agent({
+        keepAlive: true,
+        keepAliveMsecs: 30_000,
+        maxSockets: 8,
+        maxFreeSockets: 4,
+      });
+    }
+    return sharedHttpAgent;
+  }
+  if (!sharedHttpsAgent) {
+    sharedHttpsAgent = new https.Agent({
+      keepAlive: true,
+      keepAliveMsecs: 30_000,
+      maxSockets: 8,
+      maxFreeSockets: 4,
+    });
+  }
+  return sharedHttpsAgent;
+}
+
+interface RawHttpResponse {
+  status: number;
+  retryAfter: string | null;
+  body: string;
+}
+
+function sendOnceKeepAlive(
+  parsed: URL,
+  headers: Record<string, string>,
+  payload: string,
+  signal?: AbortSignal,
+): Promise<{ res: RawHttpResponse; reusedSocket: boolean }> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason instanceof Error ? signal.reason : new Error('google request aborted'));
+      return;
+    }
+    const isHttp = parsed.protocol === 'http:';
+    const transport = isHttp ? http : https;
+    const req = transport.request(
+      parsed,
+      {
+        method: 'POST',
+        agent: keepAliveAgentFor(parsed.protocol),
+        headers: {
+          ...headers,
+          'content-length': String(Buffer.byteLength(payload)),
+        },
+        ...(signal ? { signal } : {}),
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => {
+          const retryHeader = res.headers['retry-after'];
+          resolve({
+            res: {
+              status: res.statusCode ?? 0,
+              retryAfter: Array.isArray(retryHeader)
+                ? (retryHeader[0] ?? null)
+                : (retryHeader ?? null),
+              body: Buffer.concat(chunks).toString('utf8'),
+            },
+            reusedSocket: req.reusedSocket,
+          });
+        });
+        res.on('error', (err) => reject(Object.assign(err, { _reusedSocket: req.reusedSocket })));
+      },
+    );
+    req.on('error', (err) => reject(Object.assign(err, { _reusedSocket: req.reusedSocket })));
+    req.end(payload);
+  });
+}
+
+async function postJsonKeepAlive(
+  url: string,
+  headers: Record<string, string>,
+  payload: string,
+  signal?: AbortSignal,
+): Promise<RawHttpResponse> {
+  const parsed = new URL(url);
+  try {
+    return (await sendOnceKeepAlive(parsed, headers, payload, signal)).res;
+  } catch (err) {
+    // A pooled keep-alive socket closed by the peer while idle emits ECONNRESET/EPIPE
+    // on write; transparently retry once on a fresh socket unless the caller aborted.
+    const reused =
+      typeof err === 'object' &&
+      err !== null &&
+      (err as { _reusedSocket?: boolean })._reusedSocket === true;
+    if (reused && !signal?.aborted) {
+      return (await sendOnceKeepAlive(parsed, headers, payload, signal)).res;
+    }
+    throw err;
+  }
+}
 
 const defaultSleep = (ms: number, signal?: AbortSignal) =>
   new Promise<void>((resolve, reject) => {
@@ -285,39 +398,60 @@ export class GoogleProvider implements LLMProvider {
     }
   }
 
+  /** Configured embedding model tag (used by QueryEmbedCache keying). */
+  get embedModelId(): string {
+    return this.embedModel;
+  }
+
   /** POST JSON with retry/backoff on transient (429/5xx) statuses. */
   private async request(url: string, body: unknown, signal?: AbortSignal): Promise<unknown> {
     let lastStatus = 0;
     let lastText = '';
     let lastRetryAfterMs: number | undefined;
+    const payload = JSON.stringify(body);
+    const headers: Record<string, string> = {
+      'content-type': 'application/json',
+      'x-goog-api-key': this.apiKey,
+    };
+    const useKeepAlive = globalThis.fetch === DEFAULT_FETCH;
     for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
       if (signal?.aborted) {
         throw signal.reason instanceof Error ? signal.reason : new Error('google request aborted');
       }
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          'x-goog-api-key': this.apiKey,
-        },
-        body: JSON.stringify(body),
-        ...(signal ? { signal } : {}),
-      });
-      if (res.ok) return res.json();
-
-      lastStatus = res.status;
-      lastText = await res.text().catch(() => '');
-
-      if (res.status === 401 || res.status === 403) {
-        throw new ProviderAuthError('google', `${res.status}: ${lastText}`);
+      let status: number;
+      let retryAfterHeader: string | null | undefined;
+      if (useKeepAlive) {
+        const res = await postJsonKeepAlive(url, headers, payload, signal);
+        if (res.status >= 200 && res.status < 300) {
+          return JSON.parse(res.body);
+        }
+        status = res.status;
+        lastText = res.body;
+        retryAfterHeader = res.retryAfter;
+      } else {
+        const res = await fetch(url, {
+          method: 'POST',
+          headers,
+          body: payload,
+          ...(signal ? { signal } : {}),
+        });
+        if (res.ok) return res.json();
+        status = res.status;
+        lastText = await res.text().catch(() => '');
+        retryAfterHeader = res.headers?.get?.('retry-after');
       }
 
-      lastRetryAfterMs = parseRetryAfterMs(res.headers?.get?.('retry-after'));
-      if (!RETRY_STATUS.has(res.status) || attempt === MAX_ATTEMPTS - 1) break;
+      lastStatus = status;
+      if (status === 401 || status === 403) {
+        throw new ProviderAuthError('google', `${status}: ${lastText}`);
+      }
+
+      lastRetryAfterMs = parseRetryAfterMs(retryAfterHeader);
+      if (!RETRY_STATUS.has(status) || attempt === MAX_ATTEMPTS - 1) break;
 
       // Respect Retry-After on 429 (capped at 10s); else exponential backoff with full jitter.
       const delayMs =
-        res.status === 429 && lastRetryAfterMs !== undefined
+        status === 429 && lastRetryAfterMs !== undefined
           ? lastRetryAfterMs
           : Math.random() * 250 * 2 ** attempt;
       await this.sleep(delayMs, signal);

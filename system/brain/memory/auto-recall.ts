@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { loadPolicies } from '../../kernel/config/load.ts';
 import type { Policies } from '../../kernel/config/schema.ts';
@@ -263,6 +263,28 @@ export interface AutoSlicesResult {
   followups: Array<{ id: number; claim: string }>;
 }
 
+const LAYER1_DOC_CACHE_MAX = 64;
+const layer1DocCache = new Map<string, { sig: string; text: string }>();
+
+/** Stat-validated read of a Layer-1 canonical doc; avoids disk reads on hot turns. */
+function readLayer1Doc(absPath: string): string {
+  const st = statSync(absPath, { bigint: true });
+  const sig = `${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
+  const cached = layer1DocCache.get(absPath);
+  if (cached && cached.sig === sig) {
+    layer1DocCache.delete(absPath);
+    layer1DocCache.set(absPath, cached);
+    return cached.text;
+  }
+  const text = readFileSync(absPath, 'utf8');
+  if (layer1DocCache.size >= LAYER1_DOC_CACHE_MAX && !layer1DocCache.has(absPath)) {
+    const oldest = layer1DocCache.keys().next().value;
+    if (oldest !== undefined) layer1DocCache.delete(oldest);
+  }
+  layer1DocCache.set(absPath, { sig, text });
+  return text;
+}
+
 /**
  * Pure DB-side execution of auto-recall's read slices (Layer 2 recall, corrections,
  * habits, open loops, follow-ups), runnable inside `RecallReadWorker` or directly on
@@ -419,7 +441,7 @@ export async function composeAutoRecall(input: AutoRecallInput): Promise<string 
       if (seen.has(key)) continue;
       let text: string;
       try {
-        text = readFileSync(join(userData, docPath), 'utf8');
+        text = readLayer1Doc(join(userData, docPath));
       } catch {
         continue; // missing/unreadable doc — skip
       }

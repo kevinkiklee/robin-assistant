@@ -76,8 +76,26 @@ function blobToVec(buf: Buffer): Float32Array {
   return new Float32Array(copy.buffer);
 }
 
-function cosine(a: ArrayLike<number>, b: ArrayLike<number>): number {
+function vecNorm(v: ArrayLike<number>): number {
+  let sum = 0;
+  for (let i = 0; i < v.length; i++) sum += v[i] * v[i];
+  return Math.sqrt(sum);
+}
+
+function cosineWithNorms(
+  a: ArrayLike<number>,
+  normA: number,
+  b: ArrayLike<number>,
+  normB: number,
+): number {
+  if (normA === 0 || normB === 0) return 0;
   const n = Math.min(a.length, b.length);
+  if (n === a.length && n === b.length) {
+    let dot = 0;
+    for (let i = 0; i < n; i++) dot += a[i] * b[i];
+    return dot / (normA * normB);
+  }
+  // Length mismatch fallback: compute norms over the shared prefix only.
   let dot = 0;
   let na = 0;
   let nb = 0;
@@ -172,6 +190,7 @@ export async function embedPendingCorrections(
 
 interface CachedCorrection extends CorrectionRow {
   vec: Float32Array;
+  norm: number;
 }
 
 /**
@@ -209,13 +228,17 @@ function loadEmbedded(db: RobinDb, space: EmbedSpace = 'gemini'): CachedCorrecti
          JOIN corrections c ON c.id = ce.correction_id`,
     )
     .all() as Array<CorrectionRow & { embedding: Buffer }>;
-  const items = rows.map((r) => ({
-    id: r.id,
-    what: r.what,
-    correction: r.correction,
-    origin: r.origin ?? null,
-    vec: blobToVec(r.embedding),
-  }));
+  const items = rows.map((r) => {
+    const vec = blobToVec(r.embedding);
+    return {
+      id: r.id,
+      what: r.what,
+      correction: r.correction,
+      origin: r.origin ?? null,
+      vec,
+      norm: vecNorm(vec),
+    };
+  });
   caches[space].set(db, { sig, items });
   return items;
 }
@@ -254,12 +277,13 @@ export function selectRelevantCorrections(
     (space === 'local' ? localRecallFloorsFor(model).correctionMinSim : CORRECTION_MIN_SIM);
   const window = opts.window ?? CORRECTION_SIM_WINDOW;
   try {
+    const qNorm = vecNorm(queryEmbedding);
     const scored = loadEmbedded(db, space)
       .map((c) => ({
         id: c.id,
         correction: c.correction,
         origin: c.origin,
-        similarity: cosine(queryEmbedding, c.vec),
+        similarity: cosineWithNorms(queryEmbedding, qNorm, c.vec, c.norm),
       }))
       .filter((c) => c.similarity >= minSim)
       .sort((a, b) => b.similarity - a.similarity);

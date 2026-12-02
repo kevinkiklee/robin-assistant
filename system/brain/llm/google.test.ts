@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { afterEach, test } from 'node:test';
 import { z } from 'zod';
 import { estimateCostUsd, priceFor } from '../../agent/pricing.ts';
@@ -543,5 +545,64 @@ test('google: embed wires opts.timeoutMs to AbortSignal and aborts retry sleep c
     assert.ok(seenSignal, 'embed fetch should receive an AbortSignal');
     assert.equal(seenSignal.aborted, true);
     assert.equal(attempts, 1, 'must not retry embed after timeout aborts backoff sleep');
+  }
+});
+
+test('google: keep-alive transport reuses socket across embed calls, recovers stale sockets, and aborts on timeout', async () => {
+  const remotePorts: number[] = [];
+  let reqCount = 0;
+  let hangMode = false;
+  let dropNextOnce = false;
+  const server = http.createServer((req, res) => {
+    reqCount += 1;
+    if (dropNextOnce) {
+      dropNextOnce = false;
+      req.socket.destroy();
+      return;
+    }
+    if (hangMode) return;
+    remotePorts.push(req.socket.remotePort ?? -1);
+    const chunks: Buffer[] = [];
+    req.on('data', (c: Buffer) => chunks.push(c));
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'application/json', connection: 'keep-alive' });
+      res.end(JSON.stringify({ embedding: { values: [0.25, 0.5] } }));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as AddressInfo;
+
+  try {
+    const p = new GoogleProvider({
+      apiKey: 'test-key',
+      baseUrl: `http://127.0.0.1:${port}`,
+      embedModel: 'gemini-embedding-2',
+      sleep: zeroSleep,
+    });
+    assert.equal(p.embedModelId, 'gemini-embedding-2');
+
+    const [v1] = await p.embed('sourdough hydration');
+    const [v2] = await p.embed('gravel chain wax');
+    assert.deepEqual(v1, [0.25, 0.5]);
+    assert.deepEqual(v2, [0.25, 0.5]);
+    assert.equal(remotePorts.length, 2);
+    assert.equal(
+      remotePorts[0],
+      remotePorts[1],
+      'second embed must reuse the pooled keep-alive socket',
+    );
+
+    // Simulate a peer closing an idle pooled socket right when a new request writes to it.
+    dropNextOnce = true;
+    const [v3] = await p.embed('knitting gauge');
+    assert.deepEqual(v3, [0.25, 0.5]);
+    assert.equal(reqCount, 4, 'stale pooled socket triggers one transparent fresh-socket retry');
+
+    // Timeout aborts a hanging request cleanly.
+    hangMode = true;
+    await assert.rejects(() => p.embed('hang query', { timeoutMs: 40 }), /timed out|abort/i);
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
